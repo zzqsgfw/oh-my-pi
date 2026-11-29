@@ -335,9 +335,9 @@ export class OAuthAccounts implements OAuthApi {
 		}
 		const providerKey = providerTypeKey(provider, "oauth");
 		return Promise.all(
-			this.#getStoredOAuthSelections(provider).map(selection =>
-				this.#resolveStoredOAuthAccess(provider, selection, providerKey, options),
-			),
+			this.#getStoredOAuthSelections(provider)
+				.filter(selection => this.#deps.policies.routes(provider, selection.credential))
+				.map(selection => this.#resolveStoredOAuthAccess(provider, selection, providerKey, options)),
 		);
 	}
 
