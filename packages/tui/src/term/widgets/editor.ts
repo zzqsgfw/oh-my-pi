@@ -9,7 +9,8 @@
  *   start/end), pages (`pageUp`/`pageDown`). A caret move is an edit
  *   replacing nothing.
  * - Selection: `super+a` selects the whole field; Shift with a caret key
- *   extends a selection. Typing, deleting and pasting replace it.
+ *   extends a selection. A left-button drag does the same, and releasing it
+ *   copies the selected text. Typing, deleting and pasting replace it.
  * - Deletion: `backspace`, `delete`/`ctrl+d`, words (`ctrl+w`,
  *   `alt+backspace`, `alt+d`, `alt+delete`), to line start/end (`ctrl+u`/
  *   `ctrl+k`; at the line's edge they take the newline).
@@ -33,7 +34,7 @@ import type { KeyEvent, PasteEvent, TextEdit } from "../../events";
 import type { UiNode } from "../../node";
 import { caretCell, caretOf, type EditorProps, graphemes, lastLayout, offsetAt, rowOf } from "../painters/editor";
 import { type WidgetAction, widgetActionOf, widgetKeyMatches } from "../keymap";
-import { defineWidget, type Widget, type WidgetContext } from "../widgets";
+import { defineWidget, widgetState, type Widget, type WidgetContext } from "../widgets";
 import { stripControl } from "../../text/sanitize";
 
 // ─── Text positions ─────────────────────────────────────────────────────────
@@ -463,16 +464,42 @@ export const fieldWidget: Widget = {
 		return true;
 	},
 	mouse(node, mouse, at, cx) {
-		if (mouse.button !== "left" || mouse.action !== "press") return false;
+		if (mouse.button !== "left" && mouse.button !== "none") return false;
+		if (mouse.action !== "press" && mouse.action !== "drag" && mouse.action !== "release") return false;
 		const field = openField(node, cx);
-		cx.emit({ type: "focus", key: cx.keypath });
+		// A live PTY owns the pointer; a modal editor still takes a drag so its draft can be copied.
+		if (field.props.mode === "PTY") return false;
 		const rows = lastLayout(node);
+		if (rows.length === 0) return false;
+		const gesture = cx.state("select", () => null as number | null);
+		if (mouse.action !== "press" && gesture() === null) return false;
 		const top = field.props.maxLines !== undefined ? (cx.state("scroll", () => 0)() as number) : 0;
-		const row = Math.min(rows.length - 1, at.row + top);
-		moveTo(field, offsetAt(field.text, rows, row, at.col), null);
+		const row = Math.min(rows.length - 1, Math.max(0, at.row + top));
+		const offset = offsetAt(field.text, rows, row, Math.max(0, at.col));
+		if (mouse.action === "press") {
+			cx.emit({ type: "focus", key: cx.keypath });
+			const anchor = mouse.mods.includes("shift") ? (field.selection.anchor ?? field.cursor) : offset;
+			gesture.set(anchor);
+			moveTo(field, offset, anchor === offset ? null : anchor);
+			settleField(field, "other");
+			return true;
+		}
+		const anchor = gesture()!;
+		moveTo(field, offset, anchor);
+		if (mouse.action === "release") {
+			gesture.set(null);
+			const range = field.selection.range(field.cursor);
+			if (range && (cx.copyOnSelect?.() ?? true)) cx.copy?.(field.text.slice(range.from, range.to));
+		}
 		settleField(field, "other");
 		return true;
 	},
 };
+
+/** Drop a pointer drag this field still holds (a new press landed somewhere else). The selection stays. */
+export function cancelFieldDrag(node: UiNode): void {
+	const gesture = widgetState(node).get("select");
+	if (gesture) gesture.set(null);
+}
 
 defineWidget("editor", fieldWidget);

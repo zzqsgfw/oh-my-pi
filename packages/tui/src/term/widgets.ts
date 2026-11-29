@@ -27,6 +27,10 @@ export interface WidgetContext {
 	focus(node: UiNode | null): void;
 	/** Rows of the screen the widget can use for paging. */
 	readonly pageRows: number;
+	/** Copy plain text (a field selection the pointer just finished). */
+	copy?(text: string): void;
+	/** Whether finishing a pointer selection copies it. Absent means it does. */
+	copyOnSelect?(): boolean;
 }
 
 /** A focusable kind's input behaviour. Each returns true when it consumed the input. */
@@ -92,7 +96,12 @@ export function nodeState<T>(node: UiNode, name: string, init: () => T): Signal<
  */
 export function widgetContext(
 	path: readonly UiNode[],
-	host: { focus(node: UiNode | null): void; readonly pageRows: number },
+	host: {
+		focus(node: UiNode | null): void;
+		readonly pageRows: number;
+		copy?(text: string): void;
+		copyOnSelect?(): boolean;
+	},
 ): WidgetContext {
 	const node = path[path.length - 1]!;
 	return {
@@ -103,5 +112,7 @@ export function widgetContext(
 		keypath: keypathOf(path),
 		focus: next => host.focus(next),
 		pageRows: host.pageRows,
+		...(host.copy ? { copy: host.copy } : {}),
+		...(host.copyOnSelect ? { copyOnSelect: host.copyOnSelect } : {}),
 	};
 }

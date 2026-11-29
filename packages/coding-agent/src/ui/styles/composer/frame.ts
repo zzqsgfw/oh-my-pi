@@ -94,6 +94,7 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 	const top = shape.top?.(chrome);
 	if (top !== undefined) rows.push(top);
 	let cursor: Cell | undefined;
+	const fieldTop = rows.length;
 	const fieldRows = block.rows.length > 0 ? block.rows : [""];
 	const imeSafeCursorTail = term.imeSafeCursor === true && shape.sideBorders;
 	for (let i = 0; i < fieldRows.length; i++) {
@@ -120,6 +121,12 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 	}
 	const bottom = shape.bottom?.(chrome);
 	if (bottom !== undefined) rows.push(bottom);
+	// The field's hit is in its own paint. Shift it into the chrome so a drag lands on the draft, not the transcript behind the box.
+	const hits = (block.hits ?? []).map(hit => ({
+		...hit,
+		row: hit.row + fieldTop,
+		col: hit.col + side + gutterWidth,
+	}));
 
 	// The popup covers the transcript above the composer rather than taking room from it.
 	const popup = node.children().find(child => {
@@ -134,6 +141,7 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 		rows: term.faint ? rows.map(faint) : rows,
 		...(covering.length > 0 ? { covering: covering.length } : {}),
 		...(cursor ? { cursor } : {}),
+		...(hits.length > 0 ? { hits } : {}),
 	};
 }
 
