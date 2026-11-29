@@ -624,14 +624,22 @@ Use `--no-extensions` to skip ambient extension discovery; or use `--trusted-ext
 
 ### Getting started from source
 
+The installers above (`curl https://omp.sh/install`, Homebrew, `bun install -g`) fetch the published binary or package. They do not run this checkout. Upstream's source path is Bun: install dependencies, build the native addon, and link `omp`.
+
 Fresh clones need both workspace dependencies and the local Rust/N-API addon before the source CLI can start.
 
 ```sh
 bun setup
-bun dev
 ```
 
-`bun setup` installs Bun workspaces and builds `@oh-my-pi/pi-natives`. Re-run `bun run build:native` after changing Rust crates or `packages/natives`.
+`bun setup` installs Bun workspaces, builds `@oh-my-pi/pi-natives`, and links `~/.bun/bin/omp` at `packages/coding-agent/scripts/omp`. Put `~/.bun/bin` on `PATH`, then run `omp`. `bun dev` starts the same CLI without that link. Re-run `bun run build:native` after changing Rust crates or `packages/natives`.
+
+This checkout also carries project settings that apply only when the working directory is the repository root. omp does not walk parent directories for them.
+
+- `.omp/config.yml` sets `tui.screen: fullscreen`.
+- `.omp/extensions/priority` links `extensions/priority`. omp discovers `/priority` there.
+
+Logins, model roles, and account priority stay in `~/.omp/agent/config.yml` on each machine. To load `/priority` from other directories, add this clone's `extensions/priority` path to that user file. Do not commit it.
 
 Nix users get the pinned Bun and Rust toolchains plus all native build dependencies:
 
