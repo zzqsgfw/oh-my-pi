@@ -68,6 +68,11 @@ function variantsFor(id: StatusLineSegmentId): readonly SegmentVariantSpec[] {
 					facts: { hooks: ["\x1b[33mbuilding\x1b[39m", "\x1b[1;38;2;255;95;135mfailed\x1b[0m", "queued"] },
 				},
 			];
+		case "account":
+			return [
+				{ label: "in use", facts: { accountEmail: "ada@example.com" } },
+				{ label: "hidden (no account)" },
+			];
 		case "model":
 			return [
 				{ label: "normal" },

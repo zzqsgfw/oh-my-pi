@@ -105,6 +105,8 @@ export interface StatusFacts {
 	readonly profile?: string;
 	readonly usage: StatusUsage;
 	readonly usingSubscription: boolean;
+	/** Email of the account whose quota this session is spending. */
+	readonly accountEmail?: string;
 	/** Spend of the whole subagent tree (Agent Hub). */
 	readonly subagentTreeCost?: number;
 	readonly advisorCost?: { readonly cost: number; readonly usingSubscription: boolean };

@@ -1,4 +1,4 @@
-import type { StatusLineHost, StatusLineSession } from "./view-model/status-line/host";
+import { accountForStatus, type StatusLineHost, type StatusLineSession } from "./view-model/status-line/host";
 import { Settings, settings } from "../config/settings";
 import type { AgentSession } from "../session/agent-session";
 import { getSessionCompactionBoundaries } from "../session/context-usage-runtime";
@@ -56,7 +56,19 @@ export const statusLineHost: StatusLineHost<StatusLineHostSession> = {
 	goalStatusInFooter: session => cfgGoalStatusInFooter.get(session.settings ?? settings),
 	activeAccount: (session, provider) => {
 		const authStorage = session.modelRegistry?.authStorage;
-		const oauthIdentity = authStorage?.oauth?.identity(provider, session.sessionId);
+		const oauth = authStorage?.oauth;
+		if (oauth && typeof oauth.accounts === "function") {
+			const chosen = accountForStatus(oauth.accounts(provider, session.sessionId), account =>
+				oauth.policy?.(provider, {
+					email: account.email,
+					accountId: account.accountId,
+					projectId: account.projectId,
+					orgId: account.orgId,
+				})?.priority,
+			);
+			if (chosen) return chosen;
+		}
+		const oauthIdentity = oauth?.identity(provider, session.sessionId);
 		if (oauthIdentity) return oauthIdentity;
 		// API-key credentials have no OAuth identity (resolveCredentialIdentityKey
 		// is OAuth-only), so nothing above can attribute the session's usage.

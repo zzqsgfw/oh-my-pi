@@ -19,6 +19,52 @@ export interface StatusAccountIdentity {
 	credentialId?: number;
 }
 
+/** One stored OAuth row the status line can attribute usage to. */
+export interface StatusListedAccount {
+	email?: string;
+	accountId?: string;
+	projectId?: string;
+	orgId?: string;
+	active: boolean;
+	position: number;
+}
+
+/**
+ * The account whose quota the status line should show.
+ *
+ * A session-sticky row wins: that is the login the current session is spending.
+ * Before a session has one, the highest configured priority wins, then the
+ * earliest stored row. A negative priority is parked and is not shown.
+ */
+export function accountForStatus(
+	accounts: readonly StatusListedAccount[],
+	priorityOf: (account: StatusListedAccount) => number | undefined,
+): StatusAccountIdentity | undefined {
+	const identified = accounts.filter(account => {
+		if (!(account.email || account.accountId || account.projectId || account.orgId)) return false;
+		const priority = priorityOf(account);
+		return !(typeof priority === "number" && Number.isFinite(priority) && priority < 0);
+	});
+	if (identified.length === 0) return undefined;
+	const active = identified.find(account => account.active);
+	let chosen = active;
+	if (!chosen) {
+		for (const account of identified) {
+			const priority = priorityOf(account) ?? 0;
+			const chosenPriority = chosen ? (priorityOf(chosen) ?? 0) : Number.NEGATIVE_INFINITY;
+			const earlier = chosen !== undefined && priority === chosenPriority && account.position < chosen.position;
+			if (!chosen || priority > chosenPriority || earlier) chosen = account;
+		}
+	}
+	if (!chosen) return undefined;
+	return {
+		...(chosen.accountId ? { accountId: chosen.accountId } : {}),
+		...(chosen.email ? { email: chosen.email } : {}),
+		...(chosen.projectId ? { projectId: chosen.projectId } : {}),
+		...(chosen.orgId ? { orgId: chosen.orgId } : {}),
+	};
+}
+
 /** Nested repository selected as the active workspace context. */
 export interface ActiveRepoContext {
 	cwd: string;
