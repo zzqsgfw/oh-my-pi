@@ -676,7 +676,25 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 			cursor = { row: r - top, col };
 		}
 	}
-	return { rows: out, ...(cursor ? { cursor } : {}) };
+	const visible = bottom - top;
+	return {
+		rows: out,
+		...(cursor ? { cursor } : {}),
+		// The text cells, after the prompt. A drag across them selects; chrome around the field is not part of it.
+		...(visible > 0
+			? {
+					hits: [
+						{
+							node,
+							row: 0,
+							col: promptWidth,
+							width: room,
+							height: visible,
+						},
+					],
+				}
+			: {}),
+	};
 }
 
 definePainter("editor", (node, cx) => paintField(node, cx));

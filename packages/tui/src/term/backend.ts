@@ -75,6 +75,7 @@ import {
 } from "./transcript-document";
 import { TranscriptSearch } from "./transcript-search";
 import { TranscriptPointer } from "./transcript-pointer";
+import { cancelFieldDrag } from "./widgets/editor";
 import { type WidgetContext, widgetContext, widgetFor } from "./widgets";
 import "./painters";
 
@@ -552,6 +553,9 @@ export class TermBackend {
 	#unpin = false;
 	#nextHistoryId = 1;
 	#hits: { readonly hit: Hit; readonly top: number; readonly left: number }[] = [];
+	/** A field drag that continues after the pointer leaves the field's hit, until release or the next press. */
+	#fieldPointer: { readonly node: UiNode; readonly hit: Hit; readonly top: number; readonly left: number } | undefined =
+		undefined;
 	/** Layer stack these hits were painted for; queued reports cannot click through a newly opened modal. */
 	#hitLayer: readonly UiNode[] | undefined;
 	/** The driver lost history: the next frame replays the committed ledger. */
@@ -1788,6 +1792,8 @@ export class TermBackend {
 		return widgetContext(path, {
 			focus: next => this.#surface.focus(next),
 			pageRows: Math.max(1, this.#driver.rows - 2),
+			...(this.#options.copySelection ? { copy: this.#options.copySelection } : {}),
+			copyOnSelect: this.#options.copyOnSelect ?? (() => true),
 		});
 	}
 
@@ -1858,6 +1864,22 @@ export class TermBackend {
 		const pointer =
 			this.#window?.wheel && (!this.#hitLayer?.length || this.#searchable()) ? this.#pointer : undefined;
 		if (pointer?.capture(mouse, viewportRow)) return;
+		if (this.#fieldPointer) {
+			const owned = this.#fieldPointer;
+			const ended = mouse.action === "press" && !mouse.button.startsWith("wheel");
+			if (ended) {
+				cancelFieldDrag(owned.node);
+				this.#fieldPointer = undefined;
+			} else if (mouse.button === "left" || mouse.button === "none") {
+				const path = pathTo(this.#regions(), owned.node);
+				const row = Math.min(owned.hit.height - 1, Math.max(0, viewportRow - owned.top));
+				const col = Math.min(owned.hit.width - 1, Math.max(0, mouse.col - owned.left));
+				if (path.length > 0)
+					widgetFor(owned.node)?.mouse?.(owned.node, mouse, { row, col }, this.#widgetContext(path), owned.hit);
+				if (mouse.action === "release" || mouse.action === "move") this.#fieldPointer = undefined;
+				return;
+			}
+		}
 		const cover =
 			pointer &&
 			this.#pointerCovers.findLast(
@@ -1875,7 +1897,11 @@ export class TermBackend {
 			if (path.length === 0) continue;
 			const widget = widgetFor(hit.node);
 			if (widget?.mouse?.(hit.node, mouse, { row, col }, this.#widgetContext(path), hit)) {
-				if (mouse.action === "press" && mouse.button === "left") pointer?.reset();
+				if (mouse.action === "press" && mouse.button === "left") {
+					pointer?.reset();
+					if (hit.node.kind === "editor" || hit.node.kind === "input")
+						this.#fieldPointer = { node: hit.node, hit, top: top + hit.row, left: left + hit.col };
+				}
 				return;
 			}
 			if (mouse.action === "press" && mouse.button === "left" && hit.act) {

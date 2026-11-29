@@ -1,8 +1,9 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { describe, expect, test } from "bun:test";
 import { createRoot, type KeyEvent, signal, type UiEvent, type UiNode } from "../../src";
+import type { MouseEvent } from "../../src/driver/contract";
 import { type EditorProps, lastLayout, layoutText, rowOf } from "../../src/term/painters/editor";
-import { paintNode, staticEnvironment } from "../../src/term/paint";
+import { type Hit, paintNode, staticEnvironment } from "../../src/term/paint";
 import { setWidgetKeymap } from "../../src/term/keymap";
 import { widgetContext, widgetFor } from "../../src/term/widgets";
 import { plainRows } from "../../src/testing/cells";
@@ -18,7 +19,9 @@ interface Field {
 	undos: number;
 	press(id: string, text?: string, raw?: string): boolean;
 	paste(text: string): void;
+	pointer(action: MouseEvent["action"], col: number, row?: number, mods?: MouseEvent["mods"]): boolean;
 	rows(width: number): string[];
+	hit(width: number): Hit | undefined;
 }
 
 function field(
@@ -26,6 +29,7 @@ function field(
 	initial: string,
 	cursor = initial.length,
 	extra: Partial<EditorProps> = {},
+	copied: string[] = [],
 ): Field {
 	return createRoot(() => {
 		const text = signal(initial);
@@ -47,7 +51,13 @@ function field(
 		) as UiNode;
 		const target = node.children()[0]!;
 		const env = staticEnvironment(theme, { focus: target });
-		const cx = widgetContext([node, target], { focus: () => {}, pageRows: 10 });
+		const cx = widgetContext([node, target], {
+			focus: () => {},
+			pageRows: 10,
+			copy: (value: string) => {
+				copied.push(value);
+			},
+		});
 		const widget = widgetFor(target)!;
 		return {
 			node: target,
@@ -63,8 +73,22 @@ function field(
 			paste(pasted: string) {
 				widget.paste!(target, { text: pasted }, cx);
 			},
+			pointer(action, col, row = 0, mods = []) {
+				const at = { row, col };
+				const mouse: MouseEvent = { ...at, button: "left", action, mods };
+				return widget.mouse!(target, mouse, at, cx, {
+					row: 0,
+					col: 0,
+					width: 80,
+					height: 1,
+					node: target,
+				});
+			},
 			rows(width: number) {
 				return plainRows([...paintNode(env, target, width).rows]);
+			},
+			hit(width: number) {
+				return paintNode(env, target, width).hits?.[0];
 			},
 		};
 	});
@@ -294,5 +318,36 @@ describe("editing", () => {
 		} finally {
 			setWidgetKeymap();
 		}
+	});
+	test("a drag selects the draft and copies it when the button is released", () => {
+		const copied: string[] = [];
+		const f = field("editor", "hello world", 11, {}, copied);
+		f.rows(40);
+		expect(f.hit(40)).toMatchObject({ row: 0, col: 0, height: 1 });
+		expect(f.pointer("press", 0)).toBe(true);
+		expect(f.pointer("drag", 5)).toBe(true);
+		expect(f.pointer("release", 5)).toBe(true);
+		expect(f.cursor()).toBe(5);
+		expect(f.node.fieldSelection?.range(5)).toEqual({ from: 0, to: 5 });
+		expect(copied).toEqual(["hello"]);
+		expect(f.text()).toBe("hello world");
+	});
+	test("a click without a drag does not copy", () => {
+		const copied: string[] = [];
+		const f = field("editor", "hello", 0, {}, copied);
+		f.rows(20);
+		f.pointer("press", 2);
+		f.pointer("release", 2);
+		expect(copied).toEqual([]);
+		expect(f.node.fieldSelection?.range(f.cursor())).toBeNull();
+	});
+	test("a drag across a line break copies that span", () => {
+		const copied: string[] = [];
+		const f = field("editor", "one\ntwo", 0, {}, copied);
+		f.rows(10);
+		f.pointer("press", 0, 0);
+		f.pointer("drag", 3, 1);
+		f.pointer("release", 3, 1);
+		expect(copied).toEqual(["one\ntwo"]);
 	});
 });
