@@ -6,6 +6,7 @@ import {
 	Fingerprint,
 	FolderGit2,
 	Frown,
+	Globe,
 	LayoutGrid,
 	type LucideIcon,
 	PlugZap,
@@ -24,6 +25,7 @@ export type DashboardSection =
 	| "errors"
 	| "traces"
 	| "fingerprint"
+	| "ip-check"
 	| "tools"
 	| "frustration"
 	| "projects"
@@ -66,6 +68,7 @@ export const NAV: readonly NavGroup[] = [
 		heading: "Tools",
 		items: [
 			{ id: "fingerprint", label: "Fingerprint", icon: Fingerprint, hotkey: "i" },
+			{ id: "ip-check", label: "Network", icon: Globe, hotkey: "b" },
 		],
 	},
 	{
