@@ -236,6 +236,16 @@ function modelSeg(input: SegInput): SegView {
 	return view(input, spans, pieces, "model", facts.slowModeLabel ? "warning" : undefined);
 }
 
+/** Email of the account whose quota this session is spending. */
+function accountSeg(input: SegInput): SegView | null {
+	const email = sanitizeStatusText(input.facts.accountEmail ?? "");
+	if (!email) return null;
+	return {
+		...view(input, [span(email, "statusLineModel")], [{ t: email, s: "statusLineModel" }]),
+		title: "Account in use",
+	};
+}
+
 /** Theme token of a thinking level's color. */
 function thinkingToken(level: string): string {
 	const color = thinkingColor(level);
@@ -704,6 +714,8 @@ export function segmentView(
 			return statusSeg(input);
 		case "model":
 			return modelSeg(input);
+		case "account":
+			return accountSeg(input);
 		case "mode":
 			return modeSeg(input);
 		case "path":

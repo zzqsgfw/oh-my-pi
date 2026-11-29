@@ -747,6 +747,9 @@ export class SessionStatusLine implements StatusLineModel {
 					? "ultrafast"
 					: "priority"
 				: undefined;
+		const accountEmail = model?.provider
+			? statusLineHost.activeAccount(session, model.provider)?.email
+			: undefined;
 
 		return {
 			...(model ? { model: statusModel(model) } : {}),
@@ -789,6 +792,7 @@ export class SessionStatusLine implements StatusLineModel {
 				...(aiu ? { aiu } : {}),
 			},
 			usingSubscription: model ? session.modelRegistry.isUsingSubscription(model) : false,
+			...(accountEmail ? { accountEmail } : {}),
 			...(this.#focusedAgentId === undefined && modes.subagentTreeCost
 				? { subagentTreeCost: modes.subagentTreeCost }
 				: {}),
