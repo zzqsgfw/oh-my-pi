@@ -53,6 +53,12 @@ export class SessionFocusController {
 	#attachGeneration = 0;
 	/** Monotonic focus-request id: a request that resolves after a newer one drops instead of clobbering the view. */
 	#focusRequestSeq = 0;
+	/**
+	 * Agents whose in-flight `focusAgent` must not land after a reactive return to
+	 * main (parked/aborted/removed under us). An explicit later `focusAgent(id)`
+	 * clears `id` here so the user can open that agent again.
+	 */
+	#cancelledFocusIds = new Set<string>();
 	/** Agent last reported through `agent_view_changed`; undefined for the main session. */
 	#shownAgentId: string | undefined;
 	/**
@@ -82,6 +88,8 @@ export class SessionFocusController {
 		if (this.registry.get(id)?.runsElsewhere) {
 			throw new Error(`Agent ${id} runs outside this session: open its transcript in the Agent Hub.`);
 		}
+		// A fresh explicit open re-arms this id after a reactive park/abort cancel.
+		this.#cancelledFocusIds.delete(id);
 		return this.#focus(id, ++this.#focusRequestSeq);
 	}
 
@@ -106,6 +114,10 @@ export class SessionFocusController {
 		// still reviving) wins: drop the stale completion instead of letting
 		// the slower revive replace the view.
 		if (request !== this.#focusRequestSeq) return;
+		// Reactive teardown returned to main while this revive was in flight: do
+		// not clearTerminalHistory-rebuild the dead agent back over the main view
+		// (multi-worker park churn would otherwise flash main ⇄ worker forever).
+		if (this.#cancelledFocusIds.has(id)) return;
 		const sameSession = id === this.#focusedAgentId && session === this.#attachedSession;
 		let attachment = this.#focusAttachment;
 		// Reuse an in-flight rebuild without discarding unpersisted tool cards.
@@ -151,14 +163,17 @@ export class SessionFocusController {
 	}
 
 	/**
-	 * Detach back to the main session without invalidating pending focus
-	 * requests. Reactive teardown (a focused agent dying under us) must not
-	 * cancel a newer explicit focus the way an explicit leave-main does.
+	 * Detach back to the main session. Reactive teardown (a focused agent dying
+	 * under us) cancels only that agent's in-flight focus via
+	 * {@link #cancelledFocusIds} — a concurrent `focusAgent(otherId)` keeps its
+	 * request seq, unlike an explicit leave-main which bumps {@link #focusRequestSeq}.
 	 */
-	async #detachToMain(): Promise<void> {
+	async #detachToMain(cancelFocusId?: string): Promise<void> {
+		if (cancelFocusId) this.#cancelledFocusIds.add(cancelFocusId);
 		if (!this.#focusedAgentId) return;
 		this.#focusedAgentId = undefined;
 		this.#attachedSession = undefined;
+		this.#focusAttachment = undefined;
 		await this.#attach(this.ctx.session);
 	}
 
@@ -168,6 +183,7 @@ export class SessionFocusController {
 		// teardown: invalidate both generations the way leave-main does.
 		this.#focusRequestSeq++;
 		++this.#attachGeneration;
+		this.#cancelledFocusIds.clear();
 		this.#registryUnsubscribe?.();
 		this.#registryUnsubscribe = undefined;
 	}
@@ -191,6 +207,10 @@ export class SessionFocusController {
 		if (ref.id !== this.#focusedAgentId) return;
 		const state = this.#ended(event);
 		if (!state) return;
+		// A reactive park/abort/remove cancels this agent's in-flight focus; a delayed
+		// revive must not rebuild the dead agent over the view we move to. A handed-over
+		// (`done`) agent still honors a pending explicit focus.
+		if (state !== "done") this.#cancelledFocusIds.add(ref.id);
 		void this.#leave(ref).then(to => {
 			if (to) this.ctx.showStatus(`Agent ${ref.id} is ${state}; returned to ${to}`);
 		});
@@ -228,7 +248,7 @@ export class SessionFocusController {
 			if (this.#focusedAgentId === parent.id) return parent.id;
 		}
 		if (this.#focusedAgentId !== ref.id) return undefined;
-		await this.#detachToMain();
+		await this.#detachToMain(ref.id);
 		return "main session";
 	}
 

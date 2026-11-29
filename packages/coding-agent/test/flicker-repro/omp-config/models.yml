@@ -1,0 +1,18 @@
+providers:
+  mock:
+    baseUrl: http://mock-llm:8787/v1
+    apiKey: mock-not-a-real-key
+    api: openai-completions
+    authHeader: true
+    models:
+      - id: mock-flicker
+        name: Mock Flicker (local random stream)
+        reasoning: false
+        input: [text]
+        cost:
+          input: 0
+          output: 0
+          cacheRead: 0
+          cacheWrite: 0
+        contextWindow: 128000
+        maxTokens: 8192

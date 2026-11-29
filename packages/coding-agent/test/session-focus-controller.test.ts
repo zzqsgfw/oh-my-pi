@@ -271,6 +271,85 @@ describe("SessionFocusController", () => {
 		]);
 	});
 
+	it("does not re-attach a worker when its delayed revive finishes after reactive park detach", async () => {
+		// Multi-worker sessions: viewing a worker, a second focusAgent (e.g. click
+		// while ensureLive revives) can still be in flight when the worker parks.
+		// #detachToMain must cancel that in-flight focus for the dead id, or the
+		// delayed ensureLive re-clearTerminalHistory-rebuilds the worker over main
+		// and the TUI flashes main ⇄ worker as park/revive churns.
+		const first = makeSessionStub();
+		const revived = makeSessionStub();
+		const { promise: reviveGate, resolve: releaseRevive } = Promise.withResolvers<AgentSession>();
+		let ensureCalls = 0;
+		const h = makeHarness({
+			ensureLive: () => {
+				ensureCalls++;
+				return ensureCalls === 1 ? Promise.resolve(first.session) : reviveGate;
+			},
+		});
+		h.registry.register({
+			id: "Worker",
+			displayName: "Worker",
+			kind: "sub",
+			parentId: MAIN_AGENT_ID,
+			session: first.session,
+			status: "running",
+		});
+
+		await h.controller.focusAgent("Worker");
+		expect(h.controller.focusedAgentId).toBe("Worker");
+		const rendersAfterFirst = h.counts.render;
+
+		const delayed = h.controller.focusAgent("Worker");
+		h.registry.setStatus("Worker", "parked");
+		await flushAsync();
+		expect(h.controller.focusedAgentId).toBeUndefined();
+
+		releaseRevive(revived.session);
+		await delayed;
+		expect(h.controller.focusedAgentId).toBeUndefined();
+		expect(h.controller.target).toBeUndefined();
+		// Main rebuild from park detach only — no second worker clearTerminalHistory.
+		expect(h.counts.render).toBe(rendersAfterFirst + 1);
+	});
+
+	it("still focuses a different agent after reactive park cancel of another", async () => {
+		const worker = makeSessionStub();
+		const other = makeSessionStub();
+		const { promise: otherGate, resolve: releaseOther } = Promise.withResolvers<AgentSession>();
+		const h = makeHarness({
+			ensureLive: (id: string) =>
+				id === "Other" ? otherGate : Promise.resolve(id === "Worker" ? worker.session : other.session),
+		});
+		h.registry.register({
+			id: "Worker",
+			displayName: "Worker",
+			kind: "sub",
+			parentId: MAIN_AGENT_ID,
+			session: worker.session,
+			status: "running",
+		});
+		h.registry.register({
+			id: "Other",
+			displayName: "Other",
+			kind: "sub",
+			parentId: MAIN_AGENT_ID,
+			session: other.session,
+			status: "running",
+		});
+
+		await h.controller.focusAgent("Worker");
+		const pendingOther = h.controller.focusAgent("Other");
+		h.registry.setStatus("Worker", "parked");
+		await flushAsync();
+		expect(h.controller.focusedAgentId).toBeUndefined();
+
+		releaseOther(other.session);
+		await pendingOther;
+		expect(h.controller.focusedAgentId).toBe("Other");
+		expect(h.controller.target).toBe(other.session);
+	});
+
 	it("reports each attached view change to extensions, and parking the focused agent returns to its parent (#16546)", async () => {
 		const h = makeHarness();
 		const parent = h.sub("Parent", { sessionId: "parent-session" });
