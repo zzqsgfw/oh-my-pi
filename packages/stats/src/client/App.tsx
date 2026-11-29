@@ -14,6 +14,7 @@ import {
 	ProjectsRoute,
 	ProvidersRoute,
 	RequestsRoute,
+	NetCoffeeRoute,
 	SpotlightRoute,
 	ToolsRoute,
 	TracesRoute,
@@ -52,6 +53,8 @@ function Dashboard() {
 				return <TracesRoute active={active} session={session} onOpenSession={setSession} />;
 			case "fingerprint":
 				return <FingerprintRoute active={active} />;
+			case "ip-check":
+				return <NetCoffeeRoute />;
 			case "models":
 				return <ModelsRoute active={active} range={range} />;
 			case "providers":

@@ -37,6 +37,7 @@ import {
 	type StatsFingerprintProvider,
 } from "./fingerprint";
 import { getGainDashboardStats } from "./gain-aggregator";
+import { netCoffeeResponse } from "./net-coffee";
 import { statsLive } from "./live";
 import {
 	prepareStatsPort,
@@ -544,6 +545,7 @@ function createDashboardServer(port: number, hostname: string): Server<undefined
 				);
 			}
 			const path = url.pathname;
+			if (path.startsWith("/net-coffee/")) return netCoffeeResponse(req);
 
 			// The identity header lets another omp session's reuse probe positively
 			// recognize this dashboard without allowing cross-origin API reads.
