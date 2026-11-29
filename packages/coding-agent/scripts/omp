@@ -48,13 +48,27 @@ fi
 OMP_LAUNCH_CWD=$PWD
 export OMP_LAUNCH_CWD
 cd "$launch_dir"
+# Resolve bun even when conda/venv stripped ~/.bun/bin from PATH.
+bun_bin=$(command -v bun 2>/dev/null || true)
+if [ -z "$bun_bin" ]; then
+	for candidate in "${BUN_INSTALL:+$BUN_INSTALL/bin/bun}" "$HOME/.bun/bin/bun"; do
+		if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+			bun_bin=$candidate
+			break
+		fi
+	done
+fi
+if [ -z "$bun_bin" ]; then
+	echo "omp: bun not found (install Bun or put it on PATH)" >&2
+	exit 127
+fi
 # Herdr 0.7.5 validates the foreground process name. The macOS shell can
 # preserve OMP's identity while still running the development CLI through Bun.
 run_bun() {
 	if [ "${HERDR_ENV:-}" = 1 ] && [ "$(uname -s)" = Darwin ]; then
-		exec -a omp bun "$@"
+		exec -a omp "$bun_bin" "$@"
 	fi
-	exec bun "$@"
+	exec "$bun_bin" "$@"
 }
 
 # Plain timing measures startup without source instrumentation. Match whole
