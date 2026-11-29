@@ -4,6 +4,7 @@ export * from "./FingerprintRoute";
 export * from "./FrustrationRoute";
 export * from "./GainRoute";
 export * from "./ModelsRoute";
+export * from "./NetCoffeeRoute";
 export * from "./OverviewRoute";
 export * from "./ProjectsRoute";
 export * from "./ProvidersRoute";

@@ -1,0 +1,8 @@
+.net-coffee-frame {
+	display: block;
+	width: calc(100% + 2 * var(--gutter));
+	height: calc(100dvh - var(--topbar-h) - 8px);
+	margin: -26px calc(var(--gutter) * -1) -48px;
+	border: 0;
+	background: var(--panel);
+}
