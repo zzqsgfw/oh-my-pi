@@ -19,5 +19,14 @@ definePainter("input", (node, cx) => {
 	return {
 		rows: [sliceColumns(row, start, start + cx.width)],
 		...(block.cursor ? { cursor: { row: 0, col: block.cursor.col - start } } : {}),
+		...(block.hits
+			? {
+					hits: block.hits.map(hit => ({
+						...hit,
+						col: Math.max(0, hit.col - start),
+						width: Math.max(1, hit.width - Math.max(0, start - hit.col)),
+					})),
+				}
+			: {}),
 	};
 });
