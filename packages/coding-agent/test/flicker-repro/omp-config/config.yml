@@ -1,0 +1,24 @@
+setupVersion: 3
+modelRoles:
+  default: mock/mock-flicker
+# Block real providers so a stray credential cannot escape the harness.
+disabledProviders:
+  - anthropic
+  - openai
+  - openai-codex
+  - google
+  - openrouter
+  - groq
+  - xai
+  - mistral
+  - ollama
+  - amazon-bedrock
+retry:
+  usageAwareFallback: false
+tui:
+  screen: fullscreen
+  mouse: false
+  # Stress the clearTerminalHistory rebuild path that flashes main ⇄ worker.
+display:
+  pinnedAgents: collapsed
+  subagentLivePreview: false

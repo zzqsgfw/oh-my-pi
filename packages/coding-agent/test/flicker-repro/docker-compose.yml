@@ -1,0 +1,57 @@
+# Flicker repro: mock LLM (no real API) + omp TUI (host source + bun).
+#
+#   cd packages/coding-agent/test/flicker-repro
+#   docker compose up -d mock-llm
+#   docker compose run --rm -it omp
+#
+# Inside omp: /vibe then ask to spawn workers (mock auto-fires vibe_spawn).
+# Watch main ⇄ worker flash under multi-worker park/revive.
+
+services:
+  mock-llm:
+    image: python:3.11-slim
+    working_dir: /app
+    volumes:
+      - ./mock-llm:/app:ro
+    environment:
+      PORT: "8787"
+      WORKERS: "4"
+      STREAM_MS: "60"
+      STREAM_SECS: "120"
+      SEED: "1"
+    command: ["python3", "-u", "server.py"]
+    ports:
+      - "8787:8787"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health')"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  omp:
+    image: ubuntu:22.04
+    depends_on:
+      mock-llm:
+        condition: service_healthy
+    working_dir: /workspace
+    stdin_open: true
+    tty: true
+    environment:
+      HOME: /home/omp
+      PATH: /host-bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      PI_CODING_AGENT_DIR: /home/omp/.omp/agent
+      # Prefer source wrapper (includes focus flicker fix).
+      TERM: xterm-256color
+      COLORTERM: truecolor
+    volumes:
+      - ../../../:/omp:ro
+      - ${HOME}/.bun:/host-bun:ro
+      - ${HOME}/.omp/natives:/home/omp/.omp/natives:ro
+      - ./omp-config:/config:ro
+      - ./scripts/omp-entrypoint.sh:/entrypoint.sh:ro
+      - omp-agent-state:/home/omp/.omp/agent
+      - ./workspace:/workspace
+    entrypoint: ["/bin/bash", "/entrypoint.sh"]
+
+volumes:
+  omp-agent-state:
