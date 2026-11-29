@@ -1,9 +1,9 @@
-import type { StatusLineHost, StatusLineSession } from "./view-model/status-line/host";
+import { accountForStatus, type StatusLineHost, type StatusLineSession } from "./view-model/status-line/host";
 import { Settings, settings } from "../config/settings";
 import type { AgentSession } from "../session/agent-session";
 import { getSessionCompactionBoundaries } from "../session/context-usage-runtime";
 import { claimResetExpiryNotice, classifyResetExpiry } from "../session/reset-expiry";
-import { limitMatchesActiveAccount, sessionActiveAccount } from "../slash-commands/helpers/active-oauth-account";
+import { limitMatchesActiveAccount } from "../slash-commands/helpers/active-oauth-account";
 import { resolveActiveRepoContextSync } from "../utils/active-repo-context";
 import { GH_COMMAND_TIMEOUT_MS, github } from "../utils/github";
 import { calculateTokensPerSecond } from "../utils/token-rate";
@@ -54,8 +54,32 @@ export const statusLineHost: StatusLineHost<StatusLineHostSession> = {
 	getSessionSettingsIdentity: session => session.settings,
 	getSessionSettingsRevision: session => session.settings?.revision ?? 0,
 	goalStatusInFooter: session => cfgGoalStatusInFooter.get(session.settings ?? settings),
-	activeAccount: (session, provider) =>
-		sessionActiveAccount(session.modelRegistry?.authStorage, provider, session.sessionId),
+	activeAccount: (session, provider) => {
+		const authStorage = session.modelRegistry?.authStorage;
+		const oauth = authStorage?.oauth;
+		if (oauth && typeof oauth.accounts === "function") {
+			const chosen = accountForStatus(oauth.accounts(provider, session.sessionId), account =>
+				oauth.policy?.(provider, {
+					email: account.email,
+					accountId: account.accountId,
+					projectId: account.projectId,
+					orgId: account.orgId,
+				})?.priority,
+			);
+			if (chosen) return chosen;
+		}
+		const oauthIdentity = oauth?.identity(provider, session.sessionId);
+		if (oauthIdentity) return oauthIdentity;
+		// API-key credentials have no OAuth identity (resolveCredentialIdentityKey
+		// is OAuth-only), so nothing above can attribute the session's usage.
+		// Fall back to the stored row the router actually serves this session
+		// from; usage reports probed from stored rows carry metadata.credentialId
+		// for exactly this match. Without a sticky row (env/runtime key, or a
+		// seam that does not expose it) attribution stays unknown, matching the
+		// previous behavior.
+		const sticky = authStorage?.sessions?.sticky?.(provider, session.sessionId);
+		return sticky?.credentialId !== undefined ? { credentialId: sticky.credentialId } : undefined;
+	},
 	canFetchUsageReports: session => typeof session.fetchUsageReports === "function",
 	fetchUsageReports: (session, signal) => session.fetchUsageReports?.(signal) ?? Promise.resolve(null),
 	resolveActiveRepo: cwd => (cfgGitChildRepoDiscovery.get(settings) ? resolveActiveRepoContextSync(cwd) : null),
