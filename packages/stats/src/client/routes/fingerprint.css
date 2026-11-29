@@ -1,0 +1,97 @@
+.fingerprint-fields {
+	display: grid;
+	grid-template-columns: minmax(0, 1.6fr) minmax(160px, 0.9fr) auto;
+	gap: 12px 16px;
+	align-items: end;
+}
+
+.fingerprint-field {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	min-width: 0;
+}
+
+.fingerprint-field .input {
+	width: 100%;
+}
+
+.fingerprint-actions {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+
+@media (max-width: 760px) {
+	.fingerprint-fields {
+		grid-template-columns: 1fr;
+	}
+}
+
+.fp-challenges {
+	display: flex;
+	flex-direction: column;
+	gap: 22px;
+}
+
+.fp-challenge {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+.fp-challenge-head {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.fp-challenge-index {
+	font-family: var(--font-mono);
+	font-size: 12px;
+	color: var(--ink-3);
+	min-width: 1.2em;
+}
+
+.fp-exchange {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+	gap: 12px;
+}
+
+.fp-term {
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	border: 1px solid var(--line-2);
+	border-radius: var(--r-control);
+	background: var(--bg);
+	overflow: hidden;
+}
+
+.fp-term-bar {
+	padding: 6px 10px;
+	border-bottom: 1px solid var(--line-1);
+	background: var(--raised);
+	font-size: 12px;
+	color: var(--ink-3);
+}
+
+.fp-term-body {
+	height: clamp(9rem, 22vh, 16rem);
+	margin: 0;
+	padding: 10px 12px;
+	overflow: auto;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	font-size: 12px;
+	line-height: 1.45;
+	color: var(--ink-1);
+}
+
+@media (max-width: 800px) {
+	.fp-exchange {
+		grid-template-columns: 1fr;
+	}
+}

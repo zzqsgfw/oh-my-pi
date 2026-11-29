@@ -1,3 +1,4 @@
+import type { FingerprintEvent, FingerprintPage } from "../fingerprint";
 import type {
 	CostDashboardStats,
 	FolderStats,
@@ -256,6 +257,72 @@ export async function getSessionTrace(
 }
 
 /** Fetch one full journal entry for the span drawer. Entries are opaque JSON. */
+export function getFingerprintAccounts(signal?: AbortSignal): Promise<FingerprintPage> {
+	return fetchJson<FingerprintPage>(`${API_BASE}/fingerprint`, { signal });
+}
+
+/** Follow the round this process already has, including one started by an earlier session. */
+export function watchFingerprint(onEvent: (event: FingerprintEvent) => void, signal?: AbortSignal): Promise<void> {
+	return readFingerprintStream(`${API_BASE}/fingerprint/events`, { method: "GET", signal }, onEvent);
+}
+
+/** Stop the round this process is sampling. Closing the page does not call this. */
+export async function stopFingerprint(): Promise<{ stopped: boolean }> {
+	const endpoint = `${API_BASE}/fingerprint/stop`;
+	const res = await fetch(endpoint, { method: "POST", headers: ACTION_HEADERS });
+	if (!res.ok) throw new ApiError(res.status, endpoint, await readErrorMessage(res, endpoint));
+	return (await res.json()) as { stopped: boolean };
+}
+
+/** Read the fingerprint round as it happens. Resolves when the stream closes. */
+export async function runFingerprint(
+	loginId: string,
+	modelId: string,
+	onEvent: (event: FingerprintEvent) => void,
+	signal?: AbortSignal,
+): Promise<void> {
+	await readFingerprintStream(
+		`${API_BASE}/fingerprint`,
+		{
+			method: "POST",
+			headers: { ...ACTION_HEADERS, "Content-Type": "application/json" },
+			body: JSON.stringify({ loginId, modelId }),
+			signal,
+		},
+		onEvent,
+	);
+}
+
+async function readFingerprintStream(
+	endpoint: string,
+	init: RequestInit,
+	onEvent: (event: FingerprintEvent) => void,
+): Promise<void> {
+	const res = await fetch(endpoint, init);
+	if (!res.ok || !res.body) throw new ApiError(res.status, endpoint, await readErrorMessage(res, endpoint));
+	const reader = res.body.getReader();
+	const decoder = new TextDecoder();
+	let buffer = "";
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		buffer += decoder.decode(value, { stream: true });
+		const frames = buffer.split("\n\n");
+		buffer = frames.pop() ?? "";
+		for (const frame of frames) {
+			const event = parseFingerprintEvent(frame);
+			if (event) onEvent(event);
+		}
+	}
+}
+
+/** Comment frames (`: keep-alive`) keep the socket up and are not events. */
+function parseFingerprintEvent(frame: string): FingerprintEvent | null {
+	const line = frame.split("\n").find(item => item.startsWith("data: "));
+	if (!line) return null;
+	return JSON.parse(line.slice("data: ".length)) as FingerprintEvent;
+}
+
 export async function getSessionEntryDetail(
 	file: string,
 	id: string,

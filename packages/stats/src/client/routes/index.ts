@@ -1,5 +1,6 @@
 export * from "./CostsRoute";
 export * from "./ErrorsRoute";
+export * from "./FingerprintRoute";
 export * from "./FrustrationRoute";
 export * from "./GainRoute";
 export * from "./ModelsRoute";

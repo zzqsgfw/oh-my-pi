@@ -21,6 +21,7 @@ export {
 export { closeDb } from "./db";
 export { refreshRollups } from "./rollup";
 export type { StatsJudge, StatsJudgeProvider } from "./frustration";
+export type { StatsFingerprintProvider } from "./fingerprint";
 export { getGainDashboardStats } from "./gain-aggregator";
 export { formatStatsDashboardUrl, type StartServerOptions, setStatsCloseHandler, startServer } from "./server";
 export type {

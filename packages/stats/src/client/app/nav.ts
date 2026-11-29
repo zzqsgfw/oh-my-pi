@@ -3,6 +3,7 @@ import {
 	CircleAlert,
 	Coins,
 	Cpu,
+	Fingerprint,
 	FolderGit2,
 	Frown,
 	LayoutGrid,
@@ -22,6 +23,7 @@ export type DashboardSection =
 	| "requests"
 	| "errors"
 	| "traces"
+	| "fingerprint"
 	| "tools"
 	| "frustration"
 	| "projects"
@@ -58,6 +60,12 @@ export const NAV: readonly NavGroup[] = [
 			{ id: "requests", label: "Requests", icon: Activity, hotkey: "r" },
 			{ id: "errors", label: "Errors", icon: CircleAlert, hotkey: "e" },
 			{ id: "traces", label: "Traces", icon: SquareChartGantt, hotkey: "t" },
+		],
+	},
+	{
+		heading: "Tools",
+		items: [
+			{ id: "fingerprint", label: "Fingerprint", icon: Fingerprint, hotkey: "i" },
 		],
 	},
 	{

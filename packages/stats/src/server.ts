@@ -28,6 +28,14 @@ import {
 	setStatsJudgeProvider,
 	startFrustrationRun,
 } from "./frustration";
+import {
+	fingerprintAccountsResponse,
+	fingerprintEventsResponse,
+	fingerprintRunResponse,
+	fingerprintStopResponse,
+	setStatsFingerprintProvider,
+	type StatsFingerprintProvider,
+} from "./fingerprint";
 import { getGainDashboardStats } from "./gain-aggregator";
 import { statsLive } from "./live";
 import {
@@ -267,6 +275,24 @@ export async function handleApi(req: Request): Promise<Response> {
 		const result = await startFrustrationRun(range);
 		if (!result.started) return Response.json({ error: result.error }, { status: result.status });
 		return Response.json(result.job, { status: 202 });
+	}
+
+	if (path === "/api/fingerprint" && req.method === "GET") return fingerprintAccountsResponse();
+	if (path === "/api/fingerprint/events" && req.method === "GET") return fingerprintEventsResponse(req.signal);
+	if (path === "/api/fingerprint/stop" && req.method === "POST") {
+		if (req.headers.get(STATS_ACTION_HEADER) !== "1") {
+			return Response.json({ error: `${STATS_ACTION_HEADER}: 1 header required` }, { status: 403 });
+		}
+		return fingerprintStopResponse();
+	}
+	if (path === "/api/fingerprint" && req.method === "POST") {
+		if (req.headers.get(STATS_ACTION_HEADER) !== "1") {
+			return Response.json({ error: `${STATS_ACTION_HEADER}: 1 header required` }, { status: 403 });
+		}
+		const body = (await req.json().catch(() => null)) as { loginId?: unknown; modelId?: unknown } | null;
+		const loginId = typeof body?.loginId === "string" ? body.loginId : "";
+		const modelId = typeof body?.modelId === "string" ? body.modelId : "";
+		return fingerprintRunResponse({ loginId, modelId }, req.signal);
 	}
 
 	if (path === "/api/stats/tools") {
@@ -535,6 +561,12 @@ function createDashboardServer(port: number, hostname: string): Server<undefined
 				server.timeout(req, 0);
 				return liveEventStream(dashboardHeaders, req.signal);
 			}
+			// A fingerprint round waits on model replies for much longer than the idle timeout.
+			// Without this the socket dies while the table still says "sampling", and the browser
+			// reports that drop as "Error in input stream".
+			if (path === "/api/fingerprint/events" || (path === "/api/fingerprint" && req.method === "POST")) {
+				server.timeout(req, 0);
+			}
 			// A Spotlight build runs on a worker and can outlast the idle timeout, which counts a pending handler.
 			if (path === "/api/stats/spotlight") server.timeout(req, 0);
 
@@ -641,6 +673,8 @@ let liveServers = 0;
 export interface StartServerOptions {
 	/** Host judge for the Frustration dashboard's judge runs; replaces any previously registered one. */
 	judge?: StatsJudgeProvider;
+	/** Host sampler for the Fingerprint page; replaces any previously registered one. */
+	fingerprint?: StatsFingerprintProvider;
 }
 
 /**
@@ -655,6 +689,7 @@ export async function startServer(
 	options: StartServerOptions = {},
 ): Promise<StatsServerHandle> {
 	if (options.judge) setStatsJudgeProvider(options.judge);
+	if (options.fingerprint) setStatsFingerprintProvider(options.fingerprint);
 	const requestedKey = `${hostname}:${port}`;
 	if (port !== 0) {
 		const active = activeServers.get(requestedKey);

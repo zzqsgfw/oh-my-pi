@@ -101,15 +101,23 @@ export async function runStatsCommand(cmd: StatsCommandArgs): Promise<void> {
 	}
 
 	// The dashboard starts immediately and ingests sessions in the background,
-	// streaming progress to the page. The judge (settings, auth, registry)
-	// resolves on the first Frustration estimate/run and lives until exit.
+	// streaming progress to the page. Auth opens once and lives until exit:
+	// Frustration judges through it, and Fingerprint samples a Codex account.
 	// In a Tern pane the page takes this block's place until the user closes
 	// it (its Close, Esc, Ctrl+C, or Tern's Close block), which stops the
 	// dashboard; elsewhere the system browser shows it.
 	const cwd = process.cwd();
-	const { hostname, port, reused } = await startServer(cmd.port, cmd.host, {
-		judge: async () => (await openStandaloneJudge(cwd, "stats_frustration")).judge,
+	const opened = await openStandaloneJudge(cwd, "stats_frustration");
+	const { createFingerprintProbe } = await import("../stats/fingerprint-probe");
+	const started = await startServer(cmd.port, cmd.host, {
+		judge: async () => opened.judge,
+		fingerprint: createFingerprintProbe({ settings: opened.settings, registry: opened.registry }),
+	}).catch(error => {
+		opened.close();
+		throw error;
 	});
+	const { hostname, port, reused } = started;
+	if (reused) opened.close();
 	const url = formatStatsDashboardUrl(hostname, port);
 	console.log(chalk.green(`Dashboard available at: ${url}`));
 
@@ -141,6 +149,7 @@ export async function runStatsCommand(cmd: StatsCommandArgs): Promise<void> {
 	// page away with the dashboard.
 	postmortem.register("stats-dashboard", async () => {
 		await page?.close();
+		opened.close();
 		closeDb();
 	});
 	if (page) {

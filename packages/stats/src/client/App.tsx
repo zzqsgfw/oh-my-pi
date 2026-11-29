@@ -6,6 +6,7 @@ import { useHashRoute } from "./data/useHashRoute";
 import {
 	CostsRoute,
 	ErrorsRoute,
+	FingerprintRoute,
 	FrustrationRoute,
 	GainRoute,
 	ModelsRoute,
@@ -49,6 +50,8 @@ function Dashboard() {
 				return <ErrorsRoute active={active} range={range} onRequestClick={setSelectedRequestId} />;
 			case "traces":
 				return <TracesRoute active={active} session={session} onOpenSession={setSession} />;
+			case "fingerprint":
+				return <FingerprintRoute active={active} />;
 			case "models":
 				return <ModelsRoute active={active} range={range} />;
 			case "providers":
