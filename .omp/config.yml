@@ -1,0 +1,5 @@
+# Loaded only when omp's working directory is this repository. omp does not
+# walk parent directories for project settings. Logins, model roles, and
+# account priority stay in ~/.omp/agent/config.yml and are not part of this repo.
+tui:
+  screen: fullscreen
