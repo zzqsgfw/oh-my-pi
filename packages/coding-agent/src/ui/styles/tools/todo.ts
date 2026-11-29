@@ -1,12 +1,9 @@
 /**
- * `todo`: the call as `⏳ Todo op · op`; the list in a muted rounded frame
- * headed `☑ Todo 13 tasks`.
- *
- * Expanded, every phase and item (see the `checklist` painter's rows).
- * Collapsed, a phase the update did not touch is its dim title row, and a
- * touched phase shows a walking window: its last closed item, then the
- * active items and the open ones after the first of them, at most
- * {@link COLLAPSED_ITEMS} (a `… N more todos` row for the rest). Items the
+ * `todo`: the call as `⏳ Todo op · op`. A settled result is one line
+ * (`☑ Todo 5/7`) until the card is expanded; the dock HUD keeps the live
+ * plan, so the transcript does not repeat the full list on every update.
+ * Expanded, the snapshot is a muted rounded frame headed `☑ Todo 13 tasks`,
+ * with every phase and item (see the `checklist` painter's rows). Items the
  * update just completed strike through character by character once, a frame
  * every `TODO_STRIKE_FRAME_MS` from its spinner frame when the list first
  * shows, while the card's block is live; a settled block (its rows may go to
@@ -27,7 +24,7 @@ import {
 } from "../../../tools/details/todo";
 import { nodePlain, stillMark } from "./agent-common";
 import { frameRows } from "./frame";
-import { defineToolLook, toolProps } from "./look";
+import { defineToolLook, isExpanded, toolProps } from "./look";
 
 /** Open items a collapsed phase shows. */
 const COLLAPSED_ITEMS = 8;
@@ -194,15 +191,18 @@ function paintTodo(node: UiNode, cx: PaintContext): Block {
 		const note = children[0] ? `\n  ${theme.fg("dim", nodePlain(children[0]))}` : "";
 		return { rows: statusLine(theme, glyph, "Todo", ["0 tasks"], width, note) };
 	}
-	const total = ((checklist.props() as TspChecklistProps).phases ?? []).reduce(
-		(sum, phase) => sum + phase.items.length,
+	const phases = (checklist.props() as TspChecklistProps).phases ?? [];
+	const total = phases.reduce((sum, phase) => sum + phase.items.length, 0);
+	const closed = phases.reduce(
+		(sum, phase) => sum + phase.items.filter(item => isClosedItem(item)).length,
 		0,
 	);
+	// Collapsed (the default): one progress line. The dock HUD is the live list.
+	if (!isExpanded(props)) return { rows: statusLine(theme, glyph, "Todo", [`${closed}/${total}`], width) };
 	const head = `${glyph} ${theme.fg("accent", "Todo")} ${theme.fg("dim", `${total} tasks`)}`;
 	const inner = Math.max(1, width - 4);
-	// The view opens natively; the terminal follows the transcript's expand state. Only a live block
-	// animates: a settled one's rows may go to scrollback, so its fresh completions draw struck.
-	const body = listRows(checklist, cx, props.term?.expanded === true, !isSettled(node), inner);
+	// Only a live block animates: a settled one's rows may go to scrollback, so its fresh completions draw struck.
+	const body = listRows(checklist, cx, true, !isSettled(node), inner);
 	return {
 		rows: frameRows(theme, width, {
 			head,
