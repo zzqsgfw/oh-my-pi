@@ -12,6 +12,8 @@ export interface StandaloneJudge {
 	judge: ChainJudge;
 	/** The project settings the judge was resolved from, for the command's own options. */
 	settings: Settings;
+	/** Same registry the judge uses, so other host capabilities can share its auth store. */
+	registry: ModelRegistry;
 	/** Another judge over the same registry, session, and cache that tries `leadModel` first. */
 	leadJudge(leadModel: string): ChainJudge;
 	/** Release the auth store; the judge must not be used afterwards. */
@@ -40,6 +42,7 @@ export async function openStandaloneJudge(cwd: string, purpose: string): Promise
 		return {
 			judge: resolveJudge(deps),
 			settings,
+			registry,
 			leadJudge: leadModel => resolveJudge({ ...deps, leadModel }),
 			close: () => authStorage.close(),
 		};

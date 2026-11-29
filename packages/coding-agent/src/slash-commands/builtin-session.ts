@@ -230,7 +230,7 @@ async function sessionUnpinReply(session: AgentSession): Promise<string> {
  * judges through this session's settings and registry; its cost lands on this
  * session's ledger.
  */
-function launchSessionStatsDashboard(
+async function launchSessionStatsDashboard(
 	args: StatsDashboardArgs,
 	owner: Pick<SlashCommandRuntime, "settings" | "session" | "sessionManager">,
 ) {
@@ -244,7 +244,11 @@ function launchSessionStatsDashboard(
 		telemetry: owner.session.agent.telemetry,
 		cache: sharedJudgmentCache(),
 	});
-	return launchStatsDashboard(args, async () => judge);
+	const { createFingerprintProbe } = await import("../stats/fingerprint-probe");
+	return launchStatsDashboard(args, {
+		judge: async () => judge,
+		fingerprint: createFingerprintProbe({ settings: owner.settings, registry: owner.session.modelRegistry }),
+	});
 }
 
 /** `/jobs [full]` as plain text: one fenced block keeps the tree rails aligned. */

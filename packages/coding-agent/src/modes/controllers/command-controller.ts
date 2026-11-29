@@ -429,7 +429,13 @@ export class CommandController {
 			// Lazy: the stats dashboard (server + sqlite) loads on demand only,
 			// matching src/cli/stats-cli.ts, to keep CLI startup fast.
 			const { formatStatsDashboardUrl, startServer } = await import("@oh-my-pi/omp-stats");
-			const { hostname, port } = await startServer();
+			const { createFingerprintProbe } = await import("../../stats/fingerprint-probe");
+			const { hostname, port } = await startServer(undefined, undefined, {
+				fingerprint: createFingerprintProbe({
+					settings: this.ctx.settings,
+					registry: this.ctx.session.modelRegistry,
+				}),
+			});
 			const url = `${formatStatsDashboardUrl(hostname, port)}/#/traces?s=${encodeURIComponent(sessionFile)}`;
 			this.openInBrowser(url);
 			this.ctx.showStatus(`Trace: ${url}`);
