@@ -66,6 +66,7 @@ import {
 	type ComposerBarAction,
 	type ComposerBarRoutes,
 	composerFacts,
+	composerModelQualifier,
 	isComposerBarAction,
 } from "../../ui/status/composer-facts";
 import type { StatusContext } from "../../ui/status/facts";
@@ -370,7 +371,7 @@ export class AppFrame {
 				/>
 			),
 			// The model chip. With `statusLine.compactThinkingLevel` the effort ring stands in for its icon
-			// (it keeps its own tooltip and click); otherwise the level gets a chip of its own. With
+			// (it keeps its own tooltip and click). Effort and speed follow the name as `(high, fast)`. With
 			// `composer.providerIcon`, the provider's icon (its configured one, else Tern's logo, else none) takes
 			// the model glyph's place.
 			model: (
@@ -416,26 +417,33 @@ export class AppFrame {
 						);
 					}}
 					<text key="name" spans={facts.model} wrap="none" />
+					{() => {
+						const qualifier = composerModelQualifier(statusLine.facts());
+						if (!qualifier) return undefined;
+						const level = facts.effort();
+						const speed = statusLine.facts().speed;
+						const title = level
+							? keyedTitle(
+									speed ? `Thinking effort: ${level} · Speed: ${speed}` : `Thinking effort: ${level}`,
+									"app.thinking.cycle",
+								)
+							: speed
+								? `Speed: ${speed}`
+								: undefined;
+						return (
+							<text
+								key="qualifier"
+								role="omp.composer.effort"
+								spans={[{ t: qualifier, s: "dim" }]}
+								wrap="none"
+								title={title}
+								actions={level ? { click: "thinking.cycle" } : undefined}
+							/>
+						);
+					}}
 					<icon key="chev" name="chev" />
 				</row>
 			),
-			effort: () => {
-				const level = facts.effort();
-				if (level === undefined || view.settings().compactThinkingLevel) return undefined;
-				return (
-					<row
-						key="effort"
-						role="omp.composer.effort"
-						align="center"
-						gap="xs"
-						title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
-						actions={{ click: "thinking.cycle" }}
-					>
-						<effort key="glyph" level={level} levels={effortLevels()} />
-						{level !== "persistent" && <text key="level" text={level} wrap="none" />}
-					</row>
-				);
-			},
 			rate: () => {
 				const value = this.#barLive()?.rate?.();
 				return value === undefined ? undefined : (

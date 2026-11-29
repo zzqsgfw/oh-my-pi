@@ -27,6 +27,7 @@ export type PredictedStatusFacts = Pick<
 	| "thinkingLevel"
 	| "autoThinking"
 	| "fastTier"
+	| "speed"
 	| "usingSubscription"
 	| "autoCompact"
 	| "compaction"
@@ -129,6 +130,7 @@ function isFacts(value: unknown): value is PredictedStatusFacts {
 		isOptional(value.thinkingLevel, isString) &&
 		isOptional(value.autoThinking, isBoolean) &&
 		(value.fastTier === undefined || value.fastTier === "priority" || value.fastTier === "ultrafast") &&
+		isOptional(value.speed, isString) &&
 		isOptional(value.compaction, isCompaction) &&
 		isOptional(value.profile, isString) &&
 		isBoolean(value.usingSubscription) &&

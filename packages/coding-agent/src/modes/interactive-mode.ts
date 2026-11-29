@@ -513,7 +513,7 @@ import { NoticeLine } from "../ui/transcript/messages/notices";
 import { applyFileLinkSetting } from "../utils/file-links";
 import { openPath } from "../utils/open";
 import { AppFrame } from "./interactive/frame";
-import { SessionStatusLine } from "./interactive/status-line";
+import { modelHasServiceTier, SessionStatusLine } from "./interactive/status-line";
 import type { MessageFaceEnv } from "./interactive/messages";
 import { type DisplayFlags, TranscriptPresenter } from "./interactive/transcript";
 import { TranscriptReplica } from "./interactive/transcript-replica";
@@ -525,7 +525,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { composerBorderColor } from "./interactive/border-color";
 import { sharedStartupCache } from "./interactive/startup-cache";
 import { statusLineHost } from "./status-line-host";
-import { statusModel } from "../ui/status/facts";
+import { serviceTierSpeed, statusModel } from "../ui/status/facts";
 
 /** Settings with live UI side effects; one coalesced listener applies them so a bulk reload rebuilds once. */
 const cfgLiveUiSettings = combine({
@@ -2130,6 +2130,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 		const thinkingLevel = resolveConfiguredThinkingLevel(model, thinking);
 		const fastTier = this.session.configuredFastTier(model);
+		const speed = modelHasServiceTier(model)
+			? serviceTierSpeed(this.session.effectiveServiceTier(model))
+			: undefined;
 		const autoCompact = this.session.autoCompactionEnabled;
 		const compaction = autoCompact
 			? statusLineHost.computeCompactionBoundaries(this.session, contextWindow, model)
@@ -2144,6 +2147,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					...(thinkingLevel ? { thinkingLevel } : {}),
 					...(thinking === AUTO_THINKING ? { autoThinking: true } : {}),
 					...(fastTier ? { fastTier } : {}),
+					...(speed ? { speed } : {}),
 					...(compaction ? { compaction } : {}),
 					...(profile ? { profile } : {}),
 					usingSubscription: this.session.modelRegistry.isUsingSubscription(model),

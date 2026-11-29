@@ -22,6 +22,23 @@ export type { StatusLineSettings };
  */
 export const BRAND_FADE_MS = 450;
 
+/**
+ * The composer's speed word for a wire service tier. An omitted tier is
+ * standard processing; OpenAI/Anthropic `priority` is the fast lane.
+ */
+export function serviceTierSpeed(tier: string | undefined): string {
+	switch (tier) {
+		case "priority":
+			return "fast";
+		case undefined:
+		case "none":
+		case "default":
+			return "standard";
+		default:
+			return tier;
+	}
+}
+
 /** The active model as the bar names it. */
 export interface StatusModel {
 	readonly id: string;
@@ -121,6 +138,11 @@ export interface StatusFacts {
 	readonly autoResolvedLevel?: string;
 	/** The fast tier the active model can serve at, if any. */
 	readonly fastTier?: FastServiceTier;
+	/**
+	 * Serving speed of a model that has a service-tier control (`standard`,
+	 * `fast`, `ultrafast`, `flex`, …). Absent when the model has none.
+	 */
+	readonly speed?: string;
 	/** Anthropic usage-limit stage label (wrap-up allowance, low priority). */
 	readonly slowModeLabel?: string;
 	readonly advisor?: StatusAdvisor;
