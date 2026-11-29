@@ -59,7 +59,10 @@ export interface AuthAccountSelector {
 export interface AuthAccountPolicy {
 	readonly provider: string;
 	readonly account: AuthAccountSelector;
-	/** Higher values win after hard, plan, reserve and hot-window safety checks, and ahead of a missing usage report. */
+	/**
+	 * Higher values win after hard, plan, reserve and hot-window safety checks, and ahead of a missing usage report.
+	 * A negative value parks the account: it is never selected, probed, or used as a fallback.
+	 */
 	readonly priority?: number;
 	/** Protected remaining quota percentage for this account. */
 	readonly reservePct?: number;

@@ -112,7 +112,9 @@ export class CredentialHealth implements HealthApi {
 			entry,
 			index,
 		}));
-		const oauthPool = stored.filter(({ entry }) => entry.credential.type === "oauth");
+		const oauthPool = stored.filter(
+			({ entry }) => entry.credential.type === "oauth" && this.#deps.policies.routes(provider, entry.credential),
+		);
 		const apiKeyPool = stored.filter(({ entry }) => entry.credential.type === "api_key");
 		const loginApiKeyPool = apiKeyPool.filter(
 			({ entry }) => entry.credential.type === "api_key" && entry.credential.source === "login",

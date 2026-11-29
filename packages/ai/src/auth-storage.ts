@@ -348,6 +348,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			fetch: options.usageFetch ?? fetch,
 			requestTimeoutMs: options.usageRequestTimeoutMs ?? DEFAULT_USAGE_REQUEST_TIMEOUT_MS,
 			requestKey: provider => keys.peek(provider),
+			routes: (provider, credential) => policies.routes(provider, credential),
 			logger:
 				options.usageLogger ??
 				({
@@ -365,7 +366,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			refresher,
 			strategies,
 		});
-		const limits = new RateLimits({ store, pool, overrides, blocks, affinity, usage, strategies });
+		const limits = new RateLimits({ store, pool, overrides, blocks, affinity, policies, usage, strategies });
 		const keys = new KeyCascade({
 			pool,
 			overrides,
