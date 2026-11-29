@@ -21,7 +21,7 @@
  */
 import * as os from "node:os";
 import * as path from "node:path";
-import type { UsageReport } from "@oh-my-pi/pi-ai";
+import { serviceTierFamily, type Model, type UsageReport } from "@oh-my-pi/pi-ai";
 import { getNextTimeBasedPricingTransition, getTimeBasedPricingPeriod } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -30,7 +30,7 @@ import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
-import { BRAND_FADE_MS, type StatusFacts, type StatusLineSettings, statusModel } from "../../ui/status/facts";
+import { BRAND_FADE_MS, serviceTierSpeed, type StatusFacts, type StatusLineSettings, statusModel } from "../../ui/status/facts";
 import { effectiveStatusSettings } from "../../ui/status/segments";
 import type { CollabStatus, StatusLineModel } from "../types";
 import { statusLineHost } from "../status-line-host";
@@ -66,6 +66,16 @@ function linkedWorktreeNames(
 
 /** Short machine name, resolved once (`os.hostname()` is a syscall). */
 let shortHostname: string | undefined;
+
+/**
+ * Whether `model` has a serving-speed control. Models in status-line stubs often
+ * omit `identity`; those are not tiered, and {@link serviceTierFamily} would
+ * read that field.
+ */
+function modelHasServiceTier(model: Model | undefined): boolean {
+	if (!model?.identity) return false;
+	return serviceTierFamily(model) !== undefined;
+}
 
 /** Session members the facts read beyond {@link AgentViewSession}; optional so collab replicas still draw. */
 interface StatusSessionExtras {
@@ -650,6 +660,9 @@ export class SessionStatusLine implements StatusLineModel {
 					? "ultrafast"
 					: "priority"
 				: undefined;
+		const speed = modelHasServiceTier(model)
+			? serviceTierSpeed(session.effectiveServiceTier(model))
+			: undefined;
 		const accountEmail = model?.provider
 			? statusLineHost.activeAccount(session, model.provider)?.email
 			: undefined;
@@ -662,6 +675,7 @@ export class SessionStatusLine implements StatusLineModel {
 				? { autoResolvedLevel: session.autoResolvedThinkingLevel() }
 				: {}),
 			...(fastTier ? { fastTier } : {}),
+			...(speed ? { speed } : {}),
 			...(advisorStatuses.length > 0
 				? {
 						advisor: {

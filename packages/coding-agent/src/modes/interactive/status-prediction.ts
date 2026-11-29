@@ -27,6 +27,7 @@ export type PredictedStatusFacts = Pick<
 	| "thinkingLevel"
 	| "autoThinking"
 	| "fastTier"
+	| "speed"
 	| "usingSubscription"
 	| "autoCompact"
 	| "compaction"

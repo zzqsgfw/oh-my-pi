@@ -34,6 +34,13 @@ import {
 } from "./segments";
 import { SegMotionNode } from "./status-line";
 
+/** `(high, fast)` after the composer model name: effort when the model thinks, speed when it has a tier. */
+export function composerModelQualifier(facts: StatusFacts): string | undefined {
+	const effort = facts.model?.thinking ? thinkingWord(facts) : undefined;
+	const parts = [effort, facts.speed].filter((part): part is string => part !== undefined && part.length > 0);
+	return parts.length > 0 ? `(${parts.join(", ")})` : undefined;
+}
+
 /** Segments a native terminal shows outside the composer's facts. */
 const HOMED: Partial<Record<StatusLineSegmentId, true>> = {
 	pi: true,

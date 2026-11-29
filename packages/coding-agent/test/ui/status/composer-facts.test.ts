@@ -15,7 +15,7 @@ import {
 	stageNative,
 } from "@oh-my-pi/pi-tui/testing/corpus";
 import type { StatusLineSegmentOptions } from "../../../src/modes/view-model/status-line/types";
-import { composerFacts } from "../../../src/ui/status/composer-facts";
+import { composerFacts, composerModelQualifier } from "../../../src/ui/status/composer-facts";
 import type { StatusFacts } from "../../../src/ui/status/facts";
 import { corpusStatusFacts } from "./fixture";
 
@@ -97,6 +97,31 @@ test("the native composer cache fact describes the next message only when cache 
 			dispose();
 		}
 	});
+});
+
+test("the composer model qualifier puts effort and speed in parentheses", () => {
+	const base = corpusStatusFacts();
+	expect(
+		composerModelQualifier({
+			...base,
+			model: { id: "gpt-6.2-sol", thinking: true },
+			thinkingLevel: "high",
+			speed: "fast",
+		}),
+	).toBe("(high, fast)");
+	expect(
+		composerModelQualifier({
+			...base,
+			model: { id: "deepseek-v4-flash", thinking: false },
+		}),
+	).toBeUndefined();
+	expect(
+		composerModelQualifier({
+			...base,
+			model: { id: "deepseek-v4-flash", thinking: false },
+			speed: "standard",
+		}),
+	).toBe("(standard)");
 });
 
 test("the composer model chip keeps the user's model display options", () => {
