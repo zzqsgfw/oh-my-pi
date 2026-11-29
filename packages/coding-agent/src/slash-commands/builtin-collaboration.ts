@@ -236,7 +236,13 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				// Lazy: the stats dashboard (server + sqlite) loads on demand only,
 				// matching src/cli/stats-cli.ts, to keep CLI startup fast.
 				const { formatStatsDashboardUrl, startServer } = await import("@oh-my-pi/omp-stats");
-				const { hostname, port } = await startServer();
+				const { createFingerprintProbe } = await import("../stats/fingerprint-probe");
+				const { hostname, port } = await startServer(undefined, undefined, {
+					fingerprint: createFingerprintProbe({
+						settings: runtime.settings,
+						registry: runtime.session.modelRegistry,
+					}),
+				});
 				await runtime.output(
 					`${formatStatsDashboardUrl(hostname, port)}/#/traces?s=${encodeURIComponent(sessionFile)}`,
 				);
