@@ -27,6 +27,7 @@ export type PredictedStatusFacts = Pick<
 	| "thinkingLevel"
 	| "autoThinking"
 	| "fastTier"
+	| "speed"
 	| "usingSubscription"
 	| "autoCompact"
 	| "compaction"
@@ -61,6 +62,7 @@ export function predictStatus(facts: StatusFacts, settings: StatusLineSettings, 
 			usingSubscription: facts.usingSubscription,
 			autoCompact: facts.autoCompact,
 			...(fresh.fastTier ? { fastTier: fresh.fastTier } : {}),
+			...(facts.speed ? { speed: facts.speed } : {}),
 			context: fresh.context,
 		},
 	};
