@@ -10,6 +10,11 @@ import type {
 } from "./types";
 import { DEFAULT_USAGE_RESERVE_PCT } from "./types";
 
+/** A negative priority parks the account. Routing must not select it, and probes must not call it. */
+export function accountIsParked(priority: number | undefined): boolean {
+	return typeof priority === "number" && Number.isFinite(priority) && priority < 0;
+}
+
 /** Whether every identity field set on `selector` matches `identity`. */
 export function matchesAuthAccountSelector(selector: AuthAccountSelector, identity: OAuthAccountIdentity): boolean {
 	return (
@@ -183,5 +188,10 @@ export class AccountPolicies {
 	/** Return the configured policy for a stored OAuth credential. */
 	forCredential(provider: string, credential: AuthCredential): AuthAccountPolicy | undefined {
 		return credential.type === "oauth" ? this.find(provider, credential) : undefined;
+	}
+
+	/** False when `credential` is an OAuth account parked by a negative priority. */
+	routes(provider: string, credential: AuthCredential): boolean {
+		return !accountIsParked(this.forCredential(provider, credential)?.priority);
 	}
 }

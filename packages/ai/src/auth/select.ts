@@ -586,7 +586,9 @@ export class CredentialSelector {
 			.map((credential, index) => ({ credential, index }))
 			.filter(
 				(entry): entry is OAuthSelection =>
-					entry.credential.type === "oauth" && this.#deps.affinity.allows(provider, sessionId, entry.credential),
+					entry.credential.type === "oauth" &&
+					this.#deps.affinity.allows(provider, sessionId, entry.credential) &&
+					this.#deps.policies.routes(provider, entry.credential),
 			);
 		const strategy = this.#deps.strategies(provider);
 		const rankingContext: CredentialRankingContext = {
@@ -735,7 +737,11 @@ export class CredentialSelector {
 		);
 		// A session restriction drops every other account before ranking, pins,
 		// and the fallback passes below, so none of them can route back to it.
-		const credentials = stored.filter(entry => this.#deps.affinity.allows(provider, sessionId, entry.credential));
+		const credentials = stored.filter(
+			entry =>
+				this.#deps.affinity.allows(provider, sessionId, entry.credential) &&
+				this.#deps.policies.routes(provider, entry.credential),
+		);
 
 		if (credentials.length === 0) return undefined;
 		// Ranking and preflight both await provider work; preserve the row each

@@ -22,6 +22,7 @@ import {
 import type { CredentialBlocks } from "./blocks";
 import type { KeyOverrides } from "./cascade";
 import type { SessionAffinity } from "./affinity";
+import type { AccountPolicies } from "./policy";
 import type { CredentialPool } from "./pool";
 import type { AuthCredentialStore } from "./store";
 import {
@@ -73,6 +74,7 @@ export interface RateLimitsDeps {
 	overrides: KeyOverrides;
 	blocks: CredentialBlocks;
 	affinity: SessionAffinity;
+	policies: AccountPolicies;
 	usage: UsageService;
 	strategies: RankingStrategyResolver;
 }
@@ -271,6 +273,7 @@ export class RateLimits implements LimitsApi {
 				(entry): entry is { credential: AuthCredential; index: number } =>
 					entry.credential.type === credentialType &&
 					entry.index !== targetIndex &&
+					this.#deps.policies.routes(provider, entry.credential) &&
 					this.#deps.affinity.allows(provider, sessionId, entry.credential),
 			);
 
@@ -669,6 +672,7 @@ export class RateLimits implements LimitsApi {
 				(credential, index) =>
 					credential.type === sessionCredential.type &&
 					index !== sessionCredential.index &&
+					this.#deps.policies.routes(provider, credential) &&
 					!this.#deps.blocks.isBlocked(provider, providerKey, index) &&
 					this.#deps.affinity.allows(provider, sessionId, credential),
 			);

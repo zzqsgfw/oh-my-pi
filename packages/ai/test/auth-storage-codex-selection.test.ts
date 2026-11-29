@@ -417,6 +417,52 @@ describe("AuthStorage codex oauth ranking", () => {
 		await expectPrefers("acct-near", ["acct-far"]);
 	});
 
+	test("a negative priority is never called, even from a pin or when the other account is exhausted", async () => {
+		const probed: string[] = [];
+		makeStorage({
+			usageProviderResolver: provider =>
+				provider === CODEX
+					? {
+							id: CODEX,
+							parseRateLimitHeaders: parseCodexRateLimitHeaders,
+							async fetchUsage(params) {
+								const accountId = params.credential.accountId;
+								if (accountId) probed.push(accountId);
+								return accountId ? (usageByAccount.get(accountId) ?? null) : null;
+							},
+						}
+					: undefined,
+			accountPolicies: [
+				{ provider: CODEX, account: { email: "live@example.com" }, priority: 1 },
+				{ provider: CODEX, account: { email: "parked@example.com" }, priority: -1 },
+			],
+		});
+		await codexPool({
+			"acct-live": [
+				[0.2, HOUR_MS],
+				[0.2, HOUR_MS],
+			],
+			"acct-parked": [
+				[0.1, HOUR_MS],
+				[0.1, HOUR_MS],
+			],
+		});
+		const parked = authStorage.oauth.accounts(CODEX).find(account => account.email === "parked@example.com");
+		if (!parked) throw new Error("expected the parked account");
+		expect(authStorage.sessions.pin(CODEX, "pinned-parked", parked.credentialId)).toBe(true);
+		expect(await authStorage.keys.get(CODEX, "pinned-parked")).toBe("api-acct-live");
+		expect(probed).not.toContain("acct-parked");
+
+		setCodexUsage("acct-live", [1, 30 * MIN], [1, 30 * MIN]);
+		expect(await authStorage.keys.get(CODEX, "exhausted-live")).toBe("api-acct-live");
+		expect(probed).not.toContain("acct-parked");
+		await authStorage.usage.reports({ provider: CODEX });
+		expect(probed).not.toContain("acct-parked");
+
+		await addAccounts(["acct-parked"]);
+		expect(await authStorage.keys.get(CODEX, "only-parked")).toBeUndefined();
+	});
+
 	test("account priority overrides reset-aware ranking and ignores policies for absent accounts", async () => {
 		makeStorage({
 			accountPolicies: [

@@ -116,6 +116,8 @@ export interface UsageServiceDeps {
 	requestTimeoutMs: number;
 	/** The key inference would send (the auth cascade); `usesRequestKey` adapters probe with it. */
 	requestKey: (provider: Provider) => Promise<string | undefined>;
+	/** False for an OAuth account parked by a negative priority: do not probe it. */
+	routes: (provider: string, credential: AuthCredential) => boolean;
 	logger: UsageLogger;
 }
 
@@ -892,7 +894,7 @@ export class UsageService implements UsageApi {
 			if (oauthTokenEnv) {
 				let hasUsableStoredOAuthCredential = false;
 				for (const entry of entries) {
-					if (entry.credential.type !== "oauth") continue;
+					if (entry.credential.type !== "oauth" || !this.#deps.routes(providerId, entry.credential)) continue;
 					const request = oauthUsageRequest(provider, entry.credential, baseUrl);
 					if (providerImpl.supports && !providerImpl.supports(request)) continue;
 					// Same stored-row attribution contract as the generic loop
@@ -911,6 +913,7 @@ export class UsageService implements UsageApi {
 
 			for (const entry of entries) {
 				const credential = entry.credential;
+				if (credential.type === "oauth" && !this.#deps.routes(providerId, credential)) continue;
 				let request: UsageRequestDescriptor;
 				if (credential.type === "api_key") {
 					// Stored keys may be references (env var name, "!command") —
