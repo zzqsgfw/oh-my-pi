@@ -28,6 +28,7 @@ import type {
 } from "@oh-my-pi/pi-ai/types";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
+import { getBundledModel } from "@oh-my-pi/pi-catalog";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
@@ -448,6 +449,20 @@ describe("openai-codex streaming", () => {
 		const { body } = fetchMock.requests[0]!;
 		expect(body.text).toEqual(text);
 		if (reasoning) expect(body.reasoning).toEqual(reasoning);
+	});
+
+	it("sends gpt-6.2-sol its lowest effort when reasoning is disabled", async () => {
+		const bundled = getBundledModel("openai-codex", "gpt-6.2-sol");
+		const model = { ...bundled, preferWebsockets: false };
+		const fetchMock = captureFetch();
+		const result = await streamSimple(model, createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			fetch: fetchMock,
+			disableReasoning: true,
+		}).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(fetchMock.requests[0]?.body.reasoning).toMatchObject({ effort: "low" });
 	});
 
 	describe.each(["websocket", "sse"] as const)("%s streamed retry advice", transport => {
