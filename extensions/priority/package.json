@@ -1,0 +1,8 @@
+{
+  "name": "omp-priority",
+  "version": "1.0.0",
+  "description": "Slash command /priority to list and set openai-codex account priorities",
+  "omp": {
+    "extensions": ["./index.ts"]
+  }
+}

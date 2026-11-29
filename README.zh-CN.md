@@ -621,14 +621,22 @@ mcp:
 
 ### 从源码开始
 
+上面的安装方式（`curl https://omp.sh/install`、Homebrew、`bun install -g`）拿到的是已发布的二进制或安装包，不会运行这份检出。上游从源码启动用的就是 Bun：安装依赖、编译 native 插件、再把 `omp` 链出来。
+
 全新克隆的仓库需要先安装工作区依赖并构建本地 Rust/N-API 插件，源码版 CLI 才能启动。
 
 ```sh
 bun setup
-bun dev
 ```
 
-`bun setup` 会安装 Bun 工作区依赖并构建 `@oh-my-pi/pi-natives`。修改 Rust crate 或 `packages/natives` 后，请重新运行 `bun run build:native`。
+`bun setup` 会安装 Bun 工作区依赖、构建 `@oh-my-pi/pi-natives`，并把 `~/.bun/bin/omp` 链到 `packages/coding-agent/scripts/omp`。把 `~/.bun/bin` 放进 `PATH` 后直接运行 `omp`。`bun dev` 不经过这个链接，在仓库里启动同一个 CLI。修改 Rust crate 或 `packages/natives` 后，请重新运行 `bun run build:native`。
+
+本检出还带只在工作目录就是仓库根目录时生效的项目设置。omp 不会向上级目录查找这些设置。
+
+- `.omp/config.yml` 将 `tui.screen` 设为 `fullscreen`。
+- `.omp/extensions/priority` 链接到 `extensions/priority`。omp 在这里发现 `/priority`。
+
+登录态、模型角色和账号优先级留在每台机器自己的 `~/.omp/agent/config.yml`。要在其他目录也使用 `/priority`，把本克隆的 `extensions/priority` 路径写进那个用户文件。不要提交它。
 
 Nix 用户可以获得固定版本的 Bun 和 Rust 工具链以及所有原生构建依赖：
 
