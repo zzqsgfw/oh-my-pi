@@ -190,8 +190,8 @@ export const todoPresenter: ToolPresenter<TodoArgs, TodoDetails> = {
 					term={{ touched: touchedPhases(args, phases, details), struck }}
 				/>
 			),
+			// The dock HUD is the live plan. A result starts as one progress line; expanding the card shows this snapshot.
 			preview: "none",
-			open: true,
 		};
 	},
 };
