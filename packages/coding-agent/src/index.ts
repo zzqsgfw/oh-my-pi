@@ -34,6 +34,13 @@ export * from "./extensibility/custom-tools";
 export type * from "./extensibility/extensions";
 // Extension types and utilities
 export * from "./extensibility/extensions";
+export {
+	blockProviderRequest,
+	isProviderRequestBlock,
+	PROVIDER_REQUEST_BLOCK,
+	ProviderRequestBlockedError,
+	type ProviderRequestBlock,
+} from "./extensibility/extensions/provider-request-block";
 // Hook system types (legacy re-export)
 // Skills
 export * from "./extensibility/skills";
