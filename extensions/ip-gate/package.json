@@ -1,0 +1,10 @@
+{
+	"name": "omp-ip-gate",
+	"version": "1.0.0",
+	"description": "IP gate: lock the model egress state and stop conversations when codex/claude traffic would leave from a different IP",
+	"omp": {
+		"extensions": [
+			"./index.ts"
+		]
+	}
+}

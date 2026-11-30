@@ -63,6 +63,7 @@ import {
 	notifyTranscriptPresentersChanged,
 	readTranscriptPresentation,
 } from "../../session/transcript/transcript-presentation";
+import { isProviderRequestBlock, ProviderRequestBlockedError } from "./provider-request-block";
 import type {
 	AfterProviderResponseEvent,
 	AssistantMessageRewriteEvent,
@@ -3012,6 +3013,9 @@ export class ExtensionRunner {
 					undefined,
 					signal,
 				);
+				if (isProviderRequestBlock(handlerResult)) {
+					throw new ProviderRequestBlockedError(handlerResult.reason);
+				}
 				if (handlerResult !== undefined) {
 					currentPayload = handlerResult;
 				}
