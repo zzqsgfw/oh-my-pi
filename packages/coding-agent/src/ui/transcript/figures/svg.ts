@@ -109,6 +109,20 @@ export function closePartialSvg(source: string): string | null {
 	return out;
 }
 
+const SVG_PREAMBLE = /^(?:\uFEFF)?(?:<\?xml\b[^?]*\?>\s*)?(?:<!doctype\b[^>]*>\s*)?/i;
+
+/**
+ * A finished SVG document: optional XML or doctype preamble, a root `<svg>`,
+ * and that root closed in the source itself. A fragment, a mention, or a
+ * tree still waiting on `</svg>` is null.
+ */
+export function svgDocument(source: string): string | null {
+	const body = source.trim().replace(SVG_PREAMBLE, "");
+	if (!/^<svg[\s>/]/i.test(body)) return null;
+	if (!/<\/svg>\s*$/i.test(body) && !/^<svg\b[^>]*\/>\s*$/i.test(body)) return null;
+	return closePartialSvg(body);
+}
+
 const VAR_REFERENCE = /var\(\s*--([\w-]+)\s*(?:,\s*([^)]*))?\)/g;
 const ROOT_TAG = /<svg\b[^>]*>/i;
 

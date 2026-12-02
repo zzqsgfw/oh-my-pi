@@ -6,14 +6,17 @@
  *
  * While the reply streams it is one streaming `md` node (figures appear once
  * it settles). With images off, SVG fences and tables stay code and tables;
- * embeds still show as notes. Where a terminal cannot draw a figure, an SVG
- * fence shows its code and a chart nothing (see the terminal look).
+ * embeds still show as notes. A settled reply also lifts a finished SVG
+ * document written as a raw `<svg>` block or inside an `xml` / `html` fence.
+ * Where a terminal cannot place an image, the raster draws as colored
+ * half-blocks; the source is the last resort (see the terminal look).
  *
  * Terminal look: `src/ui/styles/figures/figure.ts` (`omp.figures`).
  */
 import { computed, effect, For, type JSXNode, type Reactive, read, Show, untrack } from "@oh-my-pi/pi-tui";
-import { lexMarkdown, linkDefinitions } from "@oh-my-pi/pi-tui/text/markdown/lexer";
+import { lexMarkdown, linkDefinitions, type Tokens } from "@oh-my-pi/pi-tui/text/markdown/lexer";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "./embed";
+import { svgDocument } from "./svg";
 import { fenced, type FigureOptions, RasterImage, SvgRaster } from "./svg-figure";
 import type { FigureTerm } from "./svg-figure";
 import { TableChart, tableChartSvg } from "./table-chart";
@@ -36,12 +39,25 @@ export interface FigureMarkdownOptions extends FigureOptions {
 	readonly host?: EmbedHost;
 }
 
-const SVG_FENCE = /^ {0,3}(?:`{3,}|~{3,})[ \t]*svg[ \t]*(?=[\r\n]|$)/m;
+const SVG_FENCE =
+	/^ {0,3}(?:`{3,}|~{3,})[ \t]*(?:svg|svg\+xml|xml|html|xhtml)[ \t]*$|^ {0,3}(?:`{3,}|~{3,})[ \t]*\r?\n[ \t]*<svg[\s>/]/im;
+const BARE_SVG = /^[ \t]*<svg[\s>/]/im;
 const EMBED_LINE = /^ {0,3}<(?:img|iframe)\b/im;
+const SVG_LANG = new Set(["svg", "svg+xml"]);
+const SVG_DOC_LANG = new Set(["", "xml", "html", "xhtml"]);
 
 /** Cheap check before lexing a reply; false positives stay Markdown. */
 export function mightHaveFigures(text: string, svg: boolean, embeds: boolean): boolean {
-	return (svg && SVG_FENCE.test(text)) || (embeds && EMBED_LINE.test(text));
+	return (svg && (SVG_FENCE.test(text) || BARE_SVG.test(text))) || (embeds && EMBED_LINE.test(text));
+}
+
+/** The SVG inside a closed fence, when the fence is an SVG or its body is a finished SVG document. */
+function svgFenceSource(token: Tokens.Code): string | null {
+	if (!closedFence(token.raw)) return null;
+	const lang = token.lang?.trim().toLowerCase() ?? "";
+	if (SVG_LANG.has(lang)) return token.text;
+	if (SVG_DOC_LANG.has(lang)) return svgDocument(token.text);
+	return null;
 }
 
 function closedFence(raw: string): boolean {
@@ -72,16 +88,23 @@ export function figureSegments(
 	// Reference links can use definitions on either side of a figure.
 	const definitions = linkDefinitions(tokens);
 	for (const token of tokens) {
-		if (
-			options.showImages &&
-			options.renderSvg !== false &&
-			token.type === "code" &&
-			token.lang?.trim() === "svg" &&
-			closedFence(token.raw)
-		) {
-			flush();
-			segments.push({ kind: "svg", source: token.text });
-			continue;
+		if (options.showImages && options.renderSvg !== false) {
+			if (token.type === "code") {
+				const source = svgFenceSource(token as Tokens.Code);
+				if (source) {
+					flush();
+					segments.push({ kind: "svg", source });
+					continue;
+				}
+			}
+			if (token.type === "html" || token.type === "paragraph") {
+				const source = svgDocument(token.raw);
+				if (source) {
+					flush();
+					segments.push({ kind: "svg", source });
+					continue;
+				}
+			}
 		}
 		if (options.renderEmbeds !== false) {
 			if (token.type === "html" && addEmbed(token.raw)) continue;
