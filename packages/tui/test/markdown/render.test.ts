@@ -537,3 +537,40 @@ describe("blockRows cache invalidation", () => {
 		expect(tsUrlRows.join("\n")).toContain("\x1b]8;;http://example.com/a/b\x07");
 	});
 });
+
+describe("math fences", () => {
+	it("typesets a latex fence instead of printing the source", () => {
+		for (const lang of ["latex", "tex", "math"]) {
+			const rows = plain(`\`\`\`${lang}\ne^{i\\pi} + 1 = 0\n\`\`\``, 40).map(row => row.trimEnd());
+			expect(rows.join("\n")).toContain("π");
+			expect(rows.some(row => row.includes("```") || row.includes("e^{"))).toBe(false);
+		}
+	});
+
+	it("draws a fence's own display wrapper and joins its source lines", () => {
+		const source = [
+			"```latex",
+			String.raw`\[`,
+			String.raw`\sin x`,
+			String.raw`= x - \frac{x^3}{3!} + \frac{x^5}{5!} - \frac{x^7}{7!} + \cdots`,
+			String.raw`= \sum_{n=0}^{\infty} (-1)^n \frac{x^{2n+1}}{(2n+1)!}.`,
+			String.raw`\]`,
+			"```",
+		].join("\n");
+		const rows = plain(source, 80).map(row => row.trimEnd());
+		expect(rows).toHaveLength(3);
+		expect(rows.some(row => row.includes("\\[") || row.includes("\\]"))).toBe(false);
+		expect(rows[0]).toContain("x²ⁿ⁺¹");
+		expect(rows[1]).toContain("sin x = x");
+		expect(rows[1]).toContain("∑");
+	});
+
+	it("keeps an explicit row break inside a latex fence", () => {
+		const rows = plain(["```math", String.raw`a = b \\ c = d`, "```"].join("\n"), 40).map(row => row.trimEnd());
+		expect(rows).toEqual(["a = b", "c = d"]);
+	});
+
+	it("keeps an empty latex fence as a code fence", () => {
+		expect(plain("```latex\n\n```", 40).some(row => row.includes("```"))).toBe(true);
+	});
+});

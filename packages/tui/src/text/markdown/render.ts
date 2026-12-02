@@ -14,7 +14,7 @@ import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { type Theme, themeCacheId } from "../../theme/contract";
 import { highlightCode, supportsLanguage } from "../highlight";
 import { type LatexOptions, latexToUnicode } from "../latex";
-import { latexToBlock } from "../latex-block";
+import { latexFenceToBlock, latexToBlock } from "../latex-block";
 import { textSized } from "../osc";
 import { stripControl } from "../sanitize";
 import { tokens as ansiTokens } from "../ansi";
@@ -359,10 +359,15 @@ function frameBar(theme: Theme, width: number, lang?: string): string {
 	const label = truncate(text, room, "…");
 	return `${dash.repeat(2)} ${label} ${dash.repeat(width - 4 - visibleWidth(label))}`;
 }
+const MATH_FENCE = new Set(["latex", "tex", "math"]);
 
 function renderCode(r: Renderer, token: Tokens.Code, width: number): Row[] {
 	const { styles, options } = r;
 	const lang = fenceLanguage(token);
+	if (lang !== undefined && MATH_FENCE.has(lang.toLowerCase())) {
+		const rows = latexFenceToBlock(token.text);
+		if (rows.length > 0) return rows.map(row => (visibleWidth(row) > width ? truncate(row, width, "") : row));
+	}
 	if (lang === "mermaid" && options.mermaid !== false) {
 		const art = mermaidRows(token.text, width, options.theme);
 		if (art) return art.map(row => (visibleWidth(row) > width ? truncate(row, width, "") : row));
