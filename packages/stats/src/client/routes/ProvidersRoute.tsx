@@ -273,19 +273,33 @@ export function ProvidersRoute({ active, range }: ProvidersRouteProps) {
 	);
 }
 
+/** Gemini quota first in the Antigravity view: Gemini 5h, Gemini weekly, Claude/GPT 5h, Claude/GPT weekly. */
+function windowPriority(insight: ProviderWindowInsight): number {
+	if (insight.provider !== "antigravity-cli") return 10;
+	const label = insight.windowLabel.toLowerCase();
+	const group = label.includes("gemini") ? 0 : label.includes("claude") || label.includes("gpt") ? 1 : 2;
+	const bucket = /five hour|5h/.test(label) ? 0 : /weekly|week|1w/.test(label) ? 1 : 2;
+	return group * 2 + bucket;
+}
+
+function sortWindowInsights(insights: readonly ProviderWindowInsight[]): ProviderWindowInsight[] {
+	return [...insights].sort(
+		(a, b) =>
+			windowPriority(a) - windowPriority(b) ||
+			a.provider.localeCompare(b.provider) ||
+			b.fractionConsumed - a.fractionConsumed,
+	);
+}
+
 /**
  * The window charted below the insights table: the user's pick when it still
- * exists, else the first window of the picked provider, else the most-burned
- * window (the insights table's first row).
+ * exists, else the first window of the picked provider, else the first
+ * priority window (Gemini before Claude/GPT).
  */
 function resolveWindow(insights: readonly ProviderWindowInsight[], picked: WindowRef | null): WindowRef | null {
-	if (picked && insights.some(i => i.provider === picked.provider && i.windowKey === picked.windowKey)) return picked;
-	const fallback =
-		(picked && insights.find(i => i.provider === picked.provider)) ||
-		insights.reduce<ProviderWindowInsight | undefined>(
-			(top, i) => (top === undefined || i.fractionConsumed > top.fractionConsumed ? i : top),
-			undefined,
-		);
+	const ordered = sortWindowInsights(insights);
+	if (picked && ordered.some(i => i.provider === picked.provider && i.windowKey === picked.windowKey)) return picked;
+	const fallback = (picked && ordered.find(i => i.provider === picked.provider)) || ordered[0];
 	return fallback ? { provider: fallback.provider, windowKey: fallback.windowKey } : null;
 }
 
@@ -582,12 +596,12 @@ function WindowInsightsTable({
 	selected: WindowRef | null;
 	onSelect: (ref: WindowRef) => void;
 }) {
+	const rows = useMemo(() => sortWindowInsights(insights), [insights]);
 	return (
 		<Table
-			rows={insights}
+			rows={rows}
 			rowKey={i => `${i.provider}::${i.windowKey}`}
 			columns={INSIGHT_COLUMNS}
-			initialSort={{ key: "consumed", dir: "desc" }}
 			limit={12}
 			selectedKey={selected ? `${selected.provider}::${selected.windowKey}` : null}
 			onRowClick={i => onSelect({ provider: i.provider, windowKey: i.windowKey })}
@@ -763,9 +777,10 @@ function WindowUtilizationCard({
 	const providers = useMemo(() => [...new Set((insights ?? []).map(i => i.provider))], [insights]);
 	const windows = useMemo(
 		() =>
-			(insights ?? [])
-				.filter(i => i.provider === selected?.provider)
-				.map(i => ({ key: i.windowKey, label: i.windowLabel })),
+			sortWindowInsights((insights ?? []).filter(i => i.provider === selected?.provider)).map(i => ({
+				key: i.windowKey,
+				label: i.windowLabel,
+			})),
 		[insights, selected?.provider],
 	);
 	// While another provider's series are still on screen, show none of them.
