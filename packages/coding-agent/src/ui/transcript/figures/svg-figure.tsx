@@ -21,6 +21,7 @@ import {
 	signal,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import type { TspImageProps } from "@oh-my-pi/pi-wire";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { holdSettle } from "../../shell/transcript";
@@ -162,6 +163,7 @@ export function RasterImage(props: {
 	readonly name?: string;
 	readonly nodeKey?: string;
 	readonly term?: Readonly<Record<string, unknown>>;
+	readonly max?: TspImageProps["max"];
 }): JSXNode {
 	const raster = props.raster;
 	return (
@@ -171,6 +173,7 @@ export function RasterImage(props: {
 			blob={raster.blob}
 			w={raster.w}
 			h={raster.h}
+			max={props.max}
 			alt={rasterLabel(props.name ?? "svg", raster)}
 			term={props.term}
 		/>

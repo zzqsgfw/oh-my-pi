@@ -31,9 +31,11 @@ import { bareModelId } from "../identity/id";
 import { resolveModelReference } from "../identity/reference";
 import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
 import { type GeneratedProvider, getBundledModel, getBundledModels, getBundledProviders } from "../models";
+import { datedCost } from "../pricing";
 import {
 	KIND_API_KINDS,
 	MODEL_KINDS,
+	SAMPLING_PARAMETER_NAMES,
 	type Api,
 	type FetchImpl,
 	type Model,
@@ -138,17 +140,15 @@ interface CatalogSession {
 }
 
 const defaultCatalogSession: CatalogSession = { inflight: null, payload: undefined, etag: null, hasPayload: false };
-const kCatalogSession = Symbol("catalog.session");
-type SessionTaggedFetch = FetchImpl & { [kCatalogSession]?: CatalogSession };
+const catalogSessionsByFetch = new WeakMap<FetchImpl, CatalogSession>();
 
 function getCatalogSession(fetchImpl: FetchImpl | undefined): CatalogSession {
 	if (!fetchImpl) return defaultCatalogSession;
-	return ((fetchImpl as SessionTaggedFetch)[kCatalogSession] ??= {
-		inflight: null,
-		payload: undefined,
-		etag: null,
-		hasPayload: false,
-	});
+	const existing = catalogSessionsByFetch.get(fetchImpl);
+	if (existing) return existing;
+	const created: CatalogSession = { inflight: null, payload: undefined, etag: null, hasPayload: false };
+	catalogSessionsByFetch.set(fetchImpl, created);
+	return created;
 }
 
 function waitForCatalogRequest<T>(request: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -250,11 +250,9 @@ function indexPublishedEffortLadders(payload: Record<string, unknown>): Publishe
 		withoutLadder: new Set<string>(),
 	};
 	const unshareable = new Set<string>();
-	for (const providerKey in payload) {
-		const models = (payload[providerKey] as { models?: unknown } | undefined)?.models;
-		if (!isRecord(models)) continue;
-		for (const modelId in models) {
-			const rawModel = models[modelId];
+	for (const [providerKey, provider] of Object.entries(payload)) {
+		if (!isRecord(provider) || !isRecord(provider.models)) continue;
+		for (const [modelId, rawModel] of Object.entries(provider.models)) {
 			if (!isRecord(rawModel)) continue;
 			const key = `${providerKey}\u0000${modelId}`;
 			const ladder = knownEffortLadder(
@@ -357,8 +355,7 @@ function mapAnthropicModelsDev(payload: unknown, baseUrl: string): ModelSpec<"an
 	const modelsValue = isRecord(payload) && isRecord(payload.anthropic) ? payload.anthropic.models : undefined;
 	if (!isRecord(modelsValue)) return [];
 	const models: ModelSpec<"anthropic-messages">[] = [];
-	for (const modelId in modelsValue) {
-		const rawModel = modelsValue[modelId];
+	for (const [modelId, rawModel] of Object.entries(modelsValue)) {
 		if (!isRecord(rawModel)) continue;
 		const model = rawModel as ModelsDevModel;
 		if (model.tool_call !== true) continue;
@@ -571,8 +568,7 @@ async function fetchOllamaShowMetadata(
 			? payload.capabilities.filter((item): item is string => typeof item === "string")
 			: undefined;
 		let contextWindow: number | undefined;
-		for (const key in payload.model_info) {
-			const value = payload.model_info[key];
+		for (const [key, value] of Object.entries(payload.model_info ?? {})) {
 			if (typeof value !== "number" || value <= 0) continue;
 			if (key.endsWith(".context_length") || key.endsWith(".num_ctx") || key.endsWith(".context_window")) {
 				contextWindow = value;
@@ -653,8 +649,6 @@ type OpenAICompatibleModelManagerBuilderOptions<TApi extends Api> = Omit<
 > & {
 	api: TApi;
 	providerId: GeneratedProvider;
-	/** Discovery and model base URL when the config sets none. */
-	defaultBaseUrl: string;
 	config?: ProviderConfig;
 	headers?: SimpleProviderDiscoveryHeaders;
 	/** Without a configured key the manager serves only the bundled roster. */
@@ -666,45 +660,65 @@ type OpenAICompatibleModelManagerBuilderOptions<TApi extends Api> = Omit<
 		FetchOpenAICompatibleModelsOptions<TApi>,
 		"query" | "retryWithoutApiKeyOnUnauthorized" | "throwOnError" | "timeoutMs"
 	>;
-	filterModel?: (
-		entry: OpenAICompatibleModelRecord,
-		model: ModelSpec<TApi>,
-		references: Map<string, ModelSpec<TApi>>,
-	) => boolean;
-	mapModel: (
-		entry: OpenAICompatibleModelRecord,
-		defaults: ModelSpec<TApi>,
-		reference: ModelSpec<TApi> | undefined,
-		references: Map<string, ModelSpec<TApi>>,
-	) => ModelSpec<TApi> | null;
-};
+} &
+	// Normalized or fixed endpoints supply their credential explicitly; a supplier is read on refresh.
+	(
+		| { defaultBaseUrl: string; baseUrl?: never; apiKey?: never }
+		| { defaultBaseUrl?: never; baseUrl: string; apiKey: string | undefined | (() => string | undefined) }
+	) &
+	(
+		| ({ withoutBundledReferences: true } & Pick<
+				FetchOpenAICompatibleModelsOptions<TApi>,
+				"mapModel" | "filterModel"
+		  >)
+		| {
+				withoutBundledReferences?: false;
+				filterModel?: (
+					entry: OpenAICompatibleModelRecord,
+					model: ModelSpec<TApi>,
+					references: Map<string, ModelSpec<TApi>>,
+				) => boolean;
+				mapModel: (
+					entry: OpenAICompatibleModelRecord,
+					defaults: ModelSpec<TApi>,
+					reference: ModelSpec<TApi> | undefined,
+					references: Map<string, ModelSpec<TApi>>,
+				) => ModelSpec<TApi> | null;
+		  }
+	);
 
 function createOpenAICompatibleModelManagerOptions<TApi extends Api>({
 	api,
 	providerId,
 	defaultBaseUrl,
+	baseUrl: resolvedBaseUrl,
+	apiKey: resolvedApiKey,
 	config,
 	headers,
 	requireApiKey,
 	skipPublishedEffortLadders,
 	discovery,
+	withoutBundledReferences,
 	filterModel,
 	mapModel,
 	...manager
 }: OpenAICompatibleModelManagerBuilderOptions<TApi>): ModelManagerOptions<TApi> {
-	const apiKey = config?.apiKey;
-	const baseUrl = config?.baseUrl ?? defaultBaseUrl;
-	const references = createBundledReferenceMap<TApi>(providerId);
+	const apiKey = defaultBaseUrl === undefined ? resolvedApiKey : config?.apiKey;
+	const baseUrl = defaultBaseUrl === undefined ? resolvedBaseUrl : (config?.baseUrl ?? defaultBaseUrl);
+	const options: FetchOpenAICompatibleModelsOptions<TApi> = { api, provider: providerId, baseUrl, ...discovery };
+	if (withoutBundledReferences) {
+		options.mapModel = mapModel;
+		options.filterModel = filterModel;
+	} else {
+		const references = createBundledReferenceMap<TApi>(providerId);
+		options.mapModel = (entry, defaults) => mapModel(entry, defaults, references.get(defaults.id), references);
+		if (filterModel) options.filterModel = (entry, model) => filterModel(entry, model, references);
+	}
 	const fetchModels = () =>
-		fetchOpenAICompatibleModels<TApi>({
-			api,
-			provider: providerId,
-			baseUrl,
-			apiKey,
-			...discovery,
+		fetchOpenAICompatibleModels({
+			...options,
+			apiKey: typeof apiKey === "function" ? apiKey() : apiKey,
 			...(headers && { headers: typeof headers === "function" ? headers() : headers }),
-			...(filterModel && { filterModel: (entry, model) => filterModel(entry, model, references) }),
-			mapModel: (entry, defaults) => mapModel(entry, defaults, references.get(defaults.id), references),
 			fetch: config?.fetch,
 		});
 	return {
@@ -718,7 +732,7 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>({
 	};
 }
 
-function createSimpleOpenAICompletionsOptions(
+export function createSimpleOpenAICompletionsOptions(
 	providerId: Parameters<typeof getBundledModels>[0],
 	defaultBaseUrl: string,
 	config?: SimpleProviderConfig,
@@ -832,13 +846,14 @@ function mapUmansModelInfo(
 async function fetchUmansModelsInfo(
 	baseUrl: string,
 	references: Map<string, ModelSpec<"anthropic-messages">>,
-	config?: ProviderConfig,
+	apiKey: string | undefined,
+	fetch?: FetchImpl,
 ): Promise<ModelSpec<"anthropic-messages">[] | null> {
 	const headers: Record<string, string> = { Accept: "application/json" };
-	if (config?.apiKey) headers["x-api-key"] = config.apiKey;
+	if (apiKey) headers["x-api-key"] = apiKey;
 	let payload: unknown;
 	try {
-		const response = await discoveryFetch(config?.fetch)(`${toAnthropicDiscoveryBaseUrl(baseUrl)}/models/info`, {
+		const response = await discoveryFetch(fetch)(`${toAnthropicDiscoveryBaseUrl(baseUrl)}/models/info`, {
 			method: "GET",
 			headers,
 		});
@@ -849,21 +864,21 @@ async function fetchUmansModelsInfo(
 	}
 	if (!isRecord(payload)) return null;
 	const models: ModelSpec<"anthropic-messages">[] = [];
-	for (const modelId in payload) {
-		const value = payload[modelId];
+	for (const [modelId, value] of Object.entries(payload)) {
 		if (modelId && isRecord(value)) models.push(mapUmansModelInfo(modelId, value, baseUrl, references.get(modelId)));
 	}
 	return models.sort((left, right) => left.id.localeCompare(right.id));
 }
 
 export function umansModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"anthropic-messages"> {
+	const apiKey = config?.apiKey;
 	const baseUrl = withoutV1Suffix(normalizeAnthropicBaseUrl(config?.baseUrl, UMANS_BASE_URL));
 	const references = createBundledReferenceMap<"anthropic-messages">("umans");
 	return {
 		providerId: "umans",
 		dynamicModelsAuthoritative: true,
 		dropCachedModelIdsOnStaticMismatch: ["umans-glm-5.1", "umans-glm-5.2"],
-		fetchDynamicModels: () => fetchUmansModelsInfo(baseUrl, references, config),
+		fetchDynamicModels: () => fetchUmansModelsInfo(baseUrl, references, apiKey, config?.fetch),
 	};
 }
 const OPENAI_API_BASE_URL = "https://api.openai.com/v1";
@@ -970,7 +985,14 @@ export function groqModelManagerOptions(config?: ProviderConfig): ModelManagerOp
 }
 
 export function cerebrasModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
-	return createSimpleOpenAICompletionsOptions("cerebras", "https://api.cerebras.ai/v1", config);
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "cerebras",
+		defaultBaseUrl: "https://api.cerebras.ai/v1",
+		config,
+		requireApiKey: true,
+		mapModel: mapWithBundledReference,
+	});
 }
 
 /** A SambaNova per-token USD rate as per-million; `absent` for a missing field, `undefined` when unreadable. */
@@ -1171,11 +1193,12 @@ function mapDeepinfraModel(
 async function fetchDeepinfraModels(
 	baseUrl: string,
 	references: Map<string, ModelSpec<"openai-completions">>,
-	config?: ProviderConfig,
+	apiKey: string | undefined,
+	fetch?: FetchImpl,
 ): Promise<ModelSpec<"openai-completions">[] | null> {
 	const headers: Record<string, string> = { Accept: "application/json" };
-	if (config?.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
-	const fetchImpl = discoveryFetch(config?.fetch);
+	if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+	const fetchImpl = discoveryFetch(fetch);
 	let payload: unknown;
 	try {
 		const response = await withOpenAICompatibleDiscoveryTimeout(
@@ -1200,6 +1223,7 @@ async function fetchDeepinfraModels(
 
 /** DeepInfra's catalog endpoint is public, so discovery works without an API key. */
 export function deepinfraModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
 	const baseUrl = (config?.baseUrl ?? DEEPINFRA_BASE_URL).replace(/\/$/, "");
 	const references = createBundledReferenceMap<"openai-completions">("deepinfra");
 	return {
@@ -1207,7 +1231,7 @@ export function deepinfraModelManagerOptions(config?: ProviderConfig): ModelMana
 		dynamicModelsAuthoritative: true,
 		// `vision`/`vlm` tags are the whole truth for modality on this host.
 		dynamicInputAuthoritative: true,
-		fetchDynamicModels: () => fetchDeepinfraModels(baseUrl, references, config),
+		fetchDynamicModels: () => fetchDeepinfraModels(baseUrl, references, apiKey, config?.fetch),
 	};
 }
 
@@ -1473,6 +1497,7 @@ function createSiliconFlowModelManagerOptions(
 	config?: ProviderConfig,
 ): ModelManagerOptions<"openai-completions"> {
 	const apiKey = config?.apiKey;
+	const baseUrl = config?.baseUrl ?? defaultBaseUrl;
 	return {
 		providerId,
 		cacheProviderId: resolveModelCacheProviderId(providerId),
@@ -1491,7 +1516,7 @@ function createSiliconFlowModelManagerOptions(
 				return fetchOpenAICompatibleModels({
 					api: "openai-completions",
 					provider: providerId,
-					baseUrl: config?.baseUrl ?? defaultBaseUrl,
+					baseUrl,
 					apiKey,
 					// No per-model type field: non-chat models are dropped by id.
 					filterModel: (_entry, model) => {
@@ -1593,9 +1618,10 @@ async function fetchFireworksServerlessModels(
 	baseUrl: string,
 	apiKey: string,
 	bundledReferences: (publicModelId: string) => ModelSpec<"openai-completions"> | undefined,
-	fetch?: FetchImpl,
+	config?: ProviderConfig,
 ): Promise<ModelSpec<"openai-completions">[] | null> {
 	// Both loaders share one in-flight models.dev request.
+	const fetch = config?.fetch;
 	const [modelsDevReferences, fireworksRows] = await Promise.all([
 		loadModelsDevReferences<"openai-completions">(fetch),
 		loadModelsDevModels(FIREWORKS_MODELS_DEV_DESCRIPTORS, fetch),
@@ -1608,7 +1634,7 @@ async function fetchFireworksServerlessModels(
 	} catch {
 		return null;
 	}
-	const fetchImpl = discoveryFetch(fetch);
+	const fetchImpl = discoveryFetch(config?.fetch);
 	const collected = new Map<string, ModelSpec<"openai-completions">>();
 	let pageToken = "";
 	for (let page = 0; page < 25; page++) {
@@ -1710,7 +1736,7 @@ export function fireworksModelManagerOptions(config?: ProviderConfig): ModelMana
 	return {
 		providerId: "fireworks",
 		...(apiKey && {
-			fetchDynamicModels: () => fetchFireworksServerlessModels(baseUrl, apiKey, bundledReferences, config?.fetch),
+			fetchDynamicModels: () => fetchFireworksServerlessModels(baseUrl, apiKey, bundledReferences, config),
 		}),
 	};
 }
@@ -1975,10 +2001,12 @@ export function waferServerlessModelManagerOptions(config?: ProviderConfig): Mod
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "wafer-serverless",
-		defaultBaseUrl: baseUrl,
+		baseUrl,
+		apiKey: config?.apiKey,
 		config,
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
+		withoutBundledReferences: true,
 		mapModel: (entry, defaults) => {
 			// The `wafer` envelope carries capabilities and internal wholesale pricing.
 			const wafer = isRecord(entry.wafer) ? entry.wafer : {};
@@ -2217,6 +2245,7 @@ export function opencodeGoModelManagerOptions(config?: ProviderConfig): ModelMan
 }
 
 export function ollamaModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-responses"> {
+	const apiKey = config?.apiKey;
 	const baseUrl = normalizeOllamaBaseUrl(config?.baseUrl);
 	const references = createBundledReferenceMap<"openai-responses">("ollama");
 	const resolveMetadata = createOllamaMetadataResolver(withoutV1Suffix(baseUrl), config?.fetch);
@@ -2228,7 +2257,7 @@ export function ollamaModelManagerOptions(config?: ProviderConfig): ModelManager
 				api: "openai-responses",
 				provider: "ollama",
 				baseUrl,
-				apiKey: config?.apiKey,
+				apiKey,
 				mapModel: (entry, defaults) => {
 					const reference = references.get(defaults.id);
 					if (reference) return mapWithBundledReference(entry, defaults, reference);
@@ -2356,9 +2385,11 @@ export function fetchOpenRouterChatModels(
 				},
 				contextWindow: toPositiveNumber(entry.context_length, baseModel.contextWindow),
 				maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), baseModel.maxTokens),
-				...(!params.includes("tool_choice") && {
-					compat: { ...baseModel.compat, supportsToolChoice: false },
-				}),
+				compat: {
+					...baseModel.compat,
+					...(!params.includes("tool_choice") && { supportsToolChoice: false }),
+					samplingParameters: SAMPLING_PARAMETER_NAMES.filter(parameter => params.includes(parameter)),
+				},
 			};
 		},
 		fetch: options.fetch,
@@ -2528,6 +2559,7 @@ function getZenMuxPricingValue(pricings: Record<string, unknown>, key: string): 
 }
 
 export function zenmuxModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<Api> {
+	const apiKey = config?.apiKey;
 	const normalized = normalizeAnthropicBaseUrl(config?.baseUrl, ZENMUX_OPENAI_BASE_URL);
 	const openAiBaseUrl = normalized.endsWith("/api/anthropic")
 		? normalized.replace("/api/anthropic", "/api/v1")
@@ -2536,8 +2568,10 @@ export function zenmuxModelManagerOptions(config?: ProviderConfig): ModelManager
 	return createOpenAICompatibleModelManagerOptions<Api>({
 		api: "openai-completions",
 		providerId: "zenmux",
-		defaultBaseUrl: openAiBaseUrl,
-		config: { ...config, baseUrl: openAiBaseUrl },
+		baseUrl: openAiBaseUrl,
+		apiKey,
+		config,
+		withoutBundledReferences: true,
 		skipPublishedEffortLadders: true,
 		mapModel: (entry, defaults) => {
 			const pricings = isRecord(entry.pricings) ? entry.pricings : {};
@@ -2574,6 +2608,7 @@ export function kiloModelManagerOptions(config?: ProviderConfig): ModelManagerOp
 		api: "openai-completions",
 		providerId: "kilo",
 		defaultBaseUrl: "https://api.kilo.ai/api/gateway",
+		withoutBundledReferences: true,
 		config,
 		skipPublishedEffortLadders: true,
 		mapModel: (entry, defaults) => ({ ...defaults, cost: perTokenPricingCost(entry.pricing) }),
@@ -2597,16 +2632,19 @@ export { ALIBABA_TOKEN_PLAN_BASE_URL };
 export function alibabaTokenPlanModelManagerOptions(
 	config?: ProviderConfig,
 ): ModelManagerOptions<"openai-completions"> {
-	const credential = config?.apiKey ? parseAlibabaTokenPlanCredential(config.apiKey) : undefined;
+	const apiKey = config?.apiKey;
+	const credential = apiKey ? parseAlibabaTokenPlanCredential(apiKey) : undefined;
 	const staticModels = seedModels<"openai-completions">("alibaba-token-plan");
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "alibaba-token-plan",
-		defaultBaseUrl: ALIBABA_TOKEN_PLAN_BASE_URL,
+		baseUrl: credential?.baseUrl ?? config?.baseUrl ?? ALIBABA_TOKEN_PLAN_BASE_URL,
 		// A region-locked credential only authenticates against its own region's endpoint (#6682).
-		config: { apiKey: credential?.token, baseUrl: credential?.baseUrl ?? config?.baseUrl, fetch: config?.fetch },
+		apiKey: credential?.token,
+		config,
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
+		withoutBundledReferences: true,
 		discovery: { throwOnError: true },
 		dynamicModelsAuthoritative: true,
 		staticModels,
@@ -2640,14 +2678,17 @@ export function alibabaTokenPlanModelManagerOptions(
 }
 
 export function vercelAiGatewayModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"anthropic-messages"> {
-	const gatewayUrl = (config?.baseUrl?.trim() ?? "https://ai-gateway.vercel.sh").replace(/\/+$/, "");
+	const apiKey = config?.apiKey;
+	const gatewayUrl = (config?.baseUrl?.trim() || "https://ai-gateway.vercel.sh").replace(/\/+$/, "");
 	const catalogBaseUrl = gatewayUrl === "" || gatewayUrl.endsWith("/v1") ? gatewayUrl : `${gatewayUrl}/v1`;
 	const baseUrl = withoutV1Suffix(gatewayUrl);
 	return createOpenAICompatibleModelManagerOptions({
 		api: "anthropic-messages",
 		providerId: "vercel-ai-gateway",
-		defaultBaseUrl: catalogBaseUrl,
-		config: { ...config, baseUrl: catalogBaseUrl },
+		baseUrl: catalogBaseUrl,
+		apiKey,
+		config,
+		withoutBundledReferences: true,
 		skipPublishedEffortLadders: true,
 		discovery: { retryWithoutApiKeyOnUnauthorized: true },
 		filterModel: entry => Array.isArray(entry.tags) && entry.tags.includes("tool-use"),
@@ -2712,15 +2753,18 @@ export function kimiCodeModelManagerOptions(
 	if (!baseUrl) {
 		throw new Error(`provider \`${provider}\` declares no managed base URL (\`base-url\` in providers/<id>.kdl)`);
 	}
+	const apiKey = config?.apiKey;
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: provider,
-		defaultBaseUrl: baseUrl,
+		baseUrl,
+		apiKey,
 		config,
 		headers: { "User-Agent": "KimiCLI/1.0", "X-Msh-Platform": "kimi_cli" },
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
-		cacheProviderId: resolveModelCacheProviderId(provider, { apiKey: config?.apiKey, baseUrl }),
+		withoutBundledReferences: true,
+		cacheProviderId: resolveModelCacheProviderId(provider, { apiKey, baseUrl }),
 		dynamicModelsAuthoritative: true,
 		mapModel: (entry, defaults) => {
 			const reasoning = kimiSupportsReasoning(entry, defaults.id);
@@ -3285,6 +3329,7 @@ function toV1BaseUrl(baseUrl: string | undefined, fallback: string): string {
 function seededResponsesManagerOptions(
 	providerId: GeneratedProvider,
 	baseUrl: string,
+	apiKey: string | undefined,
 	config: ProviderConfig | undefined,
 	patchUnseeded: (model: ModelSpec<"openai-responses">) => ModelSpec<"openai-responses">,
 ): ModelManagerOptions<"openai-responses"> {
@@ -3293,8 +3338,9 @@ function seededResponsesManagerOptions(
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-responses",
 		providerId,
-		defaultBaseUrl: baseUrl,
-		config: { ...config, baseUrl },
+		baseUrl,
+		apiKey,
+		config,
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
 		dynamicModelsAuthoritative: true,
@@ -3308,11 +3354,12 @@ function seededResponsesManagerOptions(
 }
 
 export function sakanaModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-responses"> {
+	const apiKey = config?.apiKey;
 	const baseUrl = toV1BaseUrl(
 		config?.baseUrl ?? Bun.env.SAKANA_BASE_URL ?? Bun.env.FUGU_BASE_URL,
 		"https://api.sakana.ai/v1",
 	);
-	return seededResponsesManagerOptions("sakana", baseUrl, config, model =>
+	return seededResponsesManagerOptions("sakana", baseUrl, apiKey, config, model =>
 		/^fugu(?:$|-)/i.test(model.id)
 			? {
 					...model,
@@ -3326,8 +3373,12 @@ export function sakanaModelManagerOptions(config?: ProviderConfig): ModelManager
 
 export function abliterationModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-responses"> {
 	// Every abliteration.ai model reasons, but `/v1/models` carries no capability metadata.
+	const apiKey = config?.apiKey;
 	const baseUrl = toV1BaseUrl(config?.baseUrl, "https://api.abliteration.ai/v1");
-	return seededResponsesManagerOptions("abliteration", baseUrl, config, model => ({ ...model, reasoning: true }));
+	return seededResponsesManagerOptions("abliteration", baseUrl, apiKey, config, model => ({
+		...model,
+		reasoning: true,
+	}));
 }
 
 /** Parse a discovered effort list, dropping unknown wire values; empty when absent or unrecognized. */
@@ -3339,10 +3390,11 @@ function parseWireEfforts(value: unknown): Effort[] {
 		: [];
 }
 
-/** ai& rows carry capabilities, an effort ladder, context, and per-1M prices in the org's billing currency. */
+/** ai& rows carry a blurb, capabilities, an effort ladder, context, and per-1M prices in the org's billing currency. */
 function mapAiandModel(
 	entry: OpenAICompatibleModelRecord,
 	defaults: ModelSpec<"openai-completions">,
+	reference: ModelSpec<"openai-completions"> | undefined,
 ): ModelSpec<"openai-completions"> {
 	const capabilities: unknown[] = Array.isArray(entry.capabilities) ? entry.capabilities : [];
 	const reasoning = Array.isArray(entry.capabilities) ? capabilities.includes("reasoning") : defaults.reasoning;
@@ -3361,7 +3413,8 @@ function mapAiandModel(
 	const usd = typeof entry.currency !== "string" || entry.currency === "usd";
 	return {
 		...defaults,
-		name: description ?? toModelName(entry.name, defaults.name),
+		name: toModelName(entry.name, reference?.name ?? defaults.name),
+		...(description && { description }),
 		reasoning,
 		input: capabilities.includes("vision") ? ["text", "image"] : ["text"],
 		cost: {
@@ -3377,12 +3430,14 @@ function mapAiandModel(
 
 /** ai& (aiand.com): org-scoped `/v1/models` metadata is authoritative over the bundled seed. */
 export function aiandModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
 	const baseUrl = toV1BaseUrl(config?.baseUrl ?? Bun.env.AIAND_BASE_URL, "https://api.aiand.com/v1");
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "aiand",
-		defaultBaseUrl: baseUrl,
-		config: { ...config, baseUrl },
+		baseUrl,
+		apiKey,
+		config,
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
 		dynamicModelsAuthoritative: true,
@@ -3901,12 +3956,17 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 	const supportsReasoning = getLiteLLMMetadataValue(entry, "supports_reasoning");
 	const supportsFunctionCalling = getLiteLLMMetadataValue(entry, "supports_function_calling");
 	const supportedOpenAIParams = getSupportedOpenAIParams(entry);
-	const supportsTools =
-		typeof supportsFunctionCalling === "boolean"
+	// LiteLLM's `ModelGroupInfo` coerces every capability it could not look up (a deployment missing from its
+	// cost map) to `false` and `supported_openai_params` to `[]`, so `/model_group/info` proves tool support
+	// only affirmatively; a defaulted `false` must not push a tool-capable model onto an in-band dialect (#21061).
+	const reportedFunctionCalling =
+		supportsFunctionCalling === true || (supportsFunctionCalling === false && endpoint !== "/model_group/info")
 			? supportsFunctionCalling
-			: (supportedOpenAIParams?.some(param =>
-					["tools", "tool_choice", "functions", "function_call"].includes(param),
-				) ?? reference?.supportsTools);
+			: undefined;
+	const reportedToolParams = supportedOpenAIParams?.length
+		? supportedOpenAIParams.some(param => ["tools", "tool_choice", "functions", "function_call"].includes(param))
+		: undefined;
+	const supportsTools = reportedFunctionCalling ?? reportedToolParams ?? reference?.supportsTools;
 	// Only provider-independent effort hints come from the reference: it resolves against the global
 	// catalog, so a colliding proxy alias must not inherit another provider's transport compat (#9938).
 	const referenceCompat = reference?.compat as OpenAICompat | undefined;
@@ -3959,7 +4019,7 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 		supportsReasoning,
 		hasContextWindow: reportedContextWindow !== null,
 		hasMaxTokens: reportedMaxTokens !== null,
-		hasToolMetadata: typeof supportsFunctionCalling === "boolean" || supportedOpenAIParams !== undefined,
+		hasToolMetadata: reportedFunctionCalling !== undefined || reportedToolParams !== undefined,
 		hasSupportedOpenAIParams: supportedOpenAIParams !== undefined,
 		hasMode: typeof getLiteLLMMetadataValue(entry, "mode") === "string",
 		hasDeploymentModelInfo: endpoint !== "/model_group/info",
@@ -4348,7 +4408,8 @@ export function vllmModelManagerOptions(config?: ProviderConfig): ModelManagerOp
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "vllm" as GeneratedProvider,
-		defaultBaseUrl: baseUrl,
+		baseUrl,
+		apiKey: config?.apiKey,
 		config,
 		skipPublishedEffortLadders: true,
 		cacheProviderId: resolveModelCacheProviderId("vllm", { baseUrl }),
@@ -4451,28 +4512,86 @@ function isCopilotSelectableModel(entry: OpenAICompatibleModelRecord): boolean {
 	return typeof type !== "string" || type === "chat";
 }
 
+/** Round per-1M token USD costs to 9 decimal places to avoid binary-float drift and `-0`. */
+function roundCopilotCost(value: number): number {
+	return Math.round(value * 1e9) / 1e9 || 0;
+}
+
+/** Convert a Copilot `token_prices` figure (cents per `batch_size` tokens, default 1M) to USD per 1M tokens. */
+function copilotPriceToPerMillion(price: number, batchSize: number | undefined): number {
+	const raw =
+		batchSize === undefined || batchSize === 1_000_000 ? price / 100 : (price * 1_000_000) / (batchSize * 100);
+	return roundCopilotCost(raw);
+}
+
 /**
- * Price a Copilot tier (hundredths of a dollar per 1M tokens). Omitted cache legs are unknown, not free:
- * they carry over from `inherited`, scaled by the input-price ratio under `tier-cache-follows-input`.
+ * Price a Copilot tier (hundredths of a dollar per `batch_size` tokens, default 1M).
+ * `batch_size <= 0` marks an unpriced sentinel row (e.g. `gpt-5.4-nano`, legacy `gpt-4o`) and
+ * returns `undefined` so the bundled/reference price survives. Omitted cache legs are unknown,
+ * not free: they carry over from `inherited`, scaled by the input-price ratio under `tier-cache-follows-input`.
  */
 function copilotTierCost(
 	tier: unknown,
 	inherited: ModelSpec<Api>["cost"],
 	scaleCacheWithInput: boolean,
-): ModelSpec<Api>["cost"] | undefined {
+	batchSize: number | undefined,
+): TokenCost | undefined {
+	if (batchSize !== undefined && batchSize <= 0) return undefined;
 	if (!isRecord(tier)) return undefined;
 	const inputPrice = toNumber(tier.input_price);
 	const outputPrice = toNumber(tier.output_price);
-	const cachePrice = toNumber(tier.cache_price);
+	const cacheReadPrice = toNumber(tier.cache_read_price) ?? toNumber(tier.cache_price);
+	const cacheWritePrice = toNumber(tier.cache_write_price);
 	if (inputPrice === undefined || outputPrice === undefined) return undefined;
-	const input = inputPrice / 100;
+	const input = copilotPriceToPerMillion(inputPrice, batchSize);
 	const ratio = scaleCacheWithInput && inherited.input > 0 ? input / inherited.input : 1;
 	return {
 		input,
-		output: outputPrice / 100,
-		cacheRead: cachePrice !== undefined ? cachePrice / 100 : inherited.cacheRead * ratio,
-		cacheWrite: inherited.cacheWrite * ratio,
+		output: copilotPriceToPerMillion(outputPrice, batchSize),
+		cacheRead:
+			cacheReadPrice !== undefined
+				? copilotPriceToPerMillion(cacheReadPrice, batchSize)
+				: roundCopilotCost(inherited.cacheRead * ratio),
+		cacheWrite:
+			cacheWritePrice !== undefined
+				? copilotPriceToPerMillion(cacheWritePrice, batchSize)
+				: roundCopilotCost(inherited.cacheWrite * ratio),
 	};
+}
+
+/**
+ * Wrap a Copilot list-price card with its `billing.promo` discount and expiry timestamp so
+ * active sessions bill the promo rate now and automatically revert to list price after `ends_at`.
+ */
+function applyCopilotPromo(cost: TokenCost, promo: unknown): ModelSpec<Api>["cost"] {
+	if (!isRecord(promo)) return cost;
+	const discountPercent = toNumber(promo.discount_percent);
+	if (discountPercent === undefined || discountPercent <= 0 || discountPercent > 100) return cost;
+	const endsAt = typeof promo.ends_at === "string" ? Date.parse(promo.ends_at) : Number.NaN;
+	if (!Number.isFinite(endsAt)) return cost;
+	const factor = (100 - discountPercent) / 100;
+	const discounted: TokenCost = {
+		input: roundCopilotCost(cost.input * factor),
+		output: roundCopilotCost(cost.output * factor),
+		cacheRead: roundCopilotCost(cost.cacheRead * factor),
+		cacheWrite: roundCopilotCost(cost.cacheWrite * factor),
+	};
+	return datedCost(discounted, [{ effectiveFrom: endsAt, ...cost }]);
+}
+
+/** Preferred request API advertised by Copilot's `supported_endpoints` array, if present. */
+function copilotEndpointApi(entry: OpenAICompatibleModelRecord): Api | undefined {
+	const endpoints = Array.isArray(entry.supported_endpoints) ? entry.supported_endpoints : undefined;
+	if (!endpoints || endpoints.length === 0) return undefined;
+	const supported = new Set(endpoints.filter((ep): ep is string => typeof ep === "string"));
+	if (supported.has("/v1/messages")) return "anthropic-messages";
+	if (supported.has("/responses")) return "openai-responses";
+	if (supported.has("/chat/completions")) return "openai-completions";
+	return undefined;
+}
+
+function copilotLongContextLabel(tokens: number): string {
+	return tokens >= 1_000_000 ? `${Math.floor(tokens / 1_000_000)}M` : `${Math.round(tokens / 1_000)}K`;
 }
 
 /**
@@ -4484,6 +4603,7 @@ function createCopilotLongContextVariant(
 	fullContextWindow: number | null,
 	maxTokens: number | null,
 	longContext: unknown,
+	batchSize: number | undefined,
 ): ModelSpec<Api> | undefined {
 	const longContextMax = copilotTierContextMax(longContext);
 	if (longContextMax === undefined || longContextMax <= 0 || fullContextWindow === null || maxTokens === null) {
@@ -4495,7 +4615,7 @@ function createCopilotLongContextVariant(
 		...base,
 		id: `${base.id}-1m`,
 		requestModelId: base.id,
-		name: `${base.name} (1M)`,
+		name: `${base.name} (${copilotLongContextLabel(variantWindow)})`,
 		contextWindow: variantWindow,
 		contextPromotionTarget: undefined,
 	};
@@ -4511,7 +4631,7 @@ function createCopilotLongContextVariant(
 		});
 		return undefined;
 	}
-	const longCost = copilotTierCost(longContext, base.cost, scaleCache);
+	const longCost = copilotTierCost(longContext, base.cost, scaleCache, batchSize);
 	if (longCost) variant.cost = longCost;
 	return variant;
 }
@@ -4526,6 +4646,7 @@ function mapCopilotModel(
 	variants: ModelSpec<Api>[],
 ): ModelSpec<Api> {
 	const limits = nestedRecord(entry, "capabilities", "limits");
+	const supports = nestedRecord(entry, "capabilities", "supports");
 	const maxPromptTokens = toNumber(limits.max_prompt_tokens);
 	// The total window wins; max_prompt_tokens is only Copilot's prompt budget.
 	const contextWindow =
@@ -4538,19 +4659,36 @@ function mapCopilotModel(
 		toPositiveNumber(limits.max_non_streaming_output_tokens, reference?.maxTokens ?? defaults.maxTokens);
 	const name =
 		typeof entry.name === "string" && entry.name.trim().length > 0 ? entry.name : (reference?.name ?? defaults.name);
-	const routedApi = apiRouteFor("github-copilot", defaults.id)?.api;
+	// Reviewed KDL routes own known Copilot model families; live `supported_endpoints` applies only when no explicit route matched.
+	const route = apiRouteFor("github-copilot", defaults.id);
+	const routedApi = route && !route.isDefault ? route.api : (copilotEndpointApi(entry) ?? route?.api);
 	const api: Api =
 		routedApi === "anthropic-messages" || routedApi === "openai-responses" ? routedApi : "openai-completions";
-	const supportsVision = toBoolean(nestedRecord(entry, "capabilities", "supports").vision);
+	const supportsVision = toBoolean(supports.vision);
 	const input: ModelSpec<Api>["input"] =
 		supportsVision === true
 			? ["text", "image"]
 			: supportsVision === false || !isPersonalGitHubCopilotBaseUrl(requestBaseUrl)
 				? ["text"]
 				: (reference?.input ?? defaults.input);
+	const adaptiveThinking = toBoolean(supports.adaptive_thinking);
+	const maxThinkingBudget = toNumber(supports.max_thinking_budget);
+	const discoveredEfforts = parseWireEfforts(supports.reasoning_effort);
+	const advertisesReasoning =
+		adaptiveThinking === true ||
+		(maxThinkingBudget !== undefined && maxThinkingBudget > 0) ||
+		discoveredEfforts.length > 0;
+	// Real Copilot `/models` rows always include `streaming` or `tool_calls` in `capabilities.supports`;
+	// only unreferenced rows without reasoning flags are marked non-reasoning so reviewed/bundled reasoning
+	// models never lose their KDL thinking ladders when an account omits capability flags.
+	const advertisesCapabilities = supports.streaming !== undefined || supports.tool_calls !== undefined;
 	// Cap the base row to the default price tier (the long tier is the `-1m` sibling); on
 	// tiered legacy rows max_prompt_tokens may be tighter than the billed default (#13912).
-	const { default: defaultTier, long_context: longContext } = nestedRecord(entry, "billing", "token_prices");
+	const billing = isRecord(entry.billing) ? entry.billing : undefined;
+	const tokenPrices = nestedRecord(entry, "billing", "token_prices");
+	const batchSize = toNumber(tokenPrices.batch_size);
+	const { default: defaultTier, long_context: longContext } = tokenPrices;
+	const multiplier = billing ? toNumber(billing.multiplier) : undefined;
 	const billedDefaultMax = copilotTierContextMax(defaultTier);
 	const tieredPromptBudget = (copilotTierContextMax(longContext) ?? 0) > 0 ? (maxPromptTokens ?? 0) : 0;
 	const defaultContextMax =
@@ -4566,7 +4704,17 @@ function mapCopilotModel(
 		api === "openai-completions"
 			? { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: false }
 			: undefined;
-	const served = { api, baseUrl: requestBaseUrl, name, input, contextWindow: defaultTierWindow, maxTokens };
+	const served = {
+		api,
+		baseUrl: requestBaseUrl,
+		name,
+		input,
+		contextWindow: defaultTierWindow,
+		maxTokens,
+		// Re-derived only if the synthesized `-1m` sibling resolves below.
+		contextPromotionTarget: undefined,
+		...(multiplier !== undefined && multiplier >= 0 && { premiumMultiplier: multiplier }),
+	};
 	const unreferencedIdentity =
 		reference === undefined && api === "anthropic-messages"
 			? classifyModel("github-copilot", defaults.id, { lenient: true })
@@ -4592,6 +4740,24 @@ function mapCopilotModel(
 					}),
 				...(completionsCompat && { compat: completionsCompat }),
 			};
+	if (advertisesReasoning) {
+		base.reasoning = true;
+	} else if (advertisesCapabilities && reference === undefined) {
+		base.reasoning = false;
+	}
+	if (discoveredEfforts.length > 0) {
+		const identity = classifyModel("github-copilot", defaults.id, { lenient: true });
+		const reviewedMode =
+			(reference?.provider === "github-copilot" ? base.thinking?.mode : undefined) ??
+			(identity.class !== "unknown"
+				? resolveModelPolicy({ ...base, thinking: undefined }).thinking?.mode
+				: undefined);
+		const mode =
+			reviewedMode ?? (api === "anthropic-messages" && adaptiveThinking === true ? "anthropic-adaptive" : "effort");
+		// Metadata baked for the reference's transport (effort map, routing, budgets) stays only on the
+		// same transport; a different mode starts bare so `buildModel` re-derives it from KDL.
+		base.thinking = { ...(base.thinking?.mode === mode && base.thinking), mode, efforts: discoveredEfforts };
+	}
 	// Cross-provider references carry wire routing (`requestModelId`, effort routing) that
 	// must not transfer; clone `thinking` so the shared reference keeps its routing.
 	if (reference && reference.provider !== "github-copilot") {
@@ -4601,12 +4767,23 @@ function mapCopilotModel(
 			delete base.thinking.effortRouting;
 		}
 	}
-	const defaultCost = copilotTierCost(defaultTier, base.cost, false);
-	if (defaultCost) base.cost = defaultCost;
-	const variant = createCopilotLongContextVariant(base, contextWindow, maxTokens, longContext);
+	// Price both tiers from undiscounted list prices first so inherited cache legs are never discounted twice.
+	const defaultCost = copilotTierCost(defaultTier, base.cost, false, batchSize);
+	if (defaultCost) {
+		base.cost = defaultCost;
+	} else if (batchSize !== undefined && batchSize <= 0 && reference?.provider !== "github-copilot") {
+		// An unpriced sentinel keeps only Copilot's own bundled price; another host's list price is not a Copilot charge.
+		base.cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	}
+	const variant = createCopilotLongContextVariant(base, contextWindow, maxTokens, longContext, batchSize);
+	const promo = billing?.promo;
+	if (defaultCost && promo) {
+		base.cost = applyCopilotPromo(defaultCost, promo);
+	}
 	if (variant) {
+		if (defaultCost && promo) variant.cost = applyCopilotPromo(variant.cost, promo);
 		variants.push(variant);
-		base.contextPromotionTarget ??= `github-copilot/${variant.id}`;
+		base.contextPromotionTarget = `github-copilot/${variant.id}`;
 	}
 	return base;
 }
@@ -4930,8 +5107,9 @@ export function zaiModelManagerOptions(config?: ProviderConfig): ModelManagerOpt
 	return createOpenAICompatibleModelManagerOptions<ZaiApi>({
 		api: "anthropic-messages",
 		providerId: "zai",
-		defaultBaseUrl: ZAI_OPENAI_BASE_URL,
-		config: { ...config, baseUrl: undefined },
+		baseUrl: ZAI_OPENAI_BASE_URL,
+		apiKey: config?.apiKey,
+		config,
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
 		mapModel: (entry, defaults, reference) => {
@@ -5278,14 +5456,14 @@ const COMMAND_CODE_PROVIDER_BASE_PATH = "https://api.commandcode.ai/provider";
 
 /** Command Code: mixed-protocol discovery; `api-routes` pin each row's transport, `commandcode.kdl` its policy. */
 export function commandCodeModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<Api> {
-	const basePath = withoutV1Suffix(config?.baseUrl ?? COMMAND_CODE_PROVIDER_BASE_PATH)
-		.trim()
-		.replace(/\/+$/, "");
+	const basePath = withoutV1Suffix((config?.baseUrl ?? COMMAND_CODE_PROVIDER_BASE_PATH).trim().replace(/\/+$/, ""));
 	const discoveryBaseUrl = `${basePath}/v1`;
-	const apiKey = config?.apiKey;
 	return {
 		providerId: "commandcode",
-		cacheProviderId: resolveModelCacheProviderId("commandcode", { apiKey, baseUrl: discoveryBaseUrl }),
+		cacheProviderId: resolveModelCacheProviderId("commandcode", {
+			apiKey: config?.apiKey,
+			baseUrl: discoveryBaseUrl,
+		}),
 		dynamicModelsAuthoritative: true,
 		fetchDynamicModels: async () => {
 			const discovered = await fetchOpenAICompatibleModels<Api>({
@@ -5293,7 +5471,7 @@ export function commandCodeModelManagerOptions(config?: ProviderConfig): ModelMa
 				provider: "commandcode",
 				baseUrl: discoveryBaseUrl,
 				// The catalog is public; a key is forwarded so entitled rows match inference.
-				apiKey,
+				apiKey: config?.apiKey,
 				mapModel: (entry, defaults) => {
 					const api =
 						routedApi("commandcode", defaults.id, ["anthropic-messages", "openai-responses"]) ??
@@ -5333,8 +5511,9 @@ export function charmHyperModelManagerOptions(config?: ProviderConfig): ModelMan
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "charm-hyper",
-		defaultBaseUrl: baseUrl,
-		config: { ...config, baseUrl },
+		baseUrl,
+		apiKey: () => config?.apiKey,
+		config,
 		skipPublishedEffortLadders: true,
 		cacheProviderId: resolveModelCacheProviderId("charm-hyper", { baseUrl }),
 		dynamicModelsAuthoritative: true,
@@ -5414,15 +5593,17 @@ function singularityApiModelManagerOptions(
 	mapModel: (entry: OpenAICompatibleModelRecord, defaults: ModelSpec<Api>) => ModelSpec<Api>,
 	config: ProviderConfig | undefined,
 ): ModelManagerOptions<Api> {
+	const apiKey = config?.apiKey;
 	const baseUrl = normalizeSingularityApiBaseUrl(config?.baseUrl, canonical);
 	return createOpenAICompatibleModelManagerOptions<Api>({
 		api: "openai-completions",
 		providerId,
-		defaultBaseUrl: baseUrl,
-		config: { ...config, baseUrl },
+		baseUrl,
+		apiKey,
+		config,
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
-		cacheProviderId: resolveModelCacheProviderId(providerId, { apiKey: config?.apiKey, baseUrl }),
+		cacheProviderId: resolveModelCacheProviderId(providerId, { apiKey, baseUrl }),
 		dynamicModelsAuthoritative: true,
 		mapModel,
 	});
@@ -5489,8 +5670,9 @@ export function otariModelManagerOptions(config?: ProviderConfig): ModelManagerO
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "otari",
-		defaultBaseUrl: baseUrl,
-		config: { apiKey, baseUrl, fetch: config?.fetch },
+		baseUrl,
+		apiKey,
+		config,
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
 		cacheProviderId: resolveModelCacheProviderId("otari", { apiKey, baseUrl }),
@@ -5539,15 +5721,17 @@ function modalThinkingConfig(entry: OpenAICompatibleModelRecord): ThinkingConfig
 
 /** Modal: the deployment's `/v1/models` roster is the whole catalog; the gateway prices nothing. */
 export function modalModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
 	const baseUrl = normalizeModalBaseUrl(config?.baseUrl ?? Bun.env.MODAL_BASE_URL);
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "modal",
-		defaultBaseUrl: baseUrl,
-		config: { ...config, baseUrl },
+		baseUrl,
+		apiKey,
+		config,
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
-		cacheProviderId: resolveModelCacheProviderId("modal", { apiKey: config?.apiKey, baseUrl }),
+		cacheProviderId: resolveModelCacheProviderId("modal", { apiKey, baseUrl }),
 		dynamicModelsAuthoritative: true,
 		filterModel: (entry, model) => {
 			// Chat models must both accept and produce text.
@@ -5602,13 +5786,15 @@ function getBundledJudgeModelIds(): Set<string> {
 export function bifrostModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<Api> {
 	const baseUrl = config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("bifrost")!;
 	const resolveBareReference = createReferenceResolver<Api>(new Map());
+	const apiKey = config?.apiKey;
 	return createOpenAICompatibleModelManagerOptions<Api>({
 		api: "openai-completions",
 		providerId: "bifrost",
-		defaultBaseUrl: baseUrl,
+		baseUrl,
+		apiKey,
 		config,
 		skipPublishedEffortLadders: true,
-		cacheProviderId: resolveModelCacheProviderId("bifrost", { apiKey: config?.apiKey, baseUrl }),
+		cacheProviderId: resolveModelCacheProviderId("bifrost", { apiKey, baseUrl }),
 		dynamicModelsAuthoritative: true,
 		filterModel: (entry, model) => {
 			const output = isRecord(entry.architecture) ? entry.architecture.output_modalities : undefined;
@@ -5737,15 +5923,17 @@ function mapArkaneCloudModel(
 
 /** ArkaneCloud: `/api/v2/models` is the whole per-key catalog; only `type: "text"` rows are kept. */
 export function arkaneCloudModelManagerOptions(config?: ModelManagerConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
 	const baseUrl = (config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("arkanecloud")!).replace(/\/$/, "");
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "arkanecloud",
-		defaultBaseUrl: baseUrl,
-		config: { ...config, baseUrl },
+		baseUrl,
+		apiKey,
+		config,
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
-		cacheProviderId: resolveModelCacheProviderId("arkanecloud", { apiKey: config?.apiKey, baseUrl }),
+		cacheProviderId: resolveModelCacheProviderId("arkanecloud", { apiKey, baseUrl }),
 		dynamicCostAuthoritative: true,
 		dynamicInputAuthoritative: true,
 		dynamicReasoningAuthoritative: true,

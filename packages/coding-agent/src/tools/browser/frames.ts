@@ -18,8 +18,15 @@ import {
 	withLiveElement,
 } from "./interactions";
 import { readPageViewport } from "./launch";
+import { clickOpTimeout } from "./op-timeouts";
 import { emitScreenshot, type ScreenshotRun, whileDrawing } from "./screenshot";
 import { selectorWaitOptions, type SelectorWaitOptions, waitForDetached, waitForSelectorHandle } from "./selector-wait";
+import {
+	type AriaSnapshotBaseline,
+	type AriaSnapshotDiffResult,
+	ariaSnapshotBaselineKey,
+	diffAriaSnapshot,
+} from "./snapshot-plus";
 import { optionalSelectorArgs, pressArgs } from "./tab-arguments";
 
 /** JSON-safe metadata for one document frame. */
@@ -39,10 +46,12 @@ export interface BrowserFrameInfo {
 export interface BrowserFrameApi {
 	click(
 		selector: string,
-		options?: { button?: "left" | "right" | "middle" | "back" | "forward"; count?: number },
+		options?: { button?: "left" | "right" | "middle" | "back" | "forward"; count?: number; waitUnobscured?: number },
 	): Promise<void>;
-	fill(selector: string, value: string): Promise<void>;
-	type(selector: string, text: string): Promise<void>;
+	/** Resolves to the warning also printed when the field changed but nothing its form submits did. */
+	fill(selector: string, value: string): Promise<string | undefined>;
+	/** Resolves to the warning also printed when the field changed but nothing its form submits did. */
+	type(selector: string, text: string): Promise<string | undefined>;
 	/** Press a keyboard key, optionally after focusing `selector`. */
 	press(key: string, options?: { selector?: string } | string): Promise<void>;
 	text(selector?: string): Promise<string>;
@@ -51,8 +60,11 @@ export interface BrowserFrameApi {
 	attr(selector: string, name: string): Promise<string | null>;
 	count(selector: string): Promise<number>;
 	isVisible(selector: string): Promise<boolean>;
-	/** Capture a Playwright-format ARIA snapshot inside this frame. */
-	ariaSnapshot(selector?: string | AriaSnapshotOptions, options?: AriaSnapshotOptions): Promise<string>;
+	/** Capture a Playwright-format ARIA snapshot inside this frame; `diff` returns a revisioned result. */
+	ariaSnapshot(
+		selector?: string | AriaSnapshotOptions,
+		options?: AriaSnapshotOptions,
+	): Promise<string | AriaSnapshotDiffResult>;
 	evaluate<R, TArgs extends unknown[]>(fn: string | ((...args: TArgs) => R | Promise<R>), ...args: TArgs): Promise<R>;
 	/** Wait for a selector and report whether it appeared. */
 	waitFor(selector: string, options?: SelectorWaitOptions): Promise<boolean>;
@@ -83,6 +95,8 @@ export interface FrameApiHooks {
 	/** Run an input action like {@link op}, so the tab's next look waits for its effects. */
 	act: FrameOperation;
 	captureScreenshot(frame: Frame, selector: string | undefined, signal: AbortSignal): Promise<string>;
+	/** Show the caller `text` (a fill's warning) at once. */
+	notice(text: string): void;
 }
 
 /** Run `use` on `handle`, then dispose it whatever happened. */
@@ -170,27 +184,35 @@ export async function resolveFrame(
 	return frame;
 }
 
+/** `frame.ariaSnapshot({ diff: true })` baselines, per frame for the frame's lifetime. */
+const frameAriaBaselines = new WeakMap<Frame, Map<string, AriaSnapshotBaseline>>();
+
 /** Build the scoped operations for one already-resolved Puppeteer frame. */
 export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrameApi {
 	const call = (method: string, ...args: unknown[]): string =>
-		`frame.${method}(${args.map(arg => JSON.stringify(arg)).join(", ")})`;
+		`frame.${method}(${args.map(arg => JSON.stringify(arg) ?? "undefined").join(", ")})`;
 	const matchOptions = (selector: string) => ({ selector, zeroMatchAfterMs: hooks.zeroMatchAfterMs });
 	const first = (selector: string, signal: AbortSignal) =>
 		untilAborted(signal, () => frame.$(hooks.normalizeSelector(selector)));
-	/** A quick read of the first match of `selector`, evaluated in the page with `arg`. */
-	const evalFirst = <T>(label: string, selector: string, read: (element: Element, arg: string) => T, arg = "") =>
+	/** A quick read of the first match of `selector`, evaluated in the page with the supplied arguments. */
+	const evalFirst = <T>(
+		label: string,
+		selector: string,
+		read: (element: Element, ...args: string[]) => T,
+		...args: string[]
+	) =>
 		hooks.op(
 			label,
 			hooks.quickOpMs,
-			signal => untilAborted(signal, () => frame.$eval(hooks.normalizeSelector(selector), read, arg)),
+			signal => untilAborted(signal, () => frame.$eval(hooks.normalizeSelector(selector), read, ...args)),
 			matchOptions(selector),
 		);
 	/** An input action on the handle `resolve` finds for `selector`, disposed afterwards. */
-	const actOn = (
+	const actOn = <T>(
 		label: string,
 		selector: string,
 		resolve: (signal: AbortSignal) => Promise<ElementHandle>,
-		run: (handle: ElementHandle, signal: AbortSignal) => Promise<void>,
+		run: (handle: ElementHandle, signal: AbortSignal) => Promise<T>,
 	) =>
 		hooks.act(
 			label,
@@ -251,17 +273,21 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 		);
 	};
 	return {
-		click: (selector, options) => {
+		click: async (selector, options) => {
 			const label = call("click", selector);
-			return hooks.act(
+			return await hooks.act(
 				label,
-				hooks.actionOpMs,
+				clickOpTimeout({ actionOpMs: hooks.actionOpMs, budgetBound: hooks.waitMs() }, options?.waitUnobscured),
 				signal =>
 					withLiveElement(
 						() => actionHandle(label, selector, signal),
 						handle =>
 							withHandle(handle, live =>
-								clickElement(live, label, signal, { button: options?.button, count: options?.count }),
+								clickElement(live, label, signal, {
+									button: options?.button,
+									count: options?.count,
+									waitUnobscured: options?.waitUnobscured,
+								}),
 							),
 						signal,
 					),
@@ -274,7 +300,11 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 				label,
 				selector,
 				signal => actionHandle(label, selector, signal),
-				(handle, signal) => fillViaHandle(handle, value, label, signal),
+				async (handle, signal) => {
+					const warning = await fillViaHandle(handle, value, label, signal);
+					if (warning) hooks.notice(warning);
+					return warning;
+				},
 			);
 		},
 		type: (selector, text) => {
@@ -287,7 +317,11 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 					if (!handle) throw new ToolError(`${label} matched no element`);
 					return handle;
 				},
-				(handle, signal) => typeIntoElement(handle, text, label, signal),
+				async (handle, signal) => {
+					const warning = await typeIntoElement(handle, text, label, signal);
+					if (warning) hooks.notice(warning);
+					return warning;
+				},
 			);
 		},
 		press: (keyArg, optionsArg) => {
@@ -332,12 +366,19 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 			const { selector, opts: options } = optionalSelectorArgs(selectorArg, optionsArg);
 			if (selector !== undefined) assertSelectorString(selector);
 			return hooks.op("frame.ariaSnapshot()", hooks.quickOpMs, async signal => {
-				if (!selector) return await untilAborted(signal, () => captureAriaSnapshot(frame, null, options));
-				const root = await first(selector, signal);
-				if (!root) throw new ToolError(`frame.ariaSnapshot: selector ${selector} matched no element`);
-				return await withHandle(root, found =>
-					untilAborted(signal, () => captureAriaSnapshot(frame, found, options)),
-				);
+				let snapshot: string;
+				if (!selector) snapshot = await untilAborted(signal, () => captureAriaSnapshot(frame, null, options));
+				else {
+					const root = await first(selector, signal);
+					if (!root) throw new ToolError(`frame.ariaSnapshot: selector ${selector} matched no element`);
+					snapshot = await withHandle(root, found =>
+						untilAborted(signal, () => captureAriaSnapshot(frame, found, options)),
+					);
+				}
+				if (!options?.diff) return snapshot;
+				let baselines = frameAriaBaselines.get(frame);
+				if (!baselines) frameAriaBaselines.set(frame, (baselines = new Map()));
+				return diffAriaSnapshot(baselines, ariaSnapshotBaselineKey(selector, options), frame.url(), snapshot);
 			});
 		},
 		evaluate: ((fn: string | ((...args: unknown[]) => unknown), ...args: unknown[]) =>

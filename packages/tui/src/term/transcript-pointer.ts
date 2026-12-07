@@ -5,7 +5,7 @@ import { coveredCells } from "../driver/output/ansi";
 import type { UiNode } from "../node";
 import type { Theme } from "../theme/contract";
 import type { SelectionMotion } from "./backend";
-import { plainTranscriptText, styleTranscriptCells, transcriptLine } from "./transcript-cells";
+import { plainTranscriptText, styleTranscriptCells, transcriptLine, type TranscriptLine } from "./transcript-cells";
 import type { TranscriptDocument } from "./transcript-document";
 import { TranscriptWheel } from "./transcript-wheel";
 
@@ -115,6 +115,68 @@ interface Bounds {
 	end: number;
 }
 
+const TABLE_VERTICAL = /^[│┃║|]$/;
+
+function isTableVertical(line: TranscriptLine, cell: TranscriptLine["cells"][number]): boolean {
+	return TABLE_VERTICAL.test(line.text.slice(cell.start, cell.end));
+}
+
+/** Borders of the cell holding `col`, or undefined when the row is not a table content row. */
+function rowCellBorders(line: TranscriptLine, col: number): { left: number; right: number } | undefined {
+	const borders = line.cells.filter(cell => isTableVertical(line, cell));
+	const left = borders.filter(cell => cell.col < col).at(-1);
+	const right = borders.find(cell => cell.col > col);
+	return left && right ? { left: left.col, right: right.col } : undefined;
+}
+
+/**
+ * The logical text of the table cell a copy selection sits in. Selecting a
+ * wrapped cell in a box grid normally copies screen rows: border glyphs,
+ * neighbouring cells and hard line breaks cut URLs. This joins the cell's
+ * painted rows back into one value, drops the borders/padding and closes the
+ * hard wraps a URL took inside the column.
+ *
+ * Returns undefined when the selection is not wholly inside one table cell.
+ */
+export function tableCellCopyText(lineAt: (row: number) => string, rows: number, bounds: Bounds): string | undefined {
+	if (bounds.last < bounds.first) return undefined;
+	const startCol = Math.max(0, Math.min(bounds.start, bounds.end - 1));
+	const endCol = Math.max(startCol, bounds.end - 1);
+	const firstLine = transcriptLine(lineAt(bounds.first));
+	const firstBorders = rowCellBorders(firstLine, startCol);
+	if (!firstBorders) return undefined;
+	const lastLine = transcriptLine(lineAt(bounds.last));
+	const lastBorders = rowCellBorders(lastLine, endCol);
+	if (!lastBorders || lastBorders.left !== firstBorders.left || lastBorders.right !== firstBorders.right) {
+		return undefined;
+	}
+	const { left, right } = firstBorders;
+	const inCellRow = (row: number): boolean => {
+		if (row < 0 || row >= rows) return false;
+		const line = transcriptLine(lineAt(row));
+		const leftCell = line.cells.find(cell => cell.col === left);
+		const rightCell = line.cells.find(cell => cell.col === right);
+		return !!leftCell && !!rightCell && isTableVertical(line, leftCell) && isTableVertical(line, rightCell);
+	};
+	if (!inCellRow(bounds.first) || !inCellRow(bounds.last)) return undefined;
+	let top = bounds.first;
+	while (inCellRow(top - 1)) top--;
+	let bottom = bounds.last;
+	while (inCellRow(bottom + 1)) bottom++;
+	const parts: string[] = [];
+	for (let row = top; row <= bottom; row++) {
+		const line = transcriptLine(lineAt(row));
+		const leftCell = line.cells.find(cell => cell.col === left);
+		const rightCell = line.cells.find(cell => cell.col === right);
+		if (!leftCell || !rightCell) continue;
+		parts.push(line.text.slice(leftCell.end, rightCell.start).trim());
+	}
+	let text = parts.filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+	// A URL hard-wrapped by the column width was split with spaces here; put it back.
+	text = text.replace(/https?:\/\/[^\s)\]>]+(?:\s+[^\s)\]>]+)*\s*[)\]>]/g, match => match.replace(/\s+/g, ""));
+	return text || undefined;
+}
+
 function thumb(view: PointerWindow): { start: number; size: number; travel: number; max: number } {
 	const max = view.doc.rows - view.rows;
 	// Leave at least one travel cell when a track of two or more rows overflows.
@@ -213,6 +275,11 @@ export class TranscriptPointer {
 		const doc = this.host.document();
 		const bounds = this.#bounds(doc);
 		if (!bounds) return false;
+		const cellText = tableCellCopyText(row => doc.line(row), doc.rows, bounds);
+		if (cellText) {
+			this.host.copy(cellText);
+			return true;
+		}
 		const lines: string[] = [];
 		for (let row = bounds.first; row <= bounds.last; row++) {
 			const raw = doc.line(row);

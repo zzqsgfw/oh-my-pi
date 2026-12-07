@@ -26,6 +26,8 @@ import { expandTilde } from "../tools/path-utils";
 import {
 	discoverRuleFromMarkdown,
 	createSourceMeta,
+	CUSTOM_TOOL_EXTENSIONS,
+	customToolFromFile,
 	discoverExtensionModulePaths,
 	expandEnvVarsDeep,
 	getExtensionNameFromPath,
@@ -34,6 +36,7 @@ import {
 	isUserConfigRoot,
 	loadFilesFromDir,
 	mergeLoadResults,
+	parseMcpPlatforms,
 	parseRequestIdFormat,
 	SOURCE_PATHS,
 	scanSkillsFromDir,
@@ -193,12 +196,20 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 				);
 			}
 
+			const platforms = parseMcpPlatforms(serverConfig.platforms);
+			if (platforms === undefined && serverConfig.platforms != null) {
+				logger.warn(
+					`MCP server "${serverName}": invalid platforms ${JSON.stringify(serverConfig.platforms)}, ignoring`,
+				);
+			}
+
 			result.push({
 				name: serverName,
 				enabled,
 				timeout,
 				requestIdFormat,
 				instructions,
+				platforms,
 				command: serverConfig.command as string | undefined,
 				args: serverConfig.args as string[] | undefined,
 				env: serverConfig.env as Record<string, string> | undefined,
@@ -717,48 +728,8 @@ async function loadTools(ctx: LoadContext): Promise<LoadResult<CustomTool>> {
 
 		fileLoadPromises.push(
 			loadFilesFromDir<CustomTool>(ctx, toolsDir, PROVIDER_ID, level, {
-				extensions: ["json", "md", "ts", "js", "sh", "bash", "py"],
-				transform: (name, content, path, source) => {
-					if (name.endsWith(".json")) {
-						const data = tryParseJson<{ name?: string; description?: string }>(content);
-						const toolName = data?.name || name.replace(/\.json$/, "");
-						const description =
-							typeof data?.description === "string" && data.description.trim()
-								? data.description
-								: `${toolName} custom tool`;
-						return {
-							name: toolName,
-							path,
-							description,
-							level,
-							_source: source,
-						};
-					}
-					if (name.endsWith(".md")) {
-						const { frontmatter } = parseFrontmatter(content, { source: path });
-						const toolName = (frontmatter.name as string) || name.replace(/\.md$/, "");
-						const description =
-							typeof frontmatter.description === "string" && frontmatter.description.trim()
-								? String(frontmatter.description)
-								: `${toolName} custom tool`;
-						return {
-							name: toolName,
-							path,
-							description,
-							level,
-							_source: source,
-						};
-					}
-					// Executable tool files (.ts, .js, .sh, .bash, .py)
-					const toolName = name.replace(/\.(ts|js|sh|bash|py)$/, "");
-					return {
-						name: toolName,
-						path,
-						description: `${toolName} custom tool`,
-						level,
-						_source: source,
-					};
-				},
+				extensions: CUSTOM_TOOL_EXTENSIONS,
+				transform: (name, content, filePath, source) => customToolFromFile(name, content, filePath, source, level),
 			}),
 		);
 

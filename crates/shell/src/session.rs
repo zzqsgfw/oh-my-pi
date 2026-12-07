@@ -120,6 +120,8 @@ pub struct SessionConfig {
 	pub vfs:             Option<VfsFs>,
 	/// Runtime the host's timers (`read -t`, `TMOUT`) sleep on.
 	pub runtime:         tokio::runtime::Handle,
+	/// Runtime pi's in-process utilities run on; `None` is `runtime`.
+	pub extras:          Option<tokio::runtime::Handle>,
 	/// Decodes what externals write into a text capture
 	/// ([`RunOptions::text_capture`]); `None` is the platform default
 	/// ([`crate::output_decode::external_output_decoding`]).
@@ -611,12 +613,13 @@ impl Session {
 		image: Option<&Image>,
 		sessions: Sessions,
 	) -> Result<Self, SessionError> {
-		let SessionConfig { env, cwd, fs, vfs, runtime, output_decoding } = config;
+		let SessionConfig { env, cwd, fs, vfs, runtime, extras, output_decoding } = config;
 		let (jobs, rx) = flume::unbounded();
 		let children = Children::default();
 		let bell = Arc::new(Bell::default());
 		let waker = Waker::from(Arc::clone(&bell));
-		let tools = ToolConfig::from_env(&env, vfs.clone(), runtime.clone());
+		let extras = extras.unwrap_or_else(|| runtime.clone());
+		let tools = ToolConfig::from_env(&env, vfs.clone(), extras);
 		let mut host = PiHost::with_sessions(fs, runtime.clone(), sessions);
 		if output_decoding.is_some() {
 			host.set_output_decoding(output_decoding);
@@ -740,7 +743,7 @@ impl Session {
 		let (reply_tx, reply_rx) = flume::bounded(1);
 		let job = Job { options, stdio, cancel: Arc::clone(&level), reply: reply_tx };
 		jobs
-			.send(Request::Run(job))
+			.send(Request::Run(Box::new(job)))
 			.map_err(|_| SessionError::Closed)?;
 		self.waker.wake_by_ref();
 		let mut guard = CancelOnDrop { level: &level, waker: &self.waker, armed: true };
@@ -839,8 +842,8 @@ impl Drop for CancelOnDrop<'_> {
 
 /// What the driver is asked to do.
 enum Request {
-	/// Run a command.
-	Run(Job),
+	/// Run a command (boxed: a job is far larger than the other requests).
+	Run(Box<Job>),
 	/// Count the background jobs running an external.
 	LiveJobs(flume::Sender<usize>),
 }
@@ -875,7 +878,7 @@ impl Driver {
 			// Adopted fork changes land before any request that follows them.
 			self.image.publish_adopted(&mut self.store);
 			match self.jobs.try_recv() {
-				Ok(Request::Run(job)) => self.run(job).await,
+				Ok(Request::Run(job)) => self.run(*job).await,
 				Ok(Request::LiveJobs(reply)) => {
 					let _ = reply.send(self.shell.live_external_jobs(&mut self.store));
 				},
@@ -995,6 +998,7 @@ impl Driver {
 		self.shell.set_event_mask(EventMask::NONE);
 		self.host.set_reported_error(None);
 		self.host.set_commands(None);
+		self.host.close_touch_routes();
 		self.restore_overlay(saved);
 		self.image.publish(&mut self.store);
 		let cwd = store_cwd(&self.store);
@@ -1114,6 +1118,7 @@ mod tests {
 			fs: Box::new(StdFs::default()),
 			vfs: None,
 			runtime: tokio::runtime::Handle::current(),
+			extras: None,
 			output_decoding: None,
 		})
 		.unwrap()

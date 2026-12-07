@@ -54,6 +54,7 @@ import {
 	joinAdditionalContext,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
+	transformToolResultMessage,
 } from "./tool-context";
 import type {
 	AgentBeforeModelCall,
@@ -63,6 +64,7 @@ import type {
 	AgentMessage,
 	AgentState,
 	AgentTool,
+	AgentToolCallingOptions,
 	AgentToolContext,
 	AgentTurnEndContext,
 	AsideBoundary,
@@ -118,7 +120,7 @@ export class AgentBusyError extends Error {
 		this.name = "AgentBusyError";
 	}
 }
-export interface AgentOptions {
+export interface AgentOptions extends AgentToolCallingOptions {
 	initialState?: Partial<AgentState>;
 
 	/**
@@ -264,40 +266,6 @@ export interface AgentOptions {
 	 */
 	getToolContext?: (toolCall?: ToolCallContext) => AgentToolContext | undefined;
 
-	/**
-	 * Optional transform applied to tool call arguments before execution.
-	 * Use for deobfuscating secrets or rewriting arguments.
-	 */
-	transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
-	/** Host authorization and telemetry for opt-in speculative tool execution. */
-	speculativeToolExecution?: SpeculativeToolExecutionConfig;
-
-	/**
-	 * Resolve a tool call whose name matched no advertised tool. Lets hosts
-	 * route calls to tools reached through a side transport (e.g. mounted
-	 * tool commands run through `bash`) instead of failing with "Tool not found".
-	 */
-	resolveFallbackTool?: (name: string, advertised: readonly AgentTool<any>[]) => AgentTool<any> | undefined;
-
-	/**
-	 * Names routable by {@link resolveFallbackTool} that the advertised set
-	 * omits (e.g. mounted tool commands run through `bash`), used only to
-	 * suggest a target when a call misses.
-	 */
-	suggestFallbackToolNames?: () => Iterable<string>;
-
-	/** Enable intent tracing schema injection/stripping in the harness. */
-	intentTracing?: boolean;
-	/** Schema description of the injected intent field; `PI_INTENT_DESC` overrides it. Default `concise intent`. */
-	intentDescription?: string;
-	/**
-	 * Strip tool descriptions from provider-bound tool specs (top-level + nested
-	 * schema annotations). Use when the full catalog is rendered into the system
-	 * prompt so descriptions are not duplicated on the wire. Native tool calling only.
-	 */
-	pruneToolDescriptions?: boolean;
-	/** Owned tool-calling dialect. Undefined keeps provider-native tool calling. */
-	dialect?: Dialect;
 	/**
 	 * Per-request owned-dialect resolver, consulted with the model being requested.
 	 * Authoritative when set (like {@link serviceTierResolver}): replaces {@link dialect}.
@@ -505,7 +473,10 @@ export class Agent {
 	#resolveRunningPrompt?: () => void;
 	#kimiApiFormat?: "openai" | "anthropic";
 	#preferWebsockets?: boolean;
-	#transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
+	#transformToolCallArguments?: AgentToolCallingOptions["transformToolCallArguments"];
+	#prepareToolExecutionArguments?: AgentToolCallingOptions["prepareToolExecutionArguments"];
+	#transformToolResult?: AgentToolCallingOptions["transformToolResult"];
+	#sanitizeToolText?: AgentToolCallingOptions["sanitizeToolText"];
 	#speculativeToolExecution?: SpeculativeToolExecutionConfig;
 	#resolveFallbackTool?: (name: string, advertised: readonly AgentTool<any>[]) => AgentTool<any> | undefined;
 	#suggestFallbackToolNames?: () => Iterable<string>;
@@ -628,6 +599,9 @@ export class Agent {
 		this.#kimiApiFormat = opts.kimiApiFormat;
 		this.#preferWebsockets = opts.preferWebsockets;
 		this.#transformToolCallArguments = opts.transformToolCallArguments;
+		this.#prepareToolExecutionArguments = opts.prepareToolExecutionArguments;
+		this.#transformToolResult = opts.transformToolResult;
+		this.#sanitizeToolText = opts.sanitizeToolText;
 		this.#speculativeToolExecution = opts.speculativeToolExecution;
 		this.#resolveFallbackTool = opts.resolveFallbackTool;
 		this.#suggestFallbackToolNames = opts.suggestFallbackToolNames;
@@ -2045,14 +2019,20 @@ export class Agent {
 			const transform = this.#cursorOnToolResult;
 			if (transform) {
 				const pending = (async () => {
+					let updated = message;
 					try {
-						const updated = await transform(message);
-						if (updated) entry.toolResult = updated;
+						updated = (await transform(message)) ?? message;
 					} catch (error) {
+						const text = error instanceof Error ? error.message : String(error);
 						logger.warn("agent: cursor tool result transform failed", {
-							error: error instanceof Error ? error.message : String(error),
+							error: this.#sanitizeToolText?.(text) ?? text,
 						});
 					}
+					entry.toolResult = transformToolResultMessage(
+						updated,
+						this.#transformToolResult,
+						this.#sanitizeToolText,
+					);
 				})();
 				entry.pending = pending;
 				await pending;
@@ -2149,6 +2129,9 @@ export class Agent {
 			cwd: this.#cwd,
 			getCwd: this.#cwdResolver,
 			transformToolCallArguments: this.#transformToolCallArguments,
+			prepareToolExecutionArguments: this.#prepareToolExecutionArguments,
+			transformToolResult: this.#transformToolResult,
+			sanitizeToolText: this.#sanitizeToolText,
 			speculativeToolExecution: this.#speculativeToolExecution,
 			resolveFallbackTool: this.#resolveFallbackTool,
 			suggestFallbackToolNames: this.#suggestFallbackToolNames,
@@ -2310,15 +2293,16 @@ export class Agent {
 		} catch (err) {
 			if (this.#abortController !== loopAbortController) return;
 			const stoppedForAbort = loopSignal.aborted;
-			const errorMessage = stoppedForAbort
+			const rawErrorMessage = stoppedForAbort
 				? abortReasonText(loopSignal)
 				: err instanceof Error
 					? err.message
 					: String(err);
+			const errorMessage = this.#sanitizeToolText?.(rawErrorMessage) ?? rawErrorMessage;
 			const errorModel = requestModel ?? this.#state.model ?? model;
 			const errorStatus = stoppedForAbort ? undefined : AIError.status(err);
 			const errorId = stoppedForAbort
-				? errorMessage === "Request was aborted"
+				? rawErrorMessage === "Request was aborted"
 					? AIError.create(AIError.Flag.Abort)
 					: AIError.classify(loopSignal.reason) || undefined
 				: AIError.classify(err, errorModel.api) || undefined;
@@ -2381,14 +2365,7 @@ export class Agent {
 					this.#emit({ type: "turn_start" });
 					turnOpen = true;
 				}
-				if (!hadAssistantStart) {
-					this.#state.streamMessage = errorMsg;
-					this.#emit({ type: "message_start", message: errorMsg });
-				}
-				this.#state.streamMessage = null;
-				this.appendMessage(errorMsg);
-				this.#state.error = errorMessage;
-				this.#emit({ type: "message_end", message: errorMsg });
+				this.#publishRunErrorMessage(errorMsg, errorMessage, hadAssistantStart);
 				const toolResults: ToolResultMessage[] = [];
 				this.#cursorToolResultBuffer = [];
 				const bufferedCursorToolCallIds = new Set(bufferedCursorResults.map(({ toolCallId }) => toolCallId));
@@ -2401,7 +2378,10 @@ export class Agent {
 				for (const block of errorMsg.content) {
 					if (block.type !== "toolCall") continue;
 					if (bufferedCursorToolCallIds.has(block.id)) continue;
-					const toolResult = createSyntheticToolResultMessage(block, "error", errorMessage);
+					const toolResult = transformToolResultMessage(
+						createSyntheticToolResultMessage(block, "error", errorMessage),
+						this.#transformToolResult,
+					);
 					this.#emit({
 						type: "tool_execution_start",
 						toolCallId: block.id,
@@ -2433,14 +2413,7 @@ export class Agent {
 				// Publish the boundary just like a streaming abort so subscribers can
 				// persist it and recover the interrupted turn after a reload.
 				if (!turnOpen) this.#emit({ type: "turn_start" });
-				if (!hadAssistantStart) {
-					this.#state.streamMessage = errorMsg;
-					this.#emit({ type: "message_start", message: errorMsg });
-				}
-				this.#state.streamMessage = null;
-				this.appendMessage(errorMsg);
-				this.#state.error = errorMessage;
-				this.#emit({ type: "message_end", message: errorMsg });
+				this.#publishRunErrorMessage(errorMsg, errorMessage, hadAssistantStart);
 				this.#emit({ type: "turn_end", message: errorMsg, toolResults: [] });
 				this.#emit({ type: "agent_end", messages: [errorMsg] });
 			}
@@ -2458,6 +2431,18 @@ export class Agent {
 				this.#resolveRunningPrompt = undefined;
 			}
 		}
+	}
+
+	/** Publish a run's terminal error message: open it unless streaming already did, then append and close it. */
+	#publishRunErrorMessage(errorMsg: AssistantMessage, errorMessage: string, hadAssistantStart: boolean): void {
+		if (!hadAssistantStart) {
+			this.#state.streamMessage = errorMsg;
+			this.#emit({ type: "message_start", message: errorMsg });
+		}
+		this.#state.streamMessage = null;
+		this.appendMessage(errorMsg);
+		this.#state.error = errorMessage;
+		this.#emit({ type: "message_end", message: errorMsg });
 	}
 
 	#emit(e: AgentEvent) {

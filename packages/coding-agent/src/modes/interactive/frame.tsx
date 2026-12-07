@@ -13,20 +13,24 @@
 import {
 	type Accessor,
 	computed,
+	createRoot,
+	effect,
 	type JSXNode,
 	nativeRendering,
 	type Signal,
 	signal,
 	type UiNode,
+	untrack,
 } from "@oh-my-pi/pi-tui";
 import type { ResizeScrollback, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { DEFAULT_SPINNER_INTERVAL_MS, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import type { ScreenMode, SelectionMotion, TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { setSymbolPreset } from "../../ui/theme/service";
+import { setTerminalSymbolPreset } from "../../ui/theme/service";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { getKeybindings } from "../../config/keybindings/keybindings";
+import { configuredProviderIcon, PROVIDER_ICON_SIDE, ternLogo } from "../../config/provider-icons";
 import { Composer, ComposerChips } from "../../ui/composer";
 import {
 	DeferredCommand,
@@ -170,6 +174,8 @@ export class AppFrame {
 	readonly #rolls: { readonly nag: number; readonly tip: number };
 
 	readonly #terminal: AppFrameOptions["terminal"];
+	/** The symbol preset follows the shell's renderer (from the first {@link start} on, for the frame's life). */
+	#followsNative = false;
 
 	constructor(options: AppFrameOptions) {
 		this.#terminal = options.terminal;
@@ -266,8 +272,16 @@ export class AppFrame {
 			// A fresh screen is an inline concern: the fullscreen session leaves the shell's scrollback alone.
 			...(options.clearHistory && this.screen.peek() === "inline" ? { clear: true } : {}),
 		});
-		// Tern draws omp's icons with its own Nerd Font: a native surface always uses those symbols.
-		if (this.shell.native()) await setSymbolPreset("nerd");
+		// Tern draws omp's icons with its own Nerd Font: a native surface uses those symbols whatever the
+		// setting (startup re-applying it must not undo that), and a fallback to rows hands the setting back.
+		if (this.#followsNative) return;
+		this.#followsNative = true;
+		createRoot(() =>
+			effect(() => {
+				const preset = this.shell.native() ? "nerd" : undefined;
+				untrack(() => void setTerminalSymbolPreset(preset));
+			}),
+		);
 	}
 
 	/** The composer shape (`composer.shape`, or an extension's). */
@@ -289,7 +303,12 @@ export class AppFrame {
 	/** Draw the bar. A startup prediction has no session routes, so it advertises no click actions. */
 	setStatusLine(
 		statusLine: StatusLineView | undefined,
-		live: { readonly actions: ComposerBarRoutes; readonly rate?: Accessor<number | undefined> } | null,
+		live: {
+			readonly actions: ComposerBarRoutes;
+			readonly rate?: Accessor<number | undefined>;
+			/** `composer.providerIcon`: lead the model name with the provider's configured icon. */
+			readonly providerIcon?: Accessor<boolean>;
+		} | null,
 	): void {
 		this.#barRoutes = statusLine && live ? new Map(Object.entries(live.actions)) : undefined;
 		this.#statusLine.set(statusLine);
@@ -305,6 +324,19 @@ export class AppFrame {
 		this.#statusPanel.set(line.panel);
 		const click = (action: ComposerBarAction) => (live ? { click: action } : undefined);
 		const facts = composerFacts({ settings: statusLine.settings, facts: statusLine.facts, click });
+		// Facts change every token; the chip rebuilds only when the mark itself does.
+		const providerIcon = computed(
+			(): { provider: string; icon?: string; blob?: string } | undefined => {
+				const provider = statusLine.facts().model?.provider;
+				if (!live?.providerIcon?.() || !provider) return undefined;
+				const logo = ternLogo(provider);
+				const mark = configuredProviderIcon(provider) ?? (logo ? { icon: logo } : undefined);
+				return mark && { provider, ...mark };
+			},
+			{
+				equals: (a, b) => a?.provider === b?.provider && a?.blob === b?.blob && a?.icon === b?.icon,
+			},
+		);
 		this.composer.setSlots({
 			context: facts.context,
 			chips: (
@@ -314,7 +346,9 @@ export class AppFrame {
 				/>
 			),
 			// The model chip. With `statusLine.compactThinkingLevel` the effort ring stands in for its icon
-			// (it keeps its own tooltip and click). Effort and speed follow the name as `(high, fast)`.
+			// (it keeps its own tooltip and click). Effort and speed follow the name as `(high, fast)`. With
+			// `composer.providerIcon`, the provider's icon (its configured one, else Tern's logo, else none) takes
+			// the model glyph's place.
 			model: (
 				<row
 					key="model"
@@ -335,8 +369,25 @@ export class AppFrame {
 								title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
 								actions={click("thinking.cycle")}
 							/>
-						) : (
+						) : live?.providerIcon?.() ? undefined : (
 							<icon key="icon" name="model" />
+						);
+					}}
+					{() => {
+						const mark = providerIcon();
+						if (!mark) return undefined;
+						return mark.blob ? (
+							<image
+								key="provider"
+								role="omp.composer.model.provider"
+								blob={mark.blob}
+								alt={mark.provider}
+								w={PROVIDER_ICON_SIDE}
+								h={PROVIDER_ICON_SIDE}
+								max={{ w: "2ch", h: "1lines" }}
+							/>
+						) : (
+							<icon key="provider" name={mark.icon ?? "model"} />
 						);
 					}}
 					<text key="name" spans={facts.model} wrap="none" />
@@ -433,17 +484,18 @@ export class AppFrame {
 	/** The microphone's loudness while dictation records, as the wave meter's value (0–1, in its steps). */
 	readonly dictationLevel: Signal<number> = signal(0);
 	/** The prepaint's emergency key handler, held from adoption until the mode's own keys exist. */
-	#startupKeys: (() => void) | undefined;
+	#startupKeys: ((replay?: boolean) => void) | undefined;
 
 	/** Keep the prepaint's emergency keys (Ctrl+C / Ctrl+D exit) until {@link releaseStartupKeys}. */
-	holdStartupKeys(release: () => void): void {
+	holdStartupKeys(release: (replay?: boolean) => void): void {
 		this.#startupKeys = release;
 	}
 
-	/** Drop the prepaint's emergency keys (the interactive mode's key handlers took over). */
-	releaseStartupKeys(): void {
-		this.#startupKeys?.();
+	/** Drop the prepaint handler; only an initialized input pipeline may replay its buffered paste. */
+	releaseStartupKeys(options?: { replay: boolean }): void {
+		const release = this.#startupKeys;
 		this.#startupKeys = undefined;
+		release?.(options?.replay);
 	}
 	#statusPreview: ((attachment: StatusAttachment | undefined) => UiNode) | undefined;
 

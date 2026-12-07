@@ -30,7 +30,7 @@ import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
-import { BRAND_FADE_MS, serviceTierSpeed, type StatusFacts, type StatusLineSettings } from "../../ui/status/facts";
+import { BRAND_FADE_MS, serviceTierSpeed, type StatusFacts, type StatusLineSettings, statusModel } from "../../ui/status/facts";
 import { effectiveStatusSettings } from "../../ui/status/segments";
 import type { CollabStatus, StatusLineModel } from "../types";
 import { statusLineHost } from "../status-line-host";
@@ -106,7 +106,7 @@ interface ActiveMeter {
 
 /** Modes and badges the interactive mode pushes. */
 export interface StatusModes {
-	plan?: { enabled: boolean; paused: boolean };
+	plan?: boolean;
 	goal?: { enabled: boolean; paused: boolean };
 	vibe?: boolean;
 	loop?: { state: "waiting" | "running" | "paused"; limit?: LoopLimitRuntime; condition?: LoopConditionConfig };
@@ -176,6 +176,8 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Pays an owed read once {@link VCS_READ_INTERVAL_MS} has passed. */
 	#vcsTimer: NodeJS.Timeout | undefined;
 	#vcsInFlight = false;
+	/** Whether the last git/jj read asked for the branch's pull request. */
+	#vcsReadWantsPr = false;
 	#vcsGeneration = 0;
 	/** The terminal reads and shows this session's checkout itself (Tern): no git/jj read and no `gh` here. */
 	#checkoutHomed = false;
@@ -184,6 +186,8 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #prs = new Map<string, { at: number; pr: { number: number; url: string } | null }>();
 	#usageKey = "";
 	#usageFetchedAt = 0;
+	/** Timestamp of the failed turn the last forced usage refresh answered. */
+	#usageFailedAt: number | undefined;
 	#usageInFlight = false;
 	#usageTimer: NodeJS.Timeout | undefined;
 	/** Bumped per usage fetch. */
@@ -227,7 +231,9 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#toolRevision();
 		const session = this.#session;
 		const model = session.state.model ?? session.model;
-		if (this.#live()) this.#syncUsage(model?.provider, model?.id);
+		const last = session.state.messages.at(-1);
+		const failedAt = last?.role === "assistant" && last.stopReason === "error" ? last.timestamp : undefined;
+		if (this.#live()) this.#syncUsage(model?.provider, model?.id, failedAt);
 		return session.getAnthropicSlowModeLabel();
 	});
 	readonly #speculation = computed(() => {
@@ -286,6 +292,7 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#live = signal(!options?.deferStartupReads);
 		this.#saved = signal(statusLineHost.getSettings());
 		this.#attach(session);
+		this.#syncClock();
 	}
 
 	/** Start reading context, checkout and account usage once startup can spare the event loop. */
@@ -523,7 +530,7 @@ export class SessionStatusLine implements StatusLineModel {
 
 	#attach(session: AgentViewSession): void {
 		this.#unsubscribe?.();
-		this.#unsubscribe = session.subscribe(event => {
+		const unsubscribeEvents = session.subscribe(event => {
 			// Every delta would rebuild the facts (account, context usage, compaction) hundreds of times a second.
 			if (event.type === "message_update") {
 				this.#queueStreamBump();
@@ -537,6 +544,14 @@ export class SessionStatusLine implements StatusLineModel {
 			else if (event.type === "agent_end") this.#settleVcs();
 			this.#queueBump("session");
 		});
+		// A run can settle before its agent_end is dispatched, or be abandoned without one.
+		const unsubscribeRunState = session.subscribeRunState(state => {
+			if (state === "idle") this.markActivityEnd();
+		});
+		this.#unsubscribe = () => {
+			unsubscribeRunState();
+			unsubscribeEvents();
+		};
 		this.#quota.set(undefined);
 		this.#usageKey = "";
 	}
@@ -602,9 +617,13 @@ export class SessionStatusLine implements StatusLineModel {
 			tokens = override.tokens ?? tokens;
 			percent = override.percent ?? percent;
 		}
-		return previous?.tokens === tokens && previous.window === contextWindow && previous.percent === percent
+		const compactions = session.sessionManager.getCompactionCount();
+		return previous?.tokens === tokens &&
+			previous.window === contextWindow &&
+			previous.percent === percent &&
+			(previous.compactions ?? 0) === compactions
 			? previous
-			: { tokens, window: contextWindow, percent };
+			: { tokens, window: contextWindow, percent, ...(compactions > 0 ? { compactions } : {}) };
 	}
 
 	#buildSessionFacts(): SessionFacts {
@@ -630,6 +649,7 @@ export class SessionStatusLine implements StatusLineModel {
 		const goal = modes.goal ? session.getGoalModeState()?.goal : undefined;
 		const thinkingLevel = session.state.thinkingLevel;
 		const sessionManager = session.sessionManager;
+		const forkBaseline = sessionManager.getForkBaseline();
 		const subagents = this.#subagents();
 		const turnStartedAt = this.#meter().since;
 		const activeMs = this.activeMs(now);
@@ -640,7 +660,7 @@ export class SessionStatusLine implements StatusLineModel {
 					? "ultrafast"
 					: "priority"
 				: undefined;
-		const speed = modelHasServiceTier(model)
+		const speed = model && modelHasServiceTier(model)
 			? serviceTierSpeed(session.effectiveServiceTier(model))
 			: undefined;
 		const accountEmail = model?.provider
@@ -648,17 +668,7 @@ export class SessionStatusLine implements StatusLineModel {
 			: undefined;
 
 		return {
-			...(model
-				? {
-						model: {
-							id: model.id,
-							...(model.name ? { name: model.name } : {}),
-							...(model.provider ? { provider: model.provider } : {}),
-							thinking: model.thinking !== undefined,
-							...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
-						},
-					}
-				: {}),
+			...(model ? { model: statusModel(model) } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
 			...(session.isAutoThinking ? { autoThinking: true } : {}),
 			...(session.isAutoThinking && session.autoResolvedThinkingLevel()
@@ -702,6 +712,7 @@ export class SessionStatusLine implements StatusLineModel {
 			...(this.#focusedAgentId === undefined && modes.subagentTreeCost
 				? { subagentTreeCost: modes.subagentTreeCost }
 				: {}),
+			...(this.#focusedAgentId === undefined && forkBaseline ? { forkBaseline } : {}),
 			...(advisorCost
 				? { advisorCost: { cost: advisorCost, usingSubscription: session.isAdvisorUsingSubscription() } }
 				: {}),
@@ -712,7 +723,7 @@ export class SessionStatusLine implements StatusLineModel {
 			...vcsFacts,
 			...(segments.includes("hostname") ? { hostname: (shortHostname ??= os.hostname().split(".")[0]) } : {}),
 			now,
-			...(modes.plan ? { plan: modes.plan } : {}),
+			...(modes.plan ? { plan: true } : {}),
 			...(session.getPrewalkState() ? { prewalk: true } : {}),
 			...(modes.goal
 				? {
@@ -764,8 +775,14 @@ export class SessionStatusLine implements StatusLineModel {
 		if (!statusLineHost.gitEnabled() || (!wantsGit && !wantsPath)) return {};
 		const snapshot = this.#vcs();
 		const cwd = getProjectDir();
+		const wantsPr = segments.includes("pr");
+		// A preset switch can newly show `pr`: the cached snapshot was read without it.
+		// Read again now — the rate-limited stale path would leave the segment empty for seconds.
+		if (snapshot && snapshot.cwd === cwd && wantsPr && !this.#vcsReadWantsPr && !this.#vcsInFlight) {
+			void this.#readVcs(cwd, true);
+		}
 		if (!this.#vcsInFlight && (this.#vcsStale || snapshot?.cwd !== cwd)) {
-			void this.#readVcs(cwd, segments.includes("pr"));
+			void this.#readVcs(cwd, wantsPr);
 		}
 		if (!snapshot || snapshot.cwd !== cwd) return {};
 		return {
@@ -801,6 +818,7 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#vcsStale = false;
 		this.#vcsReadAt = Date.now();
 		this.#vcsOwed = false;
+		this.#vcsReadWantsPr = wantsPr;
 		clearTimeout(this.#vcsTimer);
 		this.#vcsTimer = undefined;
 		const generation = this.#vcsGeneration;
@@ -901,7 +919,7 @@ export class SessionStatusLine implements StatusLineModel {
 		if (event) this.#onCodexResetFireworks?.(event);
 	}
 
-	#syncUsage(provider: string | undefined, modelId: string | undefined): void {
+	#syncUsage(provider: string | undefined, modelId: string | undefined, failedAt: number | undefined): void {
 		const session = this.#session;
 		if (this.#disposed || !provider || !statusLineHost.canFetchUsageReports(session)) return;
 		const identity = statusLineHost.activeAccount(session, provider);
@@ -910,6 +928,11 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#usageKey = key;
 			this.#usageFetchedAt = 0;
 			if (this.#quota.peek() !== undefined) queueMicrotask(() => this.#quota.set(undefined));
+		}
+		// A failed turn may have just recorded a usage limit (a retry-after block): refresh now, not at the TTL.
+		if (failedAt !== undefined && failedAt !== this.#usageFailedAt) {
+			this.#usageFailedAt = failedAt;
+			this.#usageFetchedAt = 0;
 		}
 		if (this.#usageInFlight || (this.#usageFetchedAt > 0 && Date.now() - this.#usageFetchedAt < USAGE_TTL_MS)) return;
 		this.#usageInFlight = true;

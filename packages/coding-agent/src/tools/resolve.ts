@@ -110,7 +110,11 @@ export function queueResolveHandler(session: ToolSession, options: StagedAction)
 			} catch (error) {
 				// Keep the preview pending under the SAME id so the model can reject or fix-and-retry
 				// (e.g. overlapping ast_edit replacements); the rethrow skips the removal below.
-				queue.registerPendingInvoker(id, sourceToolName, onInvoked);
+				try {
+					queue.registerPendingInvoker(id, sourceToolName, onInvoked);
+				} catch {
+					// Requeue failure must not mask the original apply failure.
+				}
 				if (error instanceof ToolError) throw error;
 				throw new ToolError(`Apply failed: ${errorMessage(error)}`);
 			}
@@ -223,14 +227,21 @@ export function specialToolCommands(session: ToolSession): Tool[] {
 		description:
 			"Submit the plan for approval by its <slug> (matching local://<slug>-plan.md). Valid only while plan mode is active.",
 		parameters: proposeSchema,
-		async execute(_toolCallId, params) {
+		async execute(_toolCallId, params, _signal, _onUpdate, context) {
 			const handler = session.peekPlanProposalHandler?.();
 			if (!handler) {
 				throw new ToolError(
 					`No plan is awaiting approval — \`${PROPOSE_COMMAND_NAME}\` only accepts a plan title while plan mode is active.`,
 				);
 			}
-			return handler(params.title.trim());
+			// Plan mode needs the verdict as the calling run's own result: a run backgrounded while the user
+			// decides ends the turn undecided, and the agent proposes again (#21296).
+			const release = context?.awaitingVerdict?.();
+			try {
+				return await handler(params.title.trim());
+			} finally {
+				release?.();
+			}
 		},
 	};
 	tools.push(propose);

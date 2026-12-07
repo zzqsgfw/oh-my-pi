@@ -105,10 +105,3 @@ export async function launchStatsDashboard(
 
 	return { url, message: `${serverLine} (sessions sync in the background)` };
 }
-
-export function stopStatsDashboard(): void {
-	if (!activeStatsServer) return;
-	activeStatsServer.stop();
-	activeStatsServer = undefined;
-	stats.closeDb();
-}

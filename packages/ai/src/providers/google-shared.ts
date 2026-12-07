@@ -45,6 +45,7 @@ import type {
 } from "./google-types";
 import { transformMessages } from "./transform-messages";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
+import { assertStreamSucceeded, failStream, finishStream } from "./assistant-stream";
 
 export type {
 	Content,
@@ -985,12 +986,7 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 		);
 	}
 
-	if (output.stopReason === "aborted" || output.stopReason === "error") {
-		throw new AIError.ProviderResponseError(output.errorMessage ?? "An unknown error occurred", {
-			provider: model.provider,
-			kind: "output",
-		});
-	}
+	assertStreamSucceeded(output, model.provider, "output");
 }
 
 /**
@@ -1007,11 +1003,16 @@ export function buildGoogleGenerateContentParams<T extends "google-generative-ai
 	const contents = convertMessages(model, context);
 
 	const generationConfig: GenerateContentConfig = {};
-	if (options.temperature !== undefined) generationConfig.temperature = options.temperature;
 	if (options.maxTokens !== undefined) generationConfig.maxOutputTokens = options.maxTokens;
-	if (options.topP !== undefined) generationConfig.topP = options.topP;
-	if (options.topK !== undefined) generationConfig.topK = options.topK;
-	if (options.presencePenalty !== undefined) generationConfig.presencePenalty = options.presencePenalty;
+	if (model.compat.supportsSamplingParams !== false) {
+		const allowed = model.compat.samplingParameters;
+		if (options.temperature !== undefined && allowed?.includes("temperature") !== false) {
+			generationConfig.temperature = options.temperature;
+		}
+		if (options.topP !== undefined && allowed?.includes("top_p") !== false) generationConfig.topP = options.topP;
+		if (options.topK !== undefined && allowed?.includes("top_k") !== false) generationConfig.topK = options.topK;
+		if (options.presencePenalty !== undefined) generationConfig.presencePenalty = options.presencePenalty;
+	}
 
 	const config: GenerateContentConfig = {
 		...(Object.keys(generationConfig).length > 0 && generationConfig),
@@ -1315,20 +1316,10 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 				body = await openStream();
 			}
 
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "done", reason: output.stopReason as "length" | "stop" | "toolUse", message: output });
-			stream.end();
+			finishStream(stream, output, output.stopReason as "length" | "stop" | "toolUse", startTime, firstTokenTime);
 		} catch (error) {
 			const result = await AIError.finalize(error, { api: model.api, signal: options?.signal, rawRequestDump });
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = result.message;
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "error", reason: output.stopReason, error: output });
-			stream.end();
+			failStream(stream, output, result, startTime, firstTokenTime);
 		}
 	})();
 

@@ -62,6 +62,10 @@ export interface Picture {
  * (no image protocol, no registered blob, no pixel size). `cells` draws it
  * only as cells of text, for a caller that puts other text on its rows.
  */
+/** TUI default cap for inline images: large figures shrink instead of filling the pane. */
+const DEFAULT_IMAGE_MAX_COLUMNS = 100;
+const DEFAULT_IMAGE_MAX_ROWS = 12;
+
 export function pictureRows(
 	picture: Picture,
 	cx: PaintContext,
@@ -72,10 +76,16 @@ export function pictureRows(
 	if (!cx.images || !entry || !picture.blob || !picture.w || !picture.h) return undefined;
 	const cell = cx.images.cell();
 	const max = picture.max ?? picture.term?.max;
-	const maxColumns = Math.max(1, Math.min(cx.width, extentCells(max?.w, cx.width) ?? cx.width));
+	const maxColumns = Math.max(
+		1,
+		Math.min(cx.width, extentCells(max?.w, cx.width) ?? Math.min(cx.width, DEFAULT_IMAGE_MAX_COLUMNS)),
+	);
 	const maxRows = Math.max(
 		1,
-		Math.min(cx.height ?? Number.POSITIVE_INFINITY, extentCells(max?.h, cx.height) ?? Number.POSITIVE_INFINITY),
+		Math.min(
+			cx.height ?? Number.POSITIVE_INFINITY,
+			extentCells(max?.h, cx.height) ?? Math.min(cx.height ?? Number.POSITIVE_INFINITY, DEFAULT_IMAGE_MAX_ROWS),
+		),
 	);
 	// Natural size when it fits; else the caps (the store scales to fit both, either way).
 	const fits = Math.ceil(picture.w / cell.w) <= maxColumns && Math.ceil(picture.h / cell.h) <= maxRows;

@@ -39,7 +39,12 @@ import {
 	type PuppeteerBrowserHandle,
 	releaseBrowser,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
-import { acquireTab, getTab, listTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import {
+	acquireTab,
+	getTab,
+	listTabs,
+	releaseTabsForOwner,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
@@ -146,10 +151,19 @@ function fakePage(url: string | (() => string), title = ""): Page {
 	} as unknown as Page;
 }
 
-/** A target whose `page()` is a spy; the page's `target()` points back at it. */
-function makeTarget(id: string, page: Page | null = null, type = "page") {
+/**
+ * A target whose `page()` is a spy; the page's `target()` points back at it. `info` is what Chromium reports
+ * for the target without attaching to its page.
+ */
+function makeTarget(id: string, page: Page | null = null, type = "page", info = { url: "", title: "" }) {
 	const pageSpy = vi.fn(async (): Promise<Page | null> => page);
-	const target = { _targetId: id, type: () => type, page: pageSpy } as unknown as Target;
+	const target = {
+		_targetId: id,
+		type: () => type,
+		url: () => info.url,
+		_getTargetInfo: () => info,
+		page: pageSpy,
+	} as unknown as Target;
 	if (page) Object.assign(page, { target: () => target });
 	return { target, pageSpy };
 }
@@ -180,14 +194,19 @@ const CART = relayTab("PAGE11", "Whole Foods Market Shopping Cart", "https://www
 const OLD_CART = relayTab("PAGE12", "Old cart", "https://www.amazon.com/cart", { discarded: true });
 const RELAY_ENTRIES = [DOCS, CART, OLD_CART];
 
-/** Puppeteer pages and targets for tabs; the tab named `unreadable` has a page whose frame never serves. */
-function fakeTabs(tabs: RelayTab[], unreadable?: string) {
+/**
+ * Puppeteer pages and targets for tabs; the tab named `unreadable` has a page whose frame never serves, and the
+ * tab named `hung` has a page that never resolves.
+ */
+function fakeTabs(tabs: RelayTab[], unreadable?: string, hung?: string) {
 	return tabs.map(tab => {
 		const unavailable = () => {
 			throw new Error("Page frame unavailable");
 		};
 		const page = fakePage(tab.id === unreadable ? unavailable : tab.url, tab.title);
-		return { id: tab.id, page, ...makeTarget(tab.id, page) };
+		const made = makeTarget(tab.id, page, "page", { url: tab.url, title: tab.title });
+		if (tab.id === hung) made.pageSpy.mockImplementation(() => Promise.withResolvers<Page | null>().promise);
+		return { id: tab.id, page, ...made };
 	});
 }
 
@@ -662,6 +681,41 @@ describe("pickElectronTarget", () => {
 	);
 
 	test.skipIf(!CHROMIUM_AVAILABLE)(
+		"keeps a spawned app owned after a non-kill close, reattaches to it, and kills it when its session ends",
+		async () => {
+			const exe = await ensureChromiumExecutable();
+			if (!exe) throw new Error("Expected a Chromium executable");
+			await using root = await TempDir.create("@omp-browser-spawned-owner-");
+			await using prelude = makePrelude("spawned-owner");
+			const ownerId = `owner-${crypto.randomUUID()}`;
+			prelude.session.getEvalKernelOwnerId = () => ownerId;
+			const argv = [...CHROME_FLAGS, `--user-data-dir=${root.join("profile")}`];
+			const name = uniqueName("spawned-owner");
+			const url = "data:text/html,<title>Spawned owner</title>";
+			const openTab = async () => {
+				await prelude.invoke({ action: "open", name, app: exe, argv, url });
+				const tab = getTab(name);
+				if (tab?.backend !== "worker" || !("subprocess" in tab.browser)) throw new Error("Expected a spawned tab");
+				const { subprocess } = tab.browser;
+				if (!subprocess) throw new Error("Expected omp to own the spawned app");
+				return subprocess;
+			};
+			const spawned = await openTab();
+			await prelude.invoke({ action: "close", name });
+			expect(spawned.exitCode).toBeNull();
+			// Reopening adopts the still-running app as omp's, not as a borrowed CDP endpoint.
+			expect(await openTab()).toBe(spawned);
+			await prelude.invoke({ action: "close", name });
+			expect(spawned.exitCode).toBeNull();
+			await releaseTabsForOwner(ownerId, { kill: true });
+			await spawned.exited;
+			// POSIX reports a signal kill as a null exitCode with a signalCode.
+			expect(spawned.exitCode ?? spawned.signalCode).not.toBeNull();
+		},
+		30_000,
+	);
+
+	test.skipIf(!CHROMIUM_AVAILABLE)(
 		"opens and owns a page in an empty custom Chrome profile",
 		async () => {
 			const exe = await ensureChromiumExecutable();
@@ -927,6 +981,7 @@ describe("pickElectronTarget relay path", () => {
 		/** Tabs Puppeteer sees; defaults to `entries`. */
 		targets?: RelayTab[];
 		unreadable?: string;
+		hung?: string;
 		matcher?: string;
 		/** Without the relay: a plain connected browser. */
 		direct?: boolean;
@@ -936,7 +991,7 @@ describe("pickElectronTarget relay path", () => {
 	const pick = async (row: RelayCase) => {
 		const { entries = RELAY_ENTRIES } = row;
 		respond = () => (entries ? Response.json(entries) : new Response("unavailable", { status: 503 }));
-		const tabs = fakeTabs(row.targets ?? entries ?? [], row.unreadable);
+		const tabs = fakeTabs(row.targets ?? entries ?? [], row.unreadable, row.hung);
 		const relayOptions = row.direct ? {} : { relayJson };
 		const picked = pickElectronTarget(makeBrowser(tabs.map(t => t.target)), {
 			...relayOptions,
@@ -1016,6 +1071,25 @@ describe("pickElectronTarget relay path", () => {
 			targets: BLANKS,
 			matcher: "PAGE_2",
 			picked: "PAGE_2",
+		},
+		// #16621: every page was attached first, so a hung unrelated tab vetoed the match after 10 s.
+		{
+			name: "direct: a matcher attaches only the tabs it names, so a hung unrelated tab cannot block it",
+			direct: true,
+			targets: [DOCS, CART],
+			hung: "PAGE10",
+			matcher: "cart",
+			picked: "PAGE11",
+			untouched: ["PAGE10"],
+		},
+		{
+			name: "direct: an exact id attaches only its tab, not a hung tab whose URL contains it",
+			direct: true,
+			targets: ID_IN_URL,
+			hung: "PAGE_1",
+			matcher: "PAGE_2",
+			picked: "PAGE_2",
+			untouched: ["PAGE_1"],
 		},
 		{
 			name: "direct: prefers an exact id over a URL substring",

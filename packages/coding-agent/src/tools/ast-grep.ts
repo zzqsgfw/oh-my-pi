@@ -3,6 +3,7 @@ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallb
 import type { ToolExample } from "@oh-my-pi/pi-ai";
 import { type AstFindMatch, type AstFindOptions, type AstFindResult, astGrep } from "@oh-my-pi/pi-natives";
 import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { getEditStore } from "../edit/store";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
@@ -56,6 +57,18 @@ function compareAstFindMatch(left: AstFindMatch, right: AstFindMatch): number {
 	);
 }
 
+function retainAstFindMatch(matches: AstFindMatch[], capacity: number, candidate: AstFindMatch): void {
+	if (matches.length < capacity) {
+		matches.push(candidate);
+		return;
+	}
+	let worstIndex = 0;
+	for (let index = 1; index < matches.length; index++) {
+		if (compareAstFindMatch(matches[index]!, matches[worstIndex]!) > 0) worstIndex = index;
+	}
+	if (compareAstFindMatch(candidate, matches[worstIndex]!) < 0) matches[worstIndex] = candidate;
+}
+
 /** Searches each target with `base`, then pages the merged, re-sorted matches as one search would. */
 async function runMultiTargetAstGrep(
 	targets: Array<{ basePath: string; glob?: string; isDirectory: boolean }>,
@@ -87,7 +100,7 @@ async function runMultiTargetAstGrep(
 		for (const language of targetResult.missingGrammars ?? []) missingGrammars.add(language);
 		for (const match of targetResult.matches) {
 			const rebased = relativeSearchResultPath(commonBasePath, resolveTargetResultPath(target, match.path));
-			collected.push({ ...match, path: rebased });
+			retainAstFindMatch(collected, capacity, { ...match, path: rebased });
 		}
 	}
 	const visible = collected.sort(compareAstFindMatch).slice(skip);
@@ -161,8 +174,10 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 		params: typeof astGrepSchema.infer,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<AstGrepToolDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<AstGrepToolDetails>> {
+		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		if (earlier) await earlier;
 		return untilAborted(signal, async () => {
 			const pattern = params.pat.trim();
 			if (pattern.length === 0) throw new ToolError("`pat` must be a non-empty pattern");

@@ -2,7 +2,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Message } from "@oh-my-pi/pi-ai";
+import { singleLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { textContent } from "./transcript/transcript-entry";
+import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import type { SessionListing } from "../modes/view-model/overlays/session-selector";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { hasFsCode, isEacces, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
@@ -14,7 +16,12 @@ import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
 import { parseSessionOrigin, type SessionOrigin } from "./session-entries";
 import { visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
-import { FileSessionStorage, type SessionStorage, type SessionStorageStat } from "./session-storage";
+import {
+	FileSessionStorage,
+	isSessionLeaseHeld,
+	type SessionStorage,
+	type SessionStorageStat,
+} from "./session-storage";
 import { listSessionTitles, lookupSessionTitle, recordSessionTitle, recordSessionTitles } from "./session-index";
 import { overlapsWindow, type TimeWindow } from "./time-window";
 import { fillIndexedSessionCwds } from "./transcript-index";
@@ -61,6 +68,12 @@ export interface SessionInfo {
 	 * synthesized {@link SessionInfo}s (cross-project stubs, tests) leave it unset.
 	 */
 	status?: SessionStatus;
+	/**
+	 * `provider/model` of the session's last persisted assistant reply. Unset
+	 * when the session never replied, when the listing read no tail window, or
+	 * when the reply lies outside it.
+	 */
+	model?: string;
 }
 
 export interface ResolvedSessionMatch {
@@ -192,14 +205,22 @@ export function sessionDisplayName(info: SessionInfo): string {
 	return `Untitled · ${time}`;
 }
 
+interface SessionTail {
+	status: SessionStatus;
+	model?: string;
+}
+
 /**
- * Derive a {@link SessionStatus} from a tail window of a session file. Entries are
- * newline-terminated on write, so within the window only the first line can be a
- * partial fragment — it simply fails to parse and is skipped. We walk backwards to
- * the last `message` entry and classify by its role / stop reason.
+ * Derive {@link SessionStatus} and the newest assistant reply's `provider/model` from
+ * a tail window of a session file. Entries are newline-terminated on write, so within
+ * the window only the first line can be a partial fragment — it fails to parse and is
+ * skipped. An assistant reply without an identity leaves the model unknown; nothing
+ * older stands in for it.
  */
-function deriveSessionStatus(suffix: string): SessionStatus {
-	if (!suffix) return "unknown";
+function deriveSessionTail(suffix: string): SessionTail {
+	const tail: SessionTail = { status: "unknown" };
+	let statusFound = false;
+	if (!suffix) return tail;
 	const lines = suffix.split("\n");
 	for (let i = lines.length - 1; i >= 0; i--) {
 		const line = lines[i];
@@ -213,16 +234,30 @@ function deriveSessionStatus(suffix: string): SessionStatus {
 		} catch {
 			continue;
 		}
-		if (entry.type === "message" && entry.message) {
-			return statusFromTailMessage(entry.message);
+		const message = entry.type === "message" ? entry.message : undefined;
+		if (!message) continue;
+		if (!statusFound) {
+			tail.status = statusFromTailMessage(message);
+			statusFound = true;
 		}
+		if (message.role !== "assistant") continue;
+		const { provider, model } = message;
+		if (typeof provider === "string" && provider && typeof model === "string" && model) {
+			// Transcript text reaches the terminal row and the search haystack: strip controls
+			// whole (C1 and escape payloads included), not just C0 as sanitizeSessionName does.
+			const label = singleLine(stripControl(`${provider}/${model}`)).trim();
+			if (label) tail.model = label;
+		}
+		break;
 	}
-	return "unknown";
+	return tail;
 }
 
 interface TailMessage {
 	role?: string;
 	stopReason?: string;
+	provider?: string;
+	model?: string;
 	content?: unknown;
 }
 
@@ -351,6 +386,29 @@ function parseTurnLine(line: string): Message | undefined {
 	if (record.type !== "message") return undefined;
 	const role = record.message?.role;
 	return role === "user" || role === "assistant" ? record.message : undefined;
+}
+
+/**
+ * The `/skill:<name> [args]` a user started with, from a persisted skill-prompt record; never the expanded
+ * SKILL.md body (#16502).
+ */
+function skillInvocation(entry: {
+	type?: unknown;
+	customType?: string;
+	attribution?: string;
+	details?: unknown;
+}): string | undefined {
+	return entry.type === "custom_message" ? titleTextFromSkillPrompt({ ...entry, role: "custom" }) : undefined;
+}
+
+/** {@link skillInvocation} of one transcript line. */
+function skillInvocationLine(line: string): string | undefined {
+	if (!line.includes('"skill-prompt"')) return undefined;
+	try {
+		return skillInvocation(JSON.parse(line));
+	} catch {
+		return undefined;
+	}
 }
 
 function extractFirstDisplayMessageFromPrefix(content: string): string | undefined {
@@ -516,10 +574,22 @@ async function scanSessionFile(
 		let shortSummary: string | undefined;
 
 		for (let i = 1; i < entries.length; i++) {
-			const entry = entries[i] as { type?: string; message?: Message; shortSummary?: string };
+			const entry = entries[i] as {
+				type?: string;
+				message?: Message;
+				shortSummary?: string;
+				customType?: string;
+				attribution?: string;
+				details?: unknown;
+			};
 
 			if (entry.type === "compaction" && typeof entry.shortSummary === "string") {
 				shortSummary = entry.shortSummary;
+			}
+			const invocation = firstMessage ? undefined : skillInvocation(entry);
+			if (invocation) {
+				firstMessage = invocation;
+				allMessages.push(invocation);
 			}
 
 			if (entry.type === "message" && entry.message) {
@@ -549,6 +619,14 @@ async function scanSessionFile(
 		let needTurn = assistantTurns === 0;
 		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES) {
 			const recover = (line: string): boolean => {
+				// A skill-started session's first record holds the whole SKILL.md, past the prefix window.
+				const invocation = needPrompt ? skillInvocationLine(line) : undefined;
+				if (invocation) {
+					firstMessage = invocation;
+					allMessages.unshift(invocation);
+					needPrompt = false;
+					return !needTurn;
+				}
 				const message = parseTurnLine(line);
 				if (message?.role === "assistant" && needTurn) {
 					assistantTurns = 1;
@@ -604,7 +682,7 @@ async function scanSessionFile(
 			size,
 			firstMessage: firstMessage || "(no messages)",
 			allMessagesText: allMessages.length > 0 ? allMessages.join(" ") : firstMessage,
-			status: withStatus ? deriveSessionStatus(suffix) : undefined,
+			...(withStatus ? deriveSessionTail(suffix) : { status: undefined }),
 		};
 		// The cache keeps its own shallow copy; hits also hand out copies, so
 		// callers can never mutate the shared cached object.
@@ -1089,7 +1167,7 @@ async function lastActivity(session: SessionInfo, storage: SessionStorage): Prom
 		let reachedHeader = false;
 		for (let i = lines.length - 1; i >= 0 && !reachedHeader; i--) {
 			const line = lines[i];
-			// Same cheap rejection as deriveSessionStatus: blank lines and the leading partial fragment.
+			// Same cheap rejection as deriveSessionTail: blank lines and the leading partial fragment.
 			if (line.charCodeAt(0) !== 123) continue;
 			let entry: {
 				type?: unknown;
@@ -1235,7 +1313,9 @@ export async function findSessionContinuation(
 	let newestTime = newest ? (await activityOf(newest)).time : Number.NEGATIVE_INFINITY;
 	for (const copy of copies) {
 		const { time } = await activityOf(copy);
-		if (time <= newestTime) continue;
+		// Each copy after the first holds its parent's newest turn, so a copy whose last
+		// turn landed in the same millisecond still went on from it and wins the tie.
+		if (time < newestTime) continue;
 		newest = copy;
 		newestTime = time;
 	}
@@ -1824,6 +1904,50 @@ export async function findSessionFiles(idPrefix: string, sessionsRoot: string = 
 	const files = await dedupeRealPaths(await scanBucketFiles(sessionsRoot, `*_${idPrefix}*.jsonl`));
 	// `*_` can also match an underscore inside an id; keep true id-prefix matches only.
 	return files.filter(file => sessionIdFromSessionPath(file)?.startsWith(idPrefix));
+}
+
+/** The one form a caller-chosen session id may take: a lowercase UUID. */
+const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** A caller-chosen id for a new session that is not a lowercase UUID, or that a session already carries. */
+export class SessionIdError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "SessionIdError";
+	}
+}
+
+/**
+ * Fail unless `sessionId` is a lowercase UUID. Lookups that may also create the session check it first, so an id
+ * prefix never opens another session.
+ * @throws SessionIdError naming the malformed id.
+ */
+export function assertSessionIdFormat(sessionId: string): void {
+	if (!SESSION_ID_RE.test(sessionId)) {
+		throw new SessionIdError(`Session id ${JSON.stringify(sessionId)} is not a lowercase UUID.`);
+	}
+}
+
+/**
+ * Decide whether to resume an exact caller-chosen id or create it. Check the named directory before scanning
+ * all project buckets; `resume` controls which hits may be opened, never where collisions are rejected.
+ * @throws SessionIdError for a malformed id, a saved session outside the allowed scope, or an unwritten live session.
+ */
+export async function resolveExplicitSessionId(
+	sessionId: string,
+	options: { sessionDir?: string; resume: "never" | "local" | "global" },
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<"resume" | "create"> {
+	assertSessionIdFormat(sessionId);
+	const { sessionDir, resume } = options;
+	if (sessionDir !== undefined && storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0) {
+		if (resume !== "never") return "resume";
+	} else if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) {
+		if (resume === "global") return "resume";
+	} else if (isSessionLeaseHeld(sessionId) !== true) {
+		return "create";
+	}
+	throw new SessionIdError(`Session id ${sessionId} is already in use.`);
 }
 
 /**

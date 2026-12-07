@@ -84,6 +84,7 @@ import { connectProxiedSocket, getProxyForUrl, wrapFetchForProxy } from "../util
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { waitForRetry } from "../utils/retry-wait";
 import { sanitizeSchemaForCursor, toolWireSchema } from "../utils/schema";
+import { applyFinalizeResult } from "./assistant-stream";
 import { formatConnectEndStreamError, hasRetryableCursorErrorDetail } from "./connect-error-detail";
 import { CONNECT_END_STREAM_FLAG, ConnectFrameDecoder, frameConnectMessage } from "./connect-frame";
 import mcpExternalHandoffMessage from "./cursor-external-tool-handoff.md" with { type: "text" };
@@ -119,6 +120,7 @@ import {
 	piTimeout,
 	shellDeadlineSeconds,
 } from "./cursor/exec-modern";
+import type { ToolEffect } from "../tool-effects";
 import { CursorExecOrder } from "./cursor/exec-order";
 import { handleInteractionQuery, protoUnknownFields } from "./cursor/interaction-query";
 
@@ -152,9 +154,9 @@ const CURSOR_DROPPED_CALLER_HEADERS = new Set([
 /** Reduce caller-supplied headers to what this HTTP/2 request can legally carry, lower-cased. */
 function sanitizeCursorCallerHeaders(headers: Record<string, string> | undefined): Record<string, string> {
 	const sanitized: Record<string, string> = {};
-	for (const name in headers) {
+	for (const [name, value] of Object.entries(headers ?? {})) {
 		const field = name.toLowerCase();
-		if (!field.startsWith(":") && !CURSOR_DROPPED_CALLER_HEADERS.has(field)) sanitized[field] = headers[name];
+		if (!field.startsWith(":") && !CURSOR_DROPPED_CALLER_HEADERS.has(field)) sanitized[field] = value;
 	}
 	return sanitized;
 }
@@ -514,8 +516,11 @@ const CURSOR_HTTP1_APPEND_BASE_TIMEOUT_MS = 60_000;
 const CURSOR_HTTP1_APPEND_BYTES_PER_SECOND = 128 * 1024;
 
 function readConnectFrameMessage(frame: Uint8Array): Uint8Array {
-	const length = frame.length < 5 ? -1 : new DataView(frame.buffer, frame.byteOffset).getUint32(1, false);
-	if (length !== frame.length - 5 || (frame[0] & CONNECT_END_STREAM_FLAG) !== 0) {
+	if (
+		frame.length < 5 ||
+		new DataView(frame.buffer, frame.byteOffset).getUint32(1, false) !== frame.length - 5 ||
+		(frame[0] & CONNECT_END_STREAM_FLAG) !== 0
+	) {
 		throw new AIError.ProviderResponseError("Cursor emitted an invalid Connect request frame", { kind: "envelope" });
 	}
 	return frame.subarray(5);
@@ -698,20 +703,23 @@ function extractLogBytes(value: unknown): Uint8Array | null {
 	return null;
 }
 
-/** Debug-log view of a proto value: `agent.v1` type tags dropped, MCP argument bytes decoded. */
-function decodeLogData(value: unknown, mcpArgMap = false): unknown {
+/** Drop `agent.v1` tags except on nested McpToolCall args, and decode MCP argument bytes. */
+function decodeLogData(value: unknown, context?: "mcpCallArgs" | "mcpArgMap"): unknown {
 	if (!value || typeof value !== "object" || value instanceof Uint8Array) return value;
 	if (Array.isArray(value)) return value.map(entry => decodeLogData(entry));
 	const record = value as Record<string, unknown>;
 	const typeName = record.$typeName;
+	const stripTypeName = !context && typeof typeName === "string" && typeName.startsWith("agent.v1.");
 	const decoded: Record<string, unknown> = {};
-	for (const key in record) {
-		const entry = record[key];
-		if (key === "$typeName" && typeof typeName === "string" && typeName.startsWith("agent.v1.")) continue;
-		const bytes = mcpArgMap ? extractLogBytes(entry) : null;
-		decoded[key] = bytes
-			? decodeMcpArgValue(bytes)
-			: decodeLogData(entry, typeName === "agent.v1.McpArgs" && key === "args");
+	for (const [key, entry] of Object.entries(record)) {
+		if (key === "$typeName" && stripTypeName) continue;
+		if (key === "args" && typeName === "agent.v1.McpToolCall") decoded[key] = decodeLogData(entry, "mcpCallArgs");
+		else if (key === "args" && (context === "mcpCallArgs" || typeName === "agent.v1.McpArgs"))
+			decoded[key] = decodeLogData(entry, "mcpArgMap");
+		else {
+			const bytes = context === "mcpArgMap" ? extractLogBytes(entry) : null;
+			decoded[key] = bytes ? decodeMcpArgValue(bytes) : decodeLogData(entry);
+		}
 	}
 	return decoded;
 }
@@ -1152,6 +1160,7 @@ function streamCursorWithWireMode(
 					requestContextRules,
 					onConversationCheckpoint,
 					options?.externalToolExecutor,
+					options?.signal,
 				).catch(error => {
 					log("error", "handleServerMessage", { error: String(error) });
 				});
@@ -1637,18 +1646,15 @@ function streamCursorWithWireMode(
 				// Only a conversation an earlier request opened can be poisoned.
 				rotatedRejection = knownConversation;
 			}
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
+			applyFinalizeResult(output, result);
 			// The rejection is non-retriable on the poisoned id, but the fresh id is a different request.
-			output.errorId = rotatedRejection ? AIError.create(AIError.Flag.Transient) : result.id;
+			if (rotatedRejection) output.errorId = AIError.create(AIError.Flag.Transient);
 			if (error instanceof ConnectEndStreamError) {
 				output.errorClassificationMessage = result.message;
 				output.errorMessage = error.diagnosticMessage;
-			} else {
-				output.errorMessage = result.message;
 			}
 			stampTiming();
-			stream.push({ type: "error", reason: output.stopReason, error: output });
+			stream.push({ type: "error", reason: result.stopReason, error: output });
 			stream.end();
 		} finally {
 			await (await debugResponseLogPromise)?.close();
@@ -1797,6 +1803,7 @@ export async function handleServerMessage(
 	requestContextRules: proto.CursorRule[] = [],
 	onConversationCheckpoint?: (checkpoint: proto.ConversationStateStructure) => void,
 	externalToolExecutor = false,
+	signal?: AbortSignal,
 ): Promise<void> {
 	const msgCase = msg.message.case;
 
@@ -1820,6 +1827,7 @@ export async function handleServerMessage(
 				stream,
 				state,
 				externalToolExecutor,
+				signal,
 			}),
 		);
 	} else if (msgCase === "interactionQuery") {
@@ -1983,28 +1991,50 @@ async function handleShellStreamArgs(
 	log("shellStream", "done", { elapsed: performance.now() - startTs });
 }
 
-/** Frames that mutate files: omp runs `edit`, `write` and `delete` alone. */
-const EXCLUSIVE_EXEC_CASES: Partial<Record<ExecCase, true>> = {
+/** Frames that mutate files. */
+const WRITE_EXEC_CASES: Partial<Record<ExecCase, true>> = {
 	writeArgs: true,
 	deleteArgs: true,
 	piEditArgs: true,
 	piWriteArgs: true,
 };
 
-/** Whether an MCP frame runs alone, classified by the host from the tool it will run; a throwing classifier means yes. */
-function classifyMcpExecFrame(
+/** Frames that only read files. */
+const READ_EXEC_CASES: Partial<Record<ExecCase, true>> = {
+	readArgs: true,
+	lsArgs: true,
+	grepArgs: true,
+	diagnosticsArgs: true,
+	piReadArgs: true,
+	piGrepArgs: true,
+	piFindArgs: true,
+	piLsArgs: true,
+	readMcpResourceExecArgs: true,
+	listMcpResourcesExecArgs: true,
+};
+
+/**
+ * What an exec frame does ({@link effectWaitsFor}). An edit-owned read/write writes; an MCP call is classified by the
+ * host from the tool it will run (a throwing classifier writes); frames that run nothing (static replies, approval
+ * probes) have no effect; anything else executes.
+ */
+function execFrameEffect(
 	execMsg: proto.ExecServerMessage,
+	execCase: ExecCase,
+	editOwned: boolean,
 	execHandlers: CursorExecHandlers | undefined,
-): { exclusive: boolean; call?: CursorMcpCall } {
-	if (execMsg.message.case !== "mcpArgs" || !execHandlers?.mcp || !execHandlers.mcpConcurrency) {
-		return { exclusive: false };
-	}
+): { effect: ToolEffect | undefined; call?: CursorMcpCall } {
+	if (editOwned || WRITE_EXEC_CASES[execCase]) return { effect: "write" };
+	if (READ_EXEC_CASES[execCase]) return { effect: "read" };
+	if (STATIC_EXEC_REPLIES[execCase]) return { effect: undefined };
+	if (execMsg.message.case !== "mcpArgs" || !execHandlers?.mcp) return { effect: "exec" };
 	const call = decodeMcpCall(execMsg.message.value);
-	if (call.approvalOnly) return { exclusive: false, call };
+	if (call.approvalOnly) return { effect: undefined, call };
+	if (!execHandlers.mcpEffect) return { effect: "exec", call };
 	try {
-		return { exclusive: execHandlers.mcpConcurrency(call) === "exclusive", call };
+		return { effect: execHandlers.mcpEffect(call), call };
 	} catch {
-		return { exclusive: true, call };
+		return { effect: "write", call };
 	}
 }
 
@@ -2033,6 +2063,8 @@ interface CursorExecContext {
 	stream: AssistantMessageEventStream;
 	state: BlockState;
 	externalToolExecutor: boolean;
+	/** Caller's cancellation signal for the streaming Cursor turn. */
+	signal?: AbortSignal;
 }
 
 /**
@@ -2045,11 +2077,11 @@ async function handleExecServerMessage(execMsg: proto.ExecServerMessage, ctx: Cu
 	if (order === undefined || execCase === undefined || execCase === "requestContextArgs") {
 		return runExecServerMessage(execMsg, ctx);
 	}
-	const mcp = classifyMcpExecFrame(execMsg, ctx.execHandlers);
 	const callId = execFrameCallId(execMsg);
 	const editOwned =
 		(execCase === "readArgs" || execCase === "writeArgs") && isEditOwnedToolCallId(ctx.state, ctx.output, callId);
-	const reached = await order.enter(callId, editOwned || mcp.exclusive || EXCLUSIVE_EXEC_CASES[execCase] === true);
+	const mcp = execFrameEffect(execMsg, execCase, editOwned, ctx.execHandlers);
+	const reached = await order.enter(callId, mcp.effect);
 	try {
 		if (reached) await runExecServerMessage(execMsg, ctx, mcp.call);
 	} finally {
@@ -2194,7 +2226,7 @@ async function runExecServerMessage(
 	ctx: CursorExecContext,
 	predecodedMcpCall?: CursorMcpCall,
 ): Promise<void> {
-	const { runTransport, execHandlers, onToolResult, output, stream, state } = ctx;
+	const { runTransport, execHandlers, onToolResult, output, stream, state, signal } = ctx;
 	const message = execMsg.message;
 	log("exec", "dispatch", { execCase: message.case, execId: execMsg.execId, hasHandlers: !!execHandlers });
 	const send = <C extends ExecResultCase>(resultCase: C, value: ExecResultOf<C>): void =>
@@ -2248,7 +2280,6 @@ async function runExecServerMessage(
 			cwd: args.workingDirectory || undefined,
 			timeout: shellDeadlineSeconds(args),
 		};
-		const { command, workingDirectory } = normalizedArgs;
 		return runTool(
 			resultCase,
 			toolCallId,
@@ -2257,8 +2288,8 @@ async function runExecServerMessage(
 			handlerGetsCwd ? normalizedArgs : args,
 			execHandlers?.shell?.bind(execHandlers),
 			toolResult => buildShellResultFromToolResult(normalizedArgs, toolResult),
-			reason => buildShellRejectedResult(command, workingDirectory, reason),
-			error => buildShellFailureResult(command, workingDirectory, error),
+			reason => buildShellRejectedResult(normalizedArgs.command, normalizedArgs.workingDirectory, reason),
+			error => buildShellFailureResult(normalizedArgs.command, normalizedArgs.workingDirectory, error),
 			sanitizeShellExecResult,
 		);
 	};
@@ -2395,13 +2426,14 @@ async function runExecServerMessage(
 		}
 		case "deleteArgs": {
 			const args = message.value;
+			const deleteHandler = execHandlers?.delete?.bind(execHandlers);
 			return runTool(
 				"deleteResult",
 				(args.toolCallId ||= crypto.randomUUID()),
 				"delete",
 				{ path: args.path },
 				args,
-				execHandlers?.delete?.bind(execHandlers),
+				deleteHandler && (deleteArgs => deleteHandler(deleteArgs, signal ? { signal } : undefined)),
 				toolResult => buildDeleteResultFromToolResult(args.path, toolResult),
 				reason => buildDeleteRejectedResult(args.path, reason),
 				error => buildDeleteErrorResult(args.path, error),
@@ -2508,11 +2540,14 @@ async function runExecServerMessage(
 			}
 			try {
 				// `null` is the handler's "no such server or uri"; a throw is a real failure.
-				const content = await execHandlers?.readMcpResource?.({
-					server: args.server,
-					uri: args.uri,
-					downloadPath: args.downloadPath,
-				});
+				const content = await execHandlers?.readMcpResource?.(
+					{
+						server: args.server,
+						uri: args.uri,
+						downloadPath: args.downloadPath,
+					},
+					signal ? { signal } : undefined,
+				);
 				execResult = create(proto.ReadMcpResourceExecResultSchema, {
 					result: content
 						? {
@@ -2887,7 +2922,7 @@ export async function resolveExecHandler<TArgs, R>(
 		if (execResult)
 			return { execResult, toolResult: finalToolResult ?? (await pair(...describeExecResult(execResult))) };
 		if (finalToolResult) return { execResult: buildFromToolResult(finalToolResult), toolResult: finalToolResult };
-		return reject("Tool returned no result");
+		return await reject("Tool returned no result");
 	} catch (error) {
 		const message = errorMessage(error);
 		return { execResult: buildError(message), toolResult: await pair(message, true) };
@@ -3368,7 +3403,7 @@ function decodeMcpArgValue(value: Uint8Array): unknown {
 
 function decodeMcpArgsMap(args: Record<string, Uint8Array> | undefined): Record<string, unknown> {
 	const decoded: Record<string, unknown> = {};
-	for (const key in args) decoded[key] = decodeMcpArgValue(args[key]);
+	for (const [key, value] of Object.entries(args ?? {})) decoded[key] = decodeMcpArgValue(value);
 	return decoded;
 }
 
@@ -3832,8 +3867,7 @@ export function mergeCursorMcpToolCallArgs(
 	completion: Record<string, unknown> | undefined,
 ): Record<string, unknown> {
 	const merged: Record<string, unknown> = { ...streamed };
-	for (const key in completion) {
-		const completionValue = completion[key];
+	for (const [key, completionValue] of Object.entries(completion ?? {})) {
 		const streamedValue = merged[key];
 		if (typeof completionValue === "string" && streamedValue !== null && typeof streamedValue === "object") continue;
 		merged[key] = completionValue;
@@ -5190,10 +5224,13 @@ function buildCursorConversationState(
 	const tools = collectCursorToolHistory(messages, historyEnd);
 	const replays = resolveCursorRecordReplays(messages, historyEnd, model.provider, model.id, wireRoute, tools);
 	if (replays.size > 0) {
-		log("info", "replayedServerRecords", {
-			turns: replays.size,
-			records: [...replays.values()].reduce((count, replay) => count + replay.records.length, 0),
-		});
+		let records = 0;
+		let bytes = 0;
+		for (const replay of replays.values()) {
+			records += replay.records.length;
+			for (const record of replay.records) bytes += record.byteLength;
+		}
+		log("info", "replayedServerRecords", { turns: replays.size, records, bytes });
 	}
 	const history: CursorHistory = {
 		messages,

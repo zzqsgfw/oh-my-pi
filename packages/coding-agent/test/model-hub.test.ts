@@ -16,6 +16,8 @@ import { nativeShell } from "./helpers/native-shell";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { initTheme, setSymbolPreset } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { createModelBrowserSource } from "../src/modes/model-browser-source";
 import {
 	buildBrowserItems,
@@ -562,6 +564,24 @@ describe("ModelHub", () => {
 			expect(assignment(onAssign)).toMatchObject({ role: "reviewer", selector: "test/model-b" });
 		});
 
+		test("a refused role name keeps the prompt open and says why until the name is edited", () => {
+			const { hub } = createHub([MODEL_A], { scoped: true });
+			press(hub, UP, ENTER, UP, UP, ENTER);
+			const steps: [string[], string][] = [
+				[[..."Taste Advisor", ENTER], "No spaces"],
+				[[..."\x7f".repeat(13), ..."default", ENTER], 'Role "default" already exists'],
+				[[..."\x7f".repeat(7), ..."1abc", ENTER], "Start with a letter"],
+				[[..."\x7f".repeat(4), ..."a.b", ENTER], "Use only letters, digits, - and _"],
+				[[..."\x7f".repeat(3), ENTER], "Enter a name"],
+				[["x"], "letters, digits, - and _"],
+			];
+			for (const [keys, notice] of steps) {
+				press(hub, ...keys);
+				expectText(footer(hub), ["New role name:", notice]);
+			}
+			expect(screen(hub)).not.toContain("Assigning");
+		});
+
 		test("s saves the current setup as a named model preset", () => {
 			const onSavePreset = vi.fn();
 			const { hub } = createHub([MODEL_A], { scoped: true, callbacks: { onSavePreset } });
@@ -644,6 +664,19 @@ describe("ModelHub", () => {
 			press(hub, ENTER, ENTER, ENTER);
 			expect(assignment(onAssign)).toMatchObject({ model, thinking: ThinkingLevel.Inherit });
 			expectText(footer(hub), shown, hidden);
+		});
+
+		// #21016: the strip resolved level glyphs from the unicode table, ignoring the theme's preset.
+		test("thinking strip chips draw the theme's symbol preset", async () => {
+			const previous = currentTheme().symbols.preset;
+			initTheme({ symbolPreset: "ascii" });
+			try {
+				const { hub } = createHub([GPT_56], { scoped: true });
+				press(hub, ENTER, ENTER, ENTER);
+				expectText(footer(hub), ["[med] medium", "[high] high"], ["◑"]);
+			} finally {
+				await setSymbolPreset(previous);
+			}
 		});
 
 		test("t and its hint stay inert on a role row whose model cannot reason", () => {

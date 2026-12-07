@@ -15,6 +15,7 @@ import type {
 	AssistantMessage,
 	CredentialDisabledEvent,
 	ImageContent,
+	Judge,
 	Model,
 	ProviderResponseMetadata,
 	TextContent,
@@ -36,14 +37,12 @@ import type { ModelRegistry } from "../../config/model-registry";
 import { type Settings, withActiveSettings } from "../../config/settings";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { MemoryRuntimeContext } from "../../memory-backend";
-import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { extensionTheme } from "../../ui/extensions/render-output";
 import type { ComposerShape } from "../../ui/styles/composer/shapes";
 import type { SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
+import { ApprovalBroker } from "../../tools/approval";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import {
@@ -51,6 +50,7 @@ import {
 	buildAggregatedToolCallResult,
 	dropMalformedContextMessages,
 } from "../shared-events";
+import { readonlySkillCopy, type Skill } from "../skills";
 import { aggregateExtensionFlags } from "./flags";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery } from "./model-api";
@@ -58,10 +58,12 @@ import { trackUserWaits, type UserWaitTracker } from "./user-wait";
 import { sanitizeDisplayLine } from "../inventory/display-text";
 import type { TodoApplyOutcome, TodoPhase } from "../../tools/details/todo";
 import { extensionLinkClicksAvailable } from "./link-clicks";
+import { createNoOpUIContext } from "./noop-ui-context";
 import {
 	notifyTranscriptPresentersChanged,
 	readTranscriptPresentation,
 } from "../../session/transcript/transcript-presentation";
+import { isProviderRequestBlock, ProviderRequestBlockedError } from "./provider-request-block";
 import type {
 	AfterProviderResponseEvent,
 	AssistantMessageRewriteEvent,
@@ -160,6 +162,7 @@ export interface ToolCallPreflight {
 		context?: AgentToolContext,
 	) => Promise<AgentToolResult | undefined> | AgentToolResult | undefined;
 	cancel?: (toolCallId: string) => void;
+	judge?: (purpose: string, settings?: Settings) => Judge | undefined;
 }
 
 export const EXTENSION_HANDLER_TIMEOUT_MS = 30_000;
@@ -230,6 +233,7 @@ const SESSION_BEFORE_EVENTS: Record<string, true> = {
  * the handlers so nothing runs alongside a handler that ignores the abort.
  */
 const RELEASING_SIGNAL_EVENTS: Record<string, true> = {
+	tool_approval_requested: true,
 	session_stop: true,
 	session_before_shutdown: true,
 };
@@ -256,6 +260,7 @@ function createHandlerUIContext(
 ): ExtensionUIContext {
 	const askDialog = ui.askDialog;
 	const formDialog = ui.formDialog;
+	const declinableFormDialog = ui.declinableFormDialog;
 	const approve = ui.approve;
 	const runDialog = async <T>(dialog: () => Promise<T>): Promise<T> => {
 		timeoutBudget?.pause();
@@ -279,6 +284,10 @@ function createHandlerUIContext(
 		formDialog: formDialog
 			? (html, dialogOptions) =>
 					runDialog(() => formDialog.call(ui, html, attachHandlerSignal(dialogOptions, handlerSignal)))
+			: undefined,
+		declinableFormDialog: declinableFormDialog
+			? (html, dialogOptions) =>
+					runDialog(() => declinableFormDialog.call(ui, html, attachHandlerSignal(dialogOptions, handlerSignal)))
 			: undefined,
 		approve: approve
 			? (prompt, dialogOptions) =>
@@ -311,7 +320,15 @@ function createHandlerUIContext(
 			runDialog(() => ui.editor(title, prefill, attachHandlerSignal(dialogOptions, handlerSignal), editorOptions)),
 	} satisfies Pick<
 		ExtensionUIContext,
-		"select" | "confirm" | "input" | "askDialog" | "formDialog" | "approve" | "custom" | "editor"
+		| "select"
+		| "confirm"
+		| "input"
+		| "askDialog"
+		| "formDialog"
+		| "declinableFormDialog"
+		| "approve"
+		| "custom"
+		| "editor"
 	>;
 	const delegatedMethods = new Map<PropertyKey, unknown>();
 
@@ -553,38 +570,9 @@ export async function emitSessionShutdownEvent(extensionRunner: ExtensionRunner 
 	}
 }
 
-const noOpUIContext: ExtensionUIContext = {
-	select: async (_title, _options, _dialogOptions) => undefined,
-	confirm: async (_title, _message, _dialogOptions) => false,
-	input: async (_title, _placeholder, _dialogOptions) => undefined,
-	notify: () => {},
-	onTerminalInput: () => () => {},
-	rerenderMessage: () => {},
-	refreshTranscript: () => {},
-	// A subagent's runner has no UI of its own, yet its links are picked from the interactive screen
-	// while its transcript is focused: answer as the interactive UI does.
-	getLinkClicksAvailable: extensionLinkClicksAvailable,
-	setStatus: () => {},
-	setWorkingMessage: () => {},
-	setWidget: () => {},
-	setFooter: () => {},
-	setHeader: () => {},
-	setTitle: () => {},
-	custom: async () => undefined as never,
-	setEditorText: () => {},
-	pasteToEditor: () => {},
-	getEditorText: () => "",
-	editor: async () => undefined,
-	addAutocompleteProvider: () => {},
-	get theme() {
-		return extensionTheme(currentTheme());
-	},
-	getAllThemes: () => Promise.resolve([]),
-	getTheme: () => Promise.resolve(undefined),
-	setTheme: (_theme: string | Theme) => Promise.resolve({ success: false, error: "UI not available" }),
-	getToolsExpanded: () => false,
-	setToolsExpanded: () => {},
-};
+// A subagent's runner has no UI of its own, yet its links are picked from the interactive screen
+// while its transcript is focused: answer as the interactive UI does.
+const noOpUIContext = createNoOpUIContext(extensionLinkClicksAvailable);
 
 interface ToolRegistrationScope {
 	pending: Set<Promise<void>>;
@@ -652,6 +640,12 @@ export class ExtensionRunner {
 	#toolApprovalPreviewWaiter?: (toolCallId: string) => Promise<void>;
 	/** Grant keys (see `sessionApprovalScope`) approved "for this session", each prefixed by the session it covers. */
 	#sessionApprovals = new Set<string>();
+	/** Tool approvals open right now, answered by the host's dialog or by an extension, reported to handlers and the journal. */
+	readonly approvalBroker = new ApprovalBroker({
+		hasHandlers: type => this.hasHandlers(type),
+		emit: event => this.emit(event),
+		records: () => this.approvalRecords,
+	});
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
 	#getModel: () => Model | undefined = () => undefined;
@@ -662,6 +656,13 @@ export class ExtensionRunner {
 	#getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	#compactFn: (instructionsOrOptions?: string | CompactOptions) => Promise<void> = async () => {};
 	#getSystemPromptFn: () => string[] = () => [];
+	#getSkillsFn: () => readonly Skill[] = () => [];
+
+	/** The session's skills as frozen copies: an extension can read them but never edit the records `skill://` resolves. */
+	#skillsView(): readonly Readonly<Skill>[] {
+		return this.#getSkillsFn().map(readonlySkillCopy);
+	}
+	#setSkillHiddenFn: ExtensionContextActions["setSkillHidden"] = async () => {};
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
 	#ephemeralTurnBlocker = new AsyncLocalStorage<string | undefined>();
@@ -1011,6 +1012,14 @@ export class ExtensionRunner {
 		return this.settings;
 	}
 
+	/**
+	 * Resolve a {@link Judge} for session-owned preflight checks (`toolInterceptor`),
+	 * billed to this session's usage ledger and backed by the shared judgment cache.
+	 */
+	getJudge(purpose = "tool-interceptor", settingsOverride?: Settings): Judge | undefined {
+		return this.#toolCallPreflight?.judge?.(purpose, settingsOverride);
+	}
+
 	initialize(
 		actions: ExtensionActions,
 		contextActions: ExtensionContextActions,
@@ -1059,6 +1068,8 @@ export class ExtensionRunner {
 		this.#getContextUsageFn = contextActions.getContextUsage;
 		this.#compactFn = contextActions.compact;
 		this.#getSystemPromptFn = contextActions.getSystemPrompt;
+		this.#getSkillsFn = contextActions.getSkills;
+		this.#setSkillHiddenFn = contextActions.setSkillHidden;
 		this.#runEphemeralTurnFn = contextActions.runEphemeralTurn;
 		this.#startLiveFn = contextActions.startLive;
 
@@ -2147,6 +2158,7 @@ export class ExtensionRunner {
 			void this.runtime.sendUserMessage(text, options);
 		};
 		const getSessionModes = () => this.#sessionModes;
+		const getSkills = () => this.#skillsView();
 		return {
 			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
 			mode: this.#mode,
@@ -2171,11 +2183,19 @@ export class ExtensionRunner {
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
 			getPendingPlanReview: () => this.#getPendingPlanReviewFn(),
 			openPlanReview: () => this.#openPlanReviewFn(),
+			resolveToolApproval: (approvalId, answer) => this.approvalBroker.resolve(approvalId, answer),
+			getPendingToolApprovals: () => this.approvalBroker.list(),
 			// Live: a context saved before or across a host rebind sees the current controls.
 			get sessionModes() {
 				return getSessionModes();
 			},
 			getSystemPrompt: () => this.#getSystemPromptFn(),
+			// Live: the session's list after a reload or re-point.
+			get skills() {
+				return getSkills();
+			},
+			hideSkill: name => this.#setSkillHiddenFn(name, true),
+			unhideSkill: name => this.#setSkillHiddenFn(name, false),
 			runEphemeralTurn: runEphemeralTurn
 				? async options => {
 						if (this.#ephemeralTurnBlocker.getStore()) {
@@ -2217,6 +2237,11 @@ export class ExtensionRunner {
 			setTimeout: (callback, ms, ...args) => this.#managedTimers.setTimeout(callback, ms, ...args),
 			clearTimer: timer => this.#managedTimers.clear(timer),
 			addAdditionalContext: delegation?.context?.addAdditionalContext,
+			toolContext: delegation?.context && {
+				ui: delegation.context.ui,
+				hasUI: delegation.context.hasUI,
+				toolCall: delegation.context.toolCall,
+			},
 			invokeTool:
 				delegation !== undefined && this.hasNativeTool(delegation.toolName)
 					? (params, options) =>
@@ -2261,8 +2286,13 @@ export class ExtensionRunner {
 
 	/** Build the context for a command or shortcut, attributing widgets when it has an extension owner. */
 	createCommandContext(extensionPath?: string): ExtensionCommandContext {
+		const getSkills = () => this.#skillsView();
 		return {
 			...this.createContext(),
+			// The spread copied a snapshot; keep the list live across `reload()`.
+			get skills() {
+				return getSkills();
+			},
 			ui: extensionPath ? this.#uiForPath(extensionPath) : this.#uiContext,
 			getContextUsage: () => this.#getContextUsageFn(),
 			waitForIdle: () => this.#waitForIdleFn(),
@@ -2299,7 +2329,7 @@ export class ExtensionRunner {
 			RELEASING_SIGNAL_EVENTS[event.type] && "signal" in event && event.signal instanceof AbortSignal
 				? event.signal
 				: undefined;
-		const signals = [outerSignal, ownSignal].filter((s): s is AbortSignal => s !== undefined);
+		const signals = [...new Set([outerSignal, ownSignal])].filter((s): s is AbortSignal => s !== undefined);
 		const signal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
 		if (signal?.aborted) return undefined;
 		const registrationScope: ToolRegistrationScope = { pending: new Set(), closed: false };
@@ -2434,7 +2464,17 @@ export class ExtensionRunner {
 				ctx ??= this.createContext();
 
 				for (const handler of handlers) {
-					const handlerResult = await this.#runHandlerWithTimeout(handler, event, ctx, ext, timeoutMs);
+					// `signal` was read before any handler ran: one that deletes or replaces `event.signal`
+					// cannot stop later handlers from releasing on the original.
+					const handlerResult = await this.#runHandlerWithTimeout(
+						handler,
+						event,
+						ctx,
+						ext,
+						timeoutMs,
+						undefined,
+						signal,
+					);
 
 					if (this.#isSessionBeforeEvent(event) && handlerResult) {
 						result = handlerResult as SessionBeforeEventResult;
@@ -2973,6 +3013,9 @@ export class ExtensionRunner {
 					undefined,
 					signal,
 				);
+				if (isProviderRequestBlock(handlerResult)) {
+					throw new ProviderRequestBlockedError(handlerResult.reason);
+				}
 				if (handlerResult !== undefined) {
 					currentPayload = handlerResult;
 				}

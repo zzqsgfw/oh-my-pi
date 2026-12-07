@@ -3,7 +3,6 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { gzipSync } from "node:zlib";
 import { runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
-import { mergeSessionRanking } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
 import { rankSessionSearchMatches } from "./helpers/session-selector";
 import { listSessions, type SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -82,6 +81,51 @@ describe("slotted session headers", () => {
 	});
 });
 
+// #16502: a session started with `/skill:<name>` previewed its second prompt or "(no messages)".
+describe("skill-started session previews", () => {
+	const skillPrompt = (attribution: string, args: string | undefined, content = "Internal skill instructions") => ({
+		type: "custom_message",
+		customType: "skill-prompt",
+		attribution,
+		content,
+		details: { name: "model-selection", args, path: "/skills/model-selection" },
+	});
+	const header = { type: "session", id: "skill", cwd: "/repo", timestamp: updatedAt };
+
+	it.each([
+		["a user-invoked skill", skillPrompt("user", "compare haiku"), "/skill:model-selection compare haiku"],
+		["not an agent-injected skill", skillPrompt("agent", "not user input"), "second prompt"],
+	])("previews %s, never its expanded body", async (_label, entry, expected) => {
+		const storage = new MemorySessionStorage();
+		storage.writeTextSync(
+			"/sessions/skill/skill.jsonl",
+			jsonl(
+				header,
+				entry,
+				{ type: "message", message: { role: "assistant", content: "Done" } },
+				{ type: "message", message: { role: "user", content: "second prompt" } },
+			),
+		);
+		const [session] = await listSessions("/sessions/skill", storage);
+		expect(session?.firstMessage).toBe(expected);
+		expect(session?.allMessagesText).not.toContain("Internal skill instructions");
+	});
+
+	it("previews a skill whose expanded body runs past the scanned prefix", async () => {
+		const storage = new MemorySessionStorage();
+		storage.writeTextSync(
+			"/sessions/long-skill/skill.jsonl",
+			jsonl(header, skillPrompt("user", undefined, "Expanded skill body ".repeat(400)), {
+				type: "message",
+				message: { role: "assistant", content: "Done" },
+			}),
+		);
+		const sessions = await listSessions("/sessions/long-skill", storage);
+		expect(sessions[0]?.firstMessage).toBe("/skill:model-selection");
+		expect(ids(rankSessionSearchMatches(sessions, "/skill:model-selection"))).toEqual(["skill"]);
+	});
+});
+
 describe("rankSessionSearchMatches", () => {
 	const day = (date: number, hour = 0): Date => new Date(Date.UTC(2024, 0, date, hour));
 
@@ -130,25 +174,5 @@ describe("rankSessionSearchMatches", () => {
 	it("returns all sessions unchanged for an empty query", () => {
 		const sessions = [makeSession("a"), makeSession("b")];
 		expect(rankSessionSearchMatches(sessions, "   ")).toBe(sessions);
-	});
-});
-
-describe("mergeSessionRanking", () => {
-	// [name, resumable list, ranked metadata matches, prompt-history matches best→worst, expected]
-	it.each<[string, string[], string[], string[], string[]]>([
-		[
-			"leads with history matches by history rank, then metadata-only",
-			["a", "b", "c", "d", "e"],
-			["a", "b", "c"],
-			["c", "a", "e"],
-			["c", "a", "e", "b"],
-		],
-		["surfaces purely history-matched sessions", ["a", "b", "c"], [], ["c", "a"], ["c", "a"]],
-		["ignores history matches absent from the list", ["a"], ["a"], ["a", "z"], ["a"]],
-		["returns the fuzzy result unchanged without history", ["a", "b"], ["b", "a"], [], ["b", "a"]],
-	])("%s", (_name, all, fuzzy, history, expected) => {
-		const sessions = all.map(id => makeSession(id));
-		const fuzzySessions = fuzzy.map(id => sessions.find(s => s.id === id)!);
-		expect(ids(mergeSessionRanking(sessions, fuzzySessions, history))).toEqual(expected);
 	});
 });

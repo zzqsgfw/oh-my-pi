@@ -32,13 +32,15 @@ import {
 	normalizeA11yResult,
 } from "../a11y/audit";
 import { type AriaSnapshotOptions, parseAriaRefSelector } from "../aria/aria-snapshot";
-import type {
-	BrowserCaptureResult,
-	BrowserConsoleEntry,
-	BrowserConsoleLevel,
-	BrowserConsoleOptions,
-	BrowserErrorEntry,
-	BrowserErrorOptions,
+import {
+	type BrowserCaptureResult,
+	type BrowserConsoleEntry,
+	type BrowserConsoleLevel,
+	type BrowserConsoleOptions,
+	type BrowserErrorEntry,
+	type BrowserErrorOptions,
+	consoleCaptureResult,
+	errorCaptureResult,
 } from "../console-capture";
 import { assertDialogPolicy, type DialogPolicy, type DialogState, dialogBlocksPageError } from "../dialogs";
 import type { BrowserDownload } from "../downloads";
@@ -63,7 +65,8 @@ import type {
 	NetworkRouteOptions,
 } from "../network";
 import { normalizeAllowedDomains, urlMatcher } from "../network";
-import { resolveOpTimeouts, resolveWaitTimeout, ZERO_MATCH_FAIL_FAST_MS } from "../op-timeouts";
+import { clickOpTimeout, resolveOpTimeouts, resolveWaitTimeout, ZERO_MATCH_FAIL_FAST_MS } from "../op-timeouts";
+import { PAGE_DIALOGS_EXPRESSION, type PageDialog } from "../page-dialogs";
 import { DEFAULT_STYLE_PROPERTIES } from "../queries";
 import { extractReadableFromHtml, type ReadableExtractOptions, type ReadableFormat } from "../readable";
 import {
@@ -114,7 +117,8 @@ import {
 	screenshotThreshold,
 	validateScreenshotOptions,
 } from "../screenshot";
-import { normalizeSelectOptions, type SelectOptionInput } from "../select-options";
+import { FORM_SUMMARY_SOURCE, type FormSummary } from "../forms";
+import { normalizeSelectOptions, type SelectOptionInput, type SelectResult } from "../select-options";
 import {
 	type AriaSnapshotBaseline,
 	type AriaSnapshotDiffResult,
@@ -141,7 +145,14 @@ import {
 	storageValue,
 	writeStorageInPage,
 } from "../storage-state";
-import { optionalSelectorArgs, type PendingElement, pendingElement, scrollDeltas, pressArgs } from "../tab-arguments";
+import {
+	optionalSelectorArgs,
+	type PendingElement,
+	pendingElement,
+	pressArgs,
+	scrollArgs,
+	scrollDeltas,
+} from "../tab-arguments";
 import type { Observation, ReadyInfo, SessionSnapshot } from "../tab-protocol";
 import { readFilePayloads } from "../upload-files";
 import {
@@ -1327,8 +1338,12 @@ export class TernTab implements InProcessRunTab {
 		const download: BrowserDownload = {
 			path: entry.path,
 			suggestedFilename: path.basename(entry.path),
+			filename: path.basename(entry.path),
 			url: entry.url,
+			finalUrl: entry.url,
+			mimeType: "",
 			bytes,
+			state: "complete",
 		};
 		this.#completedDownloads.push(download);
 		this.#unclaimedDownloads.push(download);
@@ -2259,16 +2274,23 @@ export class TernTab implements InProcessRunTab {
 		frame: FramePath,
 		count: number,
 		button: MouseButtonName = "left",
+		waitUnobscured?: number,
 	): Promise<void> {
 		const pressed = this.#button(button);
-		const box = await this.#target(label, selector, count === 2 ? "dblclick" : "click", frame);
+		// A covered target already waits out the action deadline here; `waitUnobscured` extends that deadline.
+		const timeout =
+			waitUnobscured === undefined ? undefined : clickOpTimeout(resolveOpTimeouts(this.#cellMs), waitUnobscured);
+		const box = await this.#target(label, selector, count === 2 ? "dblclick" : "click", frame, timeout);
 		await this.#clickAt(box, pressed, count);
 	}
 
 	// ─── Interaction ──────────────────────────────────────────────────────
 
 	/** Click the element's centre with a trusted mouse click, optionally with another button or click count. */
-	async click(selector: string, options?: { button?: MouseButtonName; count?: number }): Promise<void> {
+	async click(
+		selector: string,
+		options?: { button?: MouseButtonName; count?: number; waitUnobscured?: number },
+	): Promise<void> {
 		await this.clickIn(selector, null, options);
 	}
 
@@ -2276,15 +2298,27 @@ export class TernTab implements InProcessRunTab {
 	async clickIn(
 		selector: string | TernSelector,
 		frame: FramePath,
-		options?: { button?: MouseButtonName; count?: number },
+		options?: { button?: MouseButtonName; count?: number; waitUnobscured?: number },
 	): Promise<void> {
 		const count = Math.max(1, Math.floor(options?.count ?? 1));
-		await this.#clickSelector(`tab.click(${describe(selector)})`, selector, frame, count, options?.button);
+		await this.#clickSelector(
+			`tab.click(${describe(selector)})`,
+			selector,
+			frame,
+			count,
+			options?.button,
+			options?.waitUnobscured,
+		);
 	}
 
-	/** Double-click the element's centre. */
-	async dblclick(selector: string | TernSelector, frame: FramePath = null): Promise<void> {
-		await this.#clickSelector(`tab.dblclick(${describe(selector)})`, selector, frame, 2);
+	/** Double-click the element's centre; page code passes `{ waitUnobscured }` where handles pass their frame. */
+	async dblclick(
+		selector: string | TernSelector,
+		frameOrOptions: FramePath | { waitUnobscured?: number } = null,
+	): Promise<void> {
+		const frame = typeof frameOrOptions === "string" ? frameOrOptions : null;
+		const waitUnobscured = typeof frameOrOptions === "string" ? undefined : frameOrOptions?.waitUnobscured;
+		await this.#clickSelector(`tab.dblclick(${describe(selector)})`, selector, frame, 2, "left", waitUnobscured);
 	}
 
 	/** Move the pointer over the element's centre. */
@@ -2506,10 +2540,7 @@ export class TernTab implements InProcessRunTab {
 	 * (`scrollBy`; on native reads a trusted wheel over the element).
 	 */
 	async scroll(dxArg: unknown, dyArg?: unknown, scrollOpts?: { selector?: string }): Promise<void> {
-		// `scroll({x, y}, opts?)` takes its options second.
-		const objectForm = typeof dxArg === "object" && dxArg !== null;
-		const { deltaX: dx, deltaY: dy } = scrollDeltas("tab.scroll()", dxArg, objectForm ? undefined : dyArg);
-		const opts = objectForm ? (dyArg as { selector?: string } | undefined) : scrollOpts;
+		const { dx, dy, opts } = scrollArgs(dxArg, dyArg, scrollOpts);
 		if (opts?.selector) {
 			const spec = this.#spec(opts.selector);
 			const box = await this.#target(`tab.scroll(${describe(opts.selector)})`, spec, "point", null);
@@ -2578,13 +2609,20 @@ export class TernTab implements InProcessRunTab {
 	}
 
 	/** Select `<select>` options by value, label, or zero-based index. */
-	async select(selector: string | TernSelector, ...values: SelectOptionInput[]): Promise<string[]> {
+	async select(selector: string | TernSelector, ...values: SelectOptionInput[]): Promise<SelectResult> {
 		const choices = normalizeSelectOptions(values, { coercePrimitives: true });
 		const spec = this.#spec(selector);
 		await this.#target(`tab.select(${describe(selector)})`, spec, "point", null);
 		return await this.#onKit(spec, null, (kitSpec, kitFrame) =>
-			this.#kit<string[]>("select", [kitSpec, choices], kitFrame),
+			this.#kit<SelectResult>("select", [kitSpec, choices], kitFrame),
 		);
+	}
+
+	/** Summarize the form `selector` names or sits in, that element's controls, or every form; see {@link FORM_SUMMARY_SOURCE}. */
+	async form(selector?: string | TernSelector): Promise<FormSummary | FormSummary[] | null> {
+		if (selector === undefined) return (await this.#eval(FORM_SUMMARY_SOURCE, [null], "page", null)) as FormSummary[];
+		if ((await this.count(selector)) === 0) return null;
+		return (await this.evaluateOnElement(this.#spec(selector), FORM_SUMMARY_SOURCE, [], null)) as FormSummary;
 	}
 
 	/**
@@ -3011,9 +3049,18 @@ export class TernTab implements InProcessRunTab {
 				frame,
 			);
 			const snapshot = postProcessAriaSnapshot(payload.snapshot, opts, payload.hrefs);
-			if (!opts?.diff || frame) return snapshot;
+			if (!opts?.diff) return snapshot;
 			await this.#refreshState();
-			return diffAriaSnapshot(this.#ariaBaselines, ariaSnapshotBaselineKey(selector, opts), this.#url, snapshot);
+			const key = ariaSnapshotBaselineKey(selector, opts);
+			if (!frame) return diffAriaSnapshot(this.#ariaBaselines, key, this.#url, snapshot);
+			// A frame's baseline is its own and resets when the frame or its page navigates.
+			const frameUrl = (await this.frames()).find(info => info.id === frame)?.url ?? "";
+			return diffAriaSnapshot(
+				this.#ariaBaselines,
+				JSON.stringify([frame, key]),
+				JSON.stringify([this.#url, frameUrl]),
+				snapshot,
+			);
 		});
 	}
 
@@ -3600,8 +3647,23 @@ export class TernTab implements InProcessRunTab {
 		this.#downloadDir = resolved;
 	}
 
+	/** Saving a response body from the page needs Chromium's page protocol. */
+	async fetchFile(
+		_url: string,
+		_opts?: { timeout?: number; dir?: string; filename?: string },
+	): Promise<BrowserDownload> {
+		throw new ToolError(
+			'tab.fetchFile() is not supported on the Tern backend; open the tab with app: "relay" or "chromium"',
+		);
+	}
+
 	/** Wait for the next completed download. */
-	async waitForDownload(opts?: { timeout?: number }): Promise<BrowserDownload> {
+	async waitForDownload(opts?: { timeout?: number; dir?: string; filename?: string }): Promise<BrowserDownload> {
+		if (opts?.dir !== undefined || opts?.filename !== undefined) {
+			throw new ToolError(
+				"tab.waitForDownload({ dir, filename }) is not supported on the Tern backend; open the tab with a downloads folder instead",
+			);
+		}
 		if (!this.#downloadDir) await this.#enableDownloads();
 		const failedBefore = new Set(
 			[...this.#downloads].filter(([, entry]) => entry.state === "failed").map(([id]) => id),
@@ -3665,20 +3727,12 @@ export class TernTab implements InProcessRunTab {
 
 	/** Captured console messages (page world, from document start; the engine's own on a server that lists `console`). */
 	async console(options: BrowserConsoleOptions = {}): Promise<BrowserCaptureResult<BrowserConsoleEntry>> {
-		const result = await this.#capture("console", options);
-		return {
-			...result,
-			entries: result.entries.filter((entry): entry is BrowserConsoleEntry => entry.type === "console"),
-		};
+		return consoleCaptureResult(await this.#capture("console", options));
 	}
 
 	/** Captured uncaught errors and failed requests. */
 	async errors(options: BrowserErrorOptions = {}): Promise<BrowserCaptureResult<BrowserErrorEntry>> {
-		const result = await this.#capture("errors", options);
-		return {
-			...result,
-			entries: result.entries.filter((entry): entry is BrowserErrorEntry => entry.type !== "console"),
-		};
+		return errorCaptureResult(await this.#capture("errors", options));
 	}
 
 	/** Clear the console/error buffer. */
@@ -3886,6 +3940,16 @@ export class TernTab implements InProcessRunTab {
 	async reactSuspense(options: ReactSuspenseOptions = {}): Promise<ReactSuspenseBoundary[]> {
 		const envelope = await this.#evalExpression(reactSuspenseSource(options));
 		return requireReactHookResult(envelope as ReactPageEnvelope<ReactSuspenseBoundary[]>);
+	}
+
+	/** In-page dialogs (modals, ARIA dialogs, open `<dialog>`s) shown now. */
+	async pageDialogs(): Promise<PageDialog[]> {
+		return (await this.#evalExpression(PAGE_DIALOGS_EXPRESSION, this.#signal)) as PageDialog[];
+	}
+
+	/** In-page dialog notifications: the Chromium tab worker watches for them; this backend does not. */
+	onDialog(_listener: (dialog: PageDialog) => unknown): () => void {
+		throw this.#unsupported("onDialog", "it does not watch the page for dialogs; poll tab.pageDialogs() instead");
 	}
 
 	/** Page-provided WebMCP tools: Chromium only. */
@@ -4162,7 +4226,7 @@ export class TernElementHandle {
 	}
 
 	/** Select options. */
-	async select(...values: SelectOptionInput[]): Promise<string[]> {
+	async select(...values: SelectOptionInput[]): Promise<SelectResult> {
 		return await this.#tab.select(this.#spec, ...values);
 	}
 
@@ -4303,10 +4367,9 @@ export class TernFrame {
 		return await this.#tab.isVisible(selector, this.#path);
 	}
 
-	/** ARIA snapshot of the frame. */
-	async ariaSnapshot(selector?: string, options?: AriaSnapshotOptions): Promise<string> {
-		const snapshot = await this.#tab.ariaSnapshotIn(selector, options, this.#path);
-		return typeof snapshot === "string" ? snapshot : JSON.stringify(snapshot);
+	/** ARIA snapshot of the frame; `diff` returns a revisioned result. */
+	async ariaSnapshot(selector?: string, options?: AriaSnapshotOptions): Promise<string | AriaSnapshotDiffResult> {
+		return await this.#tab.ariaSnapshotIn(selector, options, this.#path);
 	}
 
 	/** Evaluate in the frame's page world. */

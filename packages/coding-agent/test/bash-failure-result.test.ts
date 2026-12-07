@@ -15,7 +15,7 @@ afterEach(() => {
 	mock.restore();
 });
 
-function makeSession(): ToolSession {
+function makeSession(settings: Record<string, unknown> = {}): ToolSession {
 	return {
 		cwd: "/tmp",
 		hasUI: false,
@@ -30,6 +30,7 @@ function makeSession(): ToolSession {
 			"astEdit.enabled": false,
 			"grep.enabled": false,
 			"glob.enabled": false,
+			...settings,
 		}),
 		getClientBridge: () => undefined,
 	} as unknown as ToolSession;
@@ -40,13 +41,29 @@ function output(result: { content: readonly { type: string; text?: string }[] })
 }
 
 describe("BashTool execution results", () => {
-	it("persists the entire bounded trace when its JSON exceeds 200 KB", async () => {
+	it("persists a bounded trace that keeps the newest replay records", async () => {
 		const tool = new BashTool(makeSession());
-		const result = await tool.execute("call-large-trace", { command: "printf '%0210000d' 0" }, undefined, () => {});
+		const result = await tool.execute("call-large-trace", { command: "printf '%0600000d' 0" }, undefined, () => {});
 		const trace = result.details?.trace;
 		expect(trace).toBeDefined();
-		expect(JSON.stringify(trace).length).toBeGreaterThan(200_000);
+		expect(JSON.stringify(trace).length).toBeLessThan(400_000);
+		expect(trace?.historyTruncated).toBe(true);
 		expect(trace?.history?.some(event => event.kind === "Output")).toBe(true);
+	});
+
+	it("flags and notes output the shell stopped delivering, keeping a successful exit", async () => {
+		const realRun = Shell.prototype.run;
+		spyOn(Shell.prototype, "run").mockImplementation(async function (this: Shell, options, onChunk) {
+			const result = await realRun.call(this, options, onChunk);
+			return { ...result, outputIncomplete: true };
+		});
+		const tool = new BashTool(makeSession());
+		const result = await tool.execute("call-incomplete-output", { command: "echo first" });
+		expect(result.isError).toBeFalsy();
+		expect(result.details?.outputIncomplete).toBe(true);
+		expect(result.details?.exitCode).toBeUndefined();
+		expect(output(result)).toContain("[output incomplete:");
+		expect(output(result)).toContain("first");
 	});
 
 	it.each([
@@ -194,6 +211,8 @@ describe("BashTool execution results", () => {
 					workingDir: process.cwd(),
 					movedCwd: false,
 					errexit: false,
+					exited: false,
+					outputIncomplete: false,
 					minimized: { filter: "lint", text, originalText, inputBytes, outputBytes },
 				};
 			});
@@ -237,6 +256,28 @@ describe("BashTool execution results", () => {
 			expect(result.isError).toBeUndefined();
 			expect(stdout).toBe(scenario.expected);
 		}
+	});
+});
+
+describe("BashTool exit/errexit notice", () => {
+	it.each([
+		// The segmented-chain runner and the single-run path both carry the flag up.
+		["set -e; false; echo after", {}, true, "[exit code 1]"],
+		["set -e; false; echo after", { "shellMinimizer.enabled": false }, true, "[exit code 1]"],
+		["echo before; exit 0; echo after", {}, undefined, "before"],
+		["printf done; exit 3", {}, true, "[exit code 3]"],
+	] as const)("marks %j as ended by exit/errexit", async (command, settings, isError, kept) => {
+		const result = await new BashTool(makeSession(settings)).execute("call", { command });
+		expect(result.isError).toBe(isError);
+		expect(output(result)).toContain(kept);
+		expect(output(result)).toContain("[ended by exit/errexit]");
+		expect(output(result)).not.toContain("after");
+	});
+
+	it("leaves a command that ran to its end unmarked", async () => {
+		const result = await new BashTool(makeSession()).execute("call", { command: "false; echo after" });
+		expect(output(result)).toContain("after");
+		expect(output(result)).not.toContain("[ended by exit/errexit");
 	});
 });
 

@@ -8,7 +8,7 @@ import {
 	takeExtensionLinks,
 } from "../../src/text/markdown";
 import { setMarkdownLook } from "../../src/text/markdown/look";
-import { visibleWidth } from "../../src/text/width";
+import { setJamoWidth, visibleWidth } from "../../src/text/width";
 import { loadThemeSync } from "../../src/theme";
 
 const theme = loadThemeSync("dark");
@@ -239,6 +239,88 @@ describe("styles", () => {
 	});
 });
 
+describe("code frame", () => {
+	const frame = { codeFrame: true };
+
+	it("draws a dashed hairline carrying the language above the code and a bare one below, in place of the fence rows", () => {
+		const rows = plain("```ts\nconst a = 1;\n```", 20, frame);
+		expect(rows).toEqual([`╌╌ ts ${"╌".repeat(14)}`, "  const a = 1;", "╌".repeat(20)]);
+		// Unlabelled fences get a bare hairline; the draw never changes with the option off.
+		expect(plain("```\nx\n```", 20, frame)[0]).toBe("╌".repeat(20));
+		expect(plain("```ts\nconst a = 1;\n```", 20)).toEqual(["```ts", "  const a = 1;", "```"]);
+	});
+
+	it("keeps literal bodies at column zero, so the frame adds no characters to the code rows", () => {
+		const rows = plain("```sh\ncat <<'EOF'\nEOF\n```", 20, { ...frame, paddingX: 1, codeIndent: 0 });
+		expect(rows[0]).toBe(`╌╌ sh ${"╌".repeat(14)}`);
+		expect(rows.slice(1, 3)).toEqual(["cat <<'EOF'", "EOF"]);
+		expect(rows[3]).toBe("╌".repeat(20));
+	});
+
+	it("cuts a long label to fit, and draws bare hairlines where no label fits", () => {
+		const long = plain(`\`\`\`${"x".repeat(40)}\nbody\n\`\`\``, 20, frame);
+		expect(visibleWidth(long[0]!)).toBe(20);
+		expect(long[0]!.startsWith("╌╌ xxx")).toBe(true);
+		expect(long[0]!.includes("…")).toBe(true);
+		expect(plain("```ts\nx\n```", 5, frame)).toEqual(["╌".repeat(5), "  x", "╌".repeat(5)]);
+		expect(plain("```\nx\n```", 4, frame)).toEqual(["╌╌╌╌", "  x", "╌╌╌╌"]);
+		// A wide terminal caps the hairlines like a thematic break, so a full-width row cannot reflow in history.
+		const wide = plain("```ts\nx\n```", 120, { ...frame, codeIndent: 0 });
+		expect(wide[0]).toBe(`╌╌ ts ${"╌".repeat(74)}`);
+		expect(wide.at(-1)).toBe("╌".repeat(80));
+	});
+
+	it("measures the label as plain text, so an escape in the info string cannot overflow the hairline", () => {
+		// JS width honours any OSC 66 scale while native truncation accepts only 1-7, so the span measured
+		// wider than it was cut to and the fill count went negative.
+		const raw = render("```\x1b]66;s=99;ab\x07\ncode\n```", 20, frame);
+		// `plain()` strips escapes, so the raw first row is what shows whether one survived.
+		expect(raw[0]!.includes("\x1b]66;")).toBe(false);
+		const rows = plainRows(raw);
+		expect(visibleWidth(rows[0]!)).toBe(20);
+		expect(rows.at(-1)).toBe("╌".repeat(20));
+	});
+
+	it("frames indented code blocks like fences, since the renderer draws both the same way", () => {
+		const source = "Intro.\n\n    const a = 1;\n";
+		expect(plain(source, 20).filter(row => row === "```")).toHaveLength(2);
+		const rows = plain(source, 20, frame);
+		expect(rows.filter(row => row === "╌".repeat(20))).toHaveLength(2);
+		expect(rows.some(row => row.includes("```"))).toBe(false);
+	});
+
+	it("draws plain dashes under the ascii symbol preset", () => {
+		const ascii = loadThemeSync("dark", { symbolPreset: "ascii" });
+		expect(plain("```ts\nx\n```", 12, { theme: ascii, ...frame })).toEqual([
+			`-- ts ${"-".repeat(6)}`,
+			"  x",
+			"-".repeat(12),
+		]);
+	});
+
+	it("fits hairlines inside list and quote containers", () => {
+		for (const source of ["- item\n\n  ```ts\n  x\n  ```", "> ```ts\n> x\n> ```"]) {
+			const rows = plain(source, 24, frame);
+			expect(rows.filter(row => row.includes("╌"))).toHaveLength(2);
+			expect(rows.every(row => visibleWidth(row) <= 24)).toBe(true);
+			expect(rows.some(row => row.includes("```"))).toBe(false);
+		}
+	});
+
+	it("does not change a streaming fence's row count or settled prefix", () => {
+		for (const source of [
+			"Intro.\n\n```ts\nconst a = 1;\nconst b = 2;\nconst c",
+			"```ts\nconst a = 1;\nconst b",
+			"```ts",
+		]) {
+			const fence = renderMarkdownFrame(source, 30, { theme, stream: true });
+			const framed = renderMarkdownFrame(source, 30, { theme, stream: true, ...frame });
+			expect(framed.rows.length).toBe(fence.rows.length);
+			expect(framed.stable).toBe(fence.stable);
+		}
+	});
+});
+
 describe("hyperlinks", () => {
 	it("links every wrapped fragment of a URL in code only when hyperlinks are on", () => {
 		const url =
@@ -281,6 +363,16 @@ describe("hyperlinks", () => {
 		const rows = render("[docs](https://e.com/d)", 80, { linkUrls: false, hyperlinks: true });
 		expect(plainRows(rows).map(row => row.trimEnd())).toEqual(["docs"]);
 		expect(cellGrid(rows)[0]![0]!.link).toBe("https://e.com/d");
+	});
+
+	it("keeps the suffix of a link with nothing visible to click when linkUrls is off", () => {
+		for (const source of [
+			"[](https://e.com/d) x",
+			"[   ](https://e.com/d) x",
+			"[![](https://img.test/a.png)](https://e.com/d) x",
+		]) {
+			expect(plain(source, 80, { linkUrls: false, hyperlinks: true }).join(" ")).toContain("(https://e.com/d)");
+		}
 	});
 
 	it("links through a resolved target while showing the written href", () => {
@@ -352,5 +444,75 @@ describe("extension links", () => {
 		expect(spans.flat().every(span => span.href === "demo:g")).toBe(true);
 		expect(spans[0]!.at(-1)!.endsRow).toBe(true);
 		expect(spans[1]![0]!.start).toBe(0);
+	});
+});
+
+describe("blockRows cache invalidation", () => {
+	it("invalidates cached block rows when widthEpoch changes via setJamoWidth", () => {
+		const source = "Paragraph with jamo \u3141\u3141 text.\n\nSecond paragraph.";
+		try {
+			setJamoWidth(1);
+			const w1 = renderMarkdownFrame(source, 40, { theme, paddingX: 0 }).rows;
+			expect(visibleWidth(w1[0]!)).toBe(40);
+			setJamoWidth(2);
+			const w2 = renderMarkdownFrame(source, 40, { theme, paddingX: 0 }).rows;
+			expect(visibleWidth(w2[0]!)).toBe(40);
+			expect(w1).not.toEqual(w2);
+		} finally {
+			setJamoWidth("platform");
+		}
+	});
+
+	it("links bare URLs in highlighted code when SGR splits : and //", () => {
+		const rows = renderMarkdown("```dockerfile\nFROM https://example.com/base:latest\n```", 80, {
+			theme,
+			hyperlinks: true,
+			codeFrame: false,
+		});
+		expect(rows.join("\n")).toContain("\x1b]8;;https://example.com/base:latest\x07");
+		expect(cellGrid(rows)[1]!.some(cell => cell.link === "https://example.com/base:latest")).toBe(true);
+		const tsUrlRows = renderMarkdown("```ts\nconst url = http://example.com/a/b;\n```", 80, {
+			theme,
+			hyperlinks: true,
+			codeFrame: false,
+		});
+		expect(tsUrlRows.join("\n")).toContain("\x1b]8;;http://example.com/a/b\x07");
+	});
+});
+
+describe("math fences", () => {
+	it("typesets a latex fence instead of printing the source", () => {
+		for (const lang of ["latex", "tex", "math"]) {
+			const rows = plain(`\`\`\`${lang}\ne^{i\\pi} + 1 = 0\n\`\`\``, 40).map(row => row.trimEnd());
+			expect(rows.join("\n")).toContain("π");
+			expect(rows.some(row => row.includes("```") || row.includes("e^{"))).toBe(false);
+		}
+	});
+
+	it("draws a fence's own display wrapper and joins its source lines", () => {
+		const source = [
+			"```latex",
+			String.raw`\[`,
+			String.raw`\sin x`,
+			String.raw`= x - \frac{x^3}{3!} + \frac{x^5}{5!} - \frac{x^7}{7!} + \cdots`,
+			String.raw`= \sum_{n=0}^{\infty} (-1)^n \frac{x^{2n+1}}{(2n+1)!}.`,
+			String.raw`\]`,
+			"```",
+		].join("\n");
+		const rows = plain(source, 80).map(row => row.trimEnd());
+		expect(rows).toHaveLength(3);
+		expect(rows.some(row => row.includes("\\[") || row.includes("\\]"))).toBe(false);
+		expect(rows[0]).toContain("x²ⁿ⁺¹");
+		expect(rows[1]).toContain("sin x = x");
+		expect(rows[1]).toContain("∑");
+	});
+
+	it("keeps an explicit row break inside a latex fence", () => {
+		const rows = plain(["```math", String.raw`a = b \\ c = d`, "```"].join("\n"), 40).map(row => row.trimEnd());
+		expect(rows).toEqual(["a = b", "c = d"]);
+	});
+
+	it("keeps an empty latex fence as a code fence", () => {
+		expect(plain("```latex\n\n```", 40).some(row => row.includes("```"))).toBe(true);
 	});
 });

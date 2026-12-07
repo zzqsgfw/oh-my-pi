@@ -64,6 +64,8 @@ export interface ChromiumLocations {
 	home?: string;
 	/** Linux `$XDG_CONFIG_HOME`. */
 	configHome?: string;
+	/** Windows `%LOCALAPPDATA%`. */
+	localAppData?: string;
 }
 
 /** A browser's user data directory: profiles, `Local State`, and on macOS and Linux `NativeMessagingHosts`. */
@@ -81,7 +83,8 @@ function userDataDirs(options: ChromiumLocations): { definition: BrowserDefiniti
 	if (platform === "darwin") base = path.join(home, "Library", "Application Support");
 	else if (platform === "linux")
 		base = options.configHome ?? (fromEnv("XDG_CONFIG_HOME") || path.join(home, ".config"));
-	else if (platform === "win32") base = fromEnv("LOCALAPPDATA") || path.join(home, "AppData", "Local");
+	else if (platform === "win32")
+		base = options.localAppData ?? (fromEnv("LOCALAPPDATA") || path.join(home, "AppData", "Local"));
 	else return [];
 	return BROWSERS.map(definition => {
 		const relative = platform === "win32" ? `${definition.win}/User Data` : definition[platform];
@@ -119,39 +122,72 @@ export async function findUnpackedInstalls(
 	extensionId: string,
 	options: ChromiumLocations = {},
 ): Promise<ChromiumProfileInstall[]> {
-	const settingsOf = (file: unknown) => {
-		const value = jsonAt(file, "extensions", "settings", extensionId);
-		return isRecord(value) ? value : undefined;
-	};
-	const developerModeOf = (file: unknown) => {
-		const value = jsonAt(file, "extensions", "ui", "developer_mode");
-		return typeof value === "boolean" ? value : undefined;
-	};
 	const found: ChromiumProfileInstall[] = [];
 	for (const { browser, dir } of chromiumUserDataDirs(options)) {
 		const profiles = jsonAt(await readJson(path.join(dir, "Local State")), "profile", "info_cache");
 		if (!isRecord(profiles)) continue;
 		for (const profileDir in profiles) {
-			const info = profiles[profileDir];
-			const prefs = await readJson(path.join(dir, profileDir, "Preferences"));
-			const secure = await readJson(path.join(dir, profileDir, "Secure Preferences"));
-			const settings = settingsOf(secure) ?? settingsOf(prefs);
-			const loaded = settings?.location === UNPACKED_LOCATION;
-			const reasons = settings?.disable_reasons;
-			const disabled =
-				settings?.state === 0 ||
-				(Array.isArray(reasons) ? reasons.length > 0 : typeof reasons === "number" && reasons !== 0);
-			found.push({
-				browser,
-				profile: isRecord(info) && typeof info.name === "string" ? info.name : profileDir,
-				loaded,
-				enabled: loaded && !disabled,
-				// A protected pref: Secure Preferences holds it where Chrome tracks prefs (macOS, Windows).
-				developerMode: developerModeOf(secure) ?? developerModeOf(prefs) ?? false,
-			});
+			const name = jsonAt(profiles, profileDir, "name");
+			found.push(
+				await readProfileInstall(
+					extensionId,
+					path.join(dir, profileDir),
+					browser,
+					typeof name === "string" ? name : profileDir,
+				),
+			);
 		}
 	}
 	return found;
+}
+
+/** Read the selected profile's extension status even if Chrome has not yet listed it in Local State. */
+export async function readUnpackedInstall(
+	extensionId: string,
+	browser: ChromiumBrowser,
+	profileDir: string,
+): Promise<ChromiumProfileInstall> {
+	const name = path.basename(profileDir);
+	const state = await readJson(path.join(browser.dir, "Local State"));
+	const displayName = jsonAt(state, "profile", "info_cache", name, "name");
+	return readProfileInstall(
+		extensionId,
+		profileDir,
+		browser.name,
+		typeof displayName === "string" ? displayName : name,
+	);
+}
+
+async function readProfileInstall(
+	extensionId: string,
+	profileDir: string,
+	browser: string,
+	profile: string,
+): Promise<ChromiumProfileInstall> {
+	const prefs = await readJson(path.join(profileDir, "Preferences"));
+	const secure = await readJson(path.join(profileDir, "Secure Preferences"));
+	const settingsOf = (file: unknown) => {
+		const value = jsonAt(file, "extensions", "settings", extensionId);
+		return isRecord(value) ? value : undefined;
+	};
+	const settings = settingsOf(secure) ?? settingsOf(prefs);
+	const loaded = settings?.location === UNPACKED_LOCATION;
+	const reasons = settings?.disable_reasons;
+	const disabled =
+		settings?.state === 0 ||
+		(Array.isArray(reasons) ? reasons.length > 0 : typeof reasons === "number" && reasons !== 0);
+	const secureDeveloperMode = jsonAt(secure, "extensions", "ui", "developer_mode");
+	return {
+		browser,
+		profile,
+		loaded,
+		enabled: loaded && !disabled,
+		// A protected pref: Secure Preferences holds it where Chrome tracks prefs (macOS, Windows).
+		developerMode:
+			typeof secureDeveloperMode === "boolean"
+				? secureDeveloperMode
+				: jsonAt(prefs, "extensions", "ui", "developer_mode") === true,
+	};
 }
 
 /** The value at `keys` inside nested JSON objects, or undefined where the path breaks. */

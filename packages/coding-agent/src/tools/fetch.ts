@@ -18,9 +18,10 @@ import {
 	parseArchivePathCandidates,
 	sniffArchiveFormat,
 } from "@oh-my-pi/pi-utils/ar";
-import type { ModelRegistry } from "../config/model-registry";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../sdk";
+import { URL_SEARCH_DIR } from "../session/artifacts-dir-entries";
 import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes } from "./streaming-output";
 import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
@@ -238,9 +239,7 @@ async function siteReaderOptions(url: string, { session, signal }: RenderContext
 	const siteSettings: { key: string; value: string }[] = [
 		{ key: "providers.fetch", value: cfgProvidersFetch.get(session.settings) },
 	];
-	const x = session.modelRegistry
-		? await resolveXReader(url, session.settings, session.modelRegistry, signal)
-		: undefined;
+	const x = await resolveXReader(url, session, signal);
 	if (x) {
 		siteCredentials.push({ site: "x", token: x.token });
 		siteSettings.push(
@@ -256,19 +255,20 @@ async function siteReaderOptions(url: string, { session, signal }: RenderContext
 /**
  * The Grok model, bearer, base URL and extra headers for reading an X URL: the first model of
  * {@link xaiModelChain} whose credential resolves (an API key or a refreshed OAuth access token),
- * never sending official xAI OAuth credentials to a custom endpoint. `undefined` for other URLs and
- * without usable xAI credentials.
+ * never sending official xAI OAuth credentials to a custom endpoint. Under `--offline` only models on
+ * the session model's provider qualify. `undefined` for other URLs, without a model registry, without
+ * usable xAI credentials, and offline when no candidate is on the session model's provider.
  */
-async function resolveXReader(
-	url: string,
-	settings: Settings,
-	modelRegistry: ModelRegistry,
-	signal: AbortSignal | undefined,
-) {
+async function resolveXReader(url: string, session: ToolSession, signal: AbortSignal | undefined) {
+	const { settings, modelRegistry } = session;
+	if (!modelRegistry) return undefined;
 	const target = parseXUrl(url);
 	if (!target || target.kind === "unsupported") return undefined;
+	const offline = cfgOffline.get(settings);
+	const sessionProvider = session.getActiveModel?.()?.provider;
 	for (const model of xaiModelChain(modelRegistry, settings)) {
 		if (model.provider !== "xai" && model.provider !== "xai-oauth") continue;
+		if (offline && model.provider !== sessionProvider) continue;
 		const customEndpoint = model.baseUrl.replace(/\/+$/, "") !== XAI_DEFAULT_BASE_URL;
 		const origin = modelRegistry.authStorage.keys.source(model.provider)?.kind;
 		const officialOAuthCredential =
@@ -317,7 +317,14 @@ async function renderBinaryPayload(
 		renderer = {
 			method: "notebook",
 			label: "Notebook",
-			render: async () => notebookToEditableText(new TextDecoder().decode(bytes), base.finalUrl),
+			render: async () => {
+				// Match Bun.file().text(): a UTF-16LE BOM overrides the default UTF-8 encoding.
+				const text =
+					bytes[0] === 0xff && bytes[1] === 0xfe
+						? Buffer.from(bytes.buffer, bytes.byteOffset + 2, bytes.byteLength - 2).toString("utf16le")
+						: new TextDecoder().decode(bytes);
+				return notebookToEditableText(text, base.finalUrl);
+			},
 		};
 	} else if (SQLITE_MIMES.has(mime) || SQLITE_EXTENSIONS.has(extHint) || looksLikeSqlite(bytes)) {
 		renderer = { method: "sqlite", label: "SQLite", render: () => renderSqlitePayload(bytes) };
@@ -345,6 +352,7 @@ async function renderBinaryPayload(
 /** Fetch a URL through the native reader and render it to text (or an inline image). */
 async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderResult> {
 	const { session, raw, timeout, signal } = ctx;
+	const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
 	const fetchedAt = new Date().toISOString();
 	if (signal?.aborted) throw new ToolAbortError();
 
@@ -376,7 +384,7 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 	if (output.status === 204) {
 		return result({ ...base, notes: [...base.notes, "HTTP 204 No Content"] }, mime, "no-content", "");
 	}
-	if (output.kind === "blob") return renderBlob(base, output, ctx);
+	if (output.kind === "blob") return renderBlob(base, output, ctx, { excludeWebP });
 	const wall = output.verdict === "wall";
 	if (output.kind === "failed" || (wall && !raw)) {
 		const status = output.status ?? 0;
@@ -392,7 +400,12 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 	return result(base, mime, output.strategy ?? (raw ? "raw" : "local"), content, output.truncated ?? false);
 }
 
-async function renderBlob(base: ResultBase, output: ReadOutput, ctx: RenderContext): Promise<FetchRenderResult> {
+async function renderBlob(
+	base: ResultBase,
+	output: ReadOutput,
+	ctx: RenderContext,
+	{ excludeWebP }: { excludeWebP?: true },
+): Promise<FetchRenderResult> {
 	const { finalUrl, notes } = base;
 	const mime = normalizeMime(output.mime ?? "");
 	const bytes = output.bytes;
@@ -422,7 +435,7 @@ async function renderBlob(base: ResultBase, output: ReadOutput, ctx: RenderConte
 			},
 			{
 				maxBytes: MAX_INLINE_IMAGE_OUTPUT_BYTES,
-				excludeWebP: webpExclusionForModel(ctx.session.getActiveModel?.()),
+				excludeWebP,
 			},
 		);
 		if (!(resized.originalWidth > 0 && resized.originalHeight > 0 && resized.width > 0 && resized.height > 0)) {
@@ -617,7 +630,7 @@ export async function materializeReadUrlToFile(
 	const { content, details } = await fetchReadUrl(session, params, signal);
 	// Without a session file there is no artifacts dir; a per-process temp dir still gives grep a file.
 	const root = session.getArtifactsDir?.();
-	const dir = root ? path.join(root, "url-search") : path.join(os.tmpdir(), "omp-url-search", String(process.pid));
+	const dir = root ? path.join(root, URL_SEARCH_DIR) : path.join(os.tmpdir(), "omp-url-search", String(process.pid));
 	await fs.mkdir(dir, { recursive: true });
 	const hash = Bun.hash(`${params.raw ? "raw" : "rendered"}:${details.finalUrl}`).toString(36);
 	const ext = getExtensionHint(details.finalUrl);

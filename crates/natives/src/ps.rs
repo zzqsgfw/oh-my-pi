@@ -264,14 +264,14 @@ fn boot_secs_from_proc_stat() -> Option<f64> {
 
 /// Kernel boot time in seconds since the epoch, as `CLOCK_REALTIME -
 /// CLOCK_BOOTTIME` (boottime counts suspend), for kernels that deny
-/// `/proc/stat` such as Android under SELinux.
+/// `/proc/stat` such as Android under `SELinux`.
 #[cfg(target_os = "linux")]
 fn boot_secs_from_clock() -> Option<f64> {
 	let read = |clock| {
 		let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
 		// SAFETY: `ts` is a valid, writable timespec.
 		(unsafe { libc::clock_gettime(clock, &mut ts) } == 0)
-			.then(|| ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9)
+			.then_some(ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9)
 	};
 	Some(read(libc::CLOCK_REALTIME)? - read(libc::CLOCK_BOOTTIME)?)
 }
@@ -527,7 +527,12 @@ mod scan {
 		Ok(Vec::new())
 	}
 
-	pub const fn output_file(_pid: i32, _fd: i32) -> Option<String> {
+	#[allow(
+		clippy::missing_const_for_fn,
+		reason = "the Unix version reads /proc; const here would make the #[napi] caller const off \
+		          Unix only"
+	)]
+	pub fn output_file(_pid: i32, _fd: i32) -> Option<String> {
 		None
 	}
 

@@ -4,8 +4,9 @@
  * - `image` `omp.figure` (an SVG figure, a fenced SVG): the raster, at most
  *   two cells short of the width; its `[Image: …]` label where it cannot be
  *   drawn.
- * - `image` `omp.figure.svg` (an SVG fence inside a reply): the raster, else
- *   the fence's code as the reply's Markdown draws it.
+ * - `image` `omp.figure.svg` (an SVG fence inside a reply): the raster where
+ *   the terminal places images, else the same raster as colored half-blocks,
+ *   else the fence's code as the reply's Markdown draws it.
  * - `image` `omp.figure.chart`: a table's chart under a blank row (inside a
  *   reply: no blank row, and nothing where images cannot be drawn).
  * - `md` `omp.figure.code`: a fence's Markdown with the standard inset.
@@ -24,6 +25,7 @@ import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { terminalPaddingX } from "../terminal-padding";
+import { svgBlockRows } from "../../transcript/figures/blocks";
 import type { EmbedTerm } from "../../transcript/figures/embed";
 import type { FigureTerm } from "../../transcript/figures/svg-figure";
 import type { ChartTerm } from "../../transcript/figures/table-chart";
@@ -60,10 +62,15 @@ function drawable(node: UiNode, cx: PaintContext): boolean {
 defineRolePainter("image", "omp.figure", (node, cx) => paintImage(node, figureRoom(cx)));
 
 defineRolePainter("image", "omp.figure.svg", (node, cx): Block => {
-	if (drawable(node, cx)) return paintImage(node, figureRoom(cx));
+	const room = figureRoom(cx);
+	if (drawable(node, cx)) return paintImage(node, room);
+	const blob = propsOf<{ blob?: string }>(node).blob;
+	const blocks = blob ? svgBlockRows(blob, room.width, room.height) : undefined;
+	if (blocks && blocks.length > 0) return { rows: blocks };
 	const code = termOf<FigureTerm>(node).code;
 	return code ? { rows: paddedMarkdown(cx, code) } : EMPTY_BLOCK;
 });
+
 
 defineRolePainter("image", "omp.figure.chart", (node, cx): Block => {
 	const inline = termOf<ChartTerm>(node).inline === true;

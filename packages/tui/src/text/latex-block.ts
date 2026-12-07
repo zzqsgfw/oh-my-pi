@@ -480,3 +480,18 @@ export function latexToBlock(latex: string, options: LatexOptions = {}): string[
 	if (rows.length === 0) return [];
 	return vstack(rows, 0, "left").rows;
 }
+
+/** An outer display wrapper: `\[…\]` or `$$…$$` around the whole fence body. */
+const DISPLAY_WRAPPER = /^\s*(?:\\\[([\s\S]*?)\\\]|\$\$([\s\S]*?)\$\$)\s*$/;
+
+/**
+ * A fenced `latex`/`tex`/`math` body as display math. The fence is already the
+ * display wrapper, so an inner `\[…\]` or `$$…$$` pair only delimits it. As in
+ * TeX, a source line break inside a block is a space; a blank line starts a new
+ * block, and a top-level `\\` still starts a row.
+ */
+export function latexFenceToBlock(source: string, options: LatexOptions = {}): string[] {
+	const wrapped = DISPLAY_WRAPPER.exec(source);
+	const body = wrapped ? (wrapped[1] ?? wrapped[2] ?? "") : source;
+	return body.split(/\r?\n[ \t]*\r?\n/).flatMap(block => latexToBlock(block.replace(/\r?\n/g, " "), options));
+}

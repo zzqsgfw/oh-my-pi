@@ -11,6 +11,8 @@ import {
 	type BrowserErrorEntry,
 	type BrowserErrorOptions,
 	CMUX_CONSOLE_CAPTURE_SCRIPT,
+	consoleCaptureResult,
+	errorCaptureResult,
 } from "../console-capture";
 import {
 	type BrowserA11yOptions,
@@ -50,10 +52,19 @@ import type {
 	NetworkRouteDescription,
 	NetworkRouteOptions,
 } from "../network";
-import { matchesRequest, normalizeLimit, urlMatcher } from "../network";
+import { matchesRequest, normalizeLimit, redactCredentialHeaders, urlMatcher } from "../network";
 import { extractReadableFromHtml, type ReadableExtractOptions, type ReadableFormat } from "../readable";
-import { normalizeSelectOptions, type SelectOptionInput } from "../select-options";
-import { optionalSelectorArgs, type PendingElement, pendingElement, scrollDeltas, pressArgs } from "../tab-arguments";
+import { FORM_SUMMARY_SOURCE, type FormSummary } from "../forms";
+import { normalizeSelectOptions, type SelectOptionInput, type SelectResult } from "../select-options";
+import { readStorageInPage } from "../storage-state";
+import {
+	optionalSelectorArgs,
+	type PendingElement,
+	pendingElement,
+	pressArgs,
+	scrollArgs,
+	scrollDeltas,
+} from "../tab-arguments";
 import { readFilePayloads } from "../upload-files";
 import type { VitalsOptions, VitalsResult } from "../react/vitals";
 import type { RecordingOptions, RecordingStartResult, RecordingStatus, RecordingStopResult } from "../recording";
@@ -542,6 +553,14 @@ export class CmuxTab implements InProcessRunTab {
 		throw new ToolError("tab.devices() is not supported on the cmux backend");
 	}
 
+	async pageDialogs(): Promise<never> {
+		throw new ToolError("tab.pageDialogs() is not supported on the cmux backend");
+	}
+
+	onDialog(_listener: unknown): never {
+		throw new ToolError("tab.onDialog() is not supported on the cmux backend");
+	}
+
 	async clipboardRead(): Promise<ClipboardReadResult> {
 		throw new ToolError("tab.clipboardRead() is not supported on the cmux backend");
 	}
@@ -689,20 +708,10 @@ export class CmuxTab implements InProcessRunTab {
 		if (kind !== "local" && kind !== "session") {
 			throw new ToolError('Storage kind must be "local" or "session"');
 		}
-		return await this.evaluate(
-			(area, key) => {
-				const store = area === "local" ? localStorage : sessionStorage;
-				if (key !== undefined) return store.getItem(key);
-				const result: Record<string, string> = {};
-				for (let index = 0; index < store.length; index++) {
-					const name = store.key(index);
-					if (name !== null) result[name] = store.getItem(name) ?? "";
-				}
-				return result;
-			},
-			kind,
-			options.key,
-		);
+		return await this.evaluate(readStorageInPage, kind, options.key ?? null, {
+			pageBindings: true,
+			keyProvided: options.key !== undefined,
+		});
 	}
 
 	async setStorage(
@@ -886,7 +895,10 @@ export class CmuxTab implements InProcessRunTab {
 		return new CmuxElementHandle(this, selector);
 	}
 
-	async click(selector: string, options?: { button?: string; count?: number }): Promise<void> {
+	async click(
+		selector: string,
+		options?: { button?: string; count?: number; waitUnobscured?: number },
+	): Promise<void> {
 		const quoted = JSON.stringify(selector);
 		refuseUnpressableClick(`tab.click(${quoted}, `, `tab.dblclick(${quoted})`, options);
 		await this.#selectorAction(selector, "click");
@@ -1026,10 +1038,7 @@ export class CmuxTab implements InProcessRunTab {
 	}
 
 	async scroll(dxArg: unknown, dyArg?: unknown, scrollOpts?: { selector?: string }): Promise<void> {
-		// `scroll({x, y}, opts?)` takes its options second.
-		const objectForm = typeof dxArg === "object" && dxArg !== null;
-		const { deltaX: dx, deltaY: dy } = scrollDeltas("tab.scroll()", dxArg, objectForm ? undefined : dyArg);
-		const opts = objectForm ? (dyArg as { selector?: string } | undefined) : scrollOpts;
+		const { dx, dy, opts } = scrollArgs(dxArg, dyArg, scrollOpts);
 		if (opts?.selector) {
 			await this.#selectorAction(opts.selector, "scroll", { dx, dy });
 			return;
@@ -1067,9 +1076,16 @@ export class CmuxTab implements InProcessRunTab {
 		await this.#selectorAction(selector, "scrollIntoView");
 	}
 
-	async select(selector: string, ...values: SelectOptionInput[]): Promise<string[]> {
+	async select(selector: string, ...values: SelectOptionInput[]): Promise<SelectResult> {
 		const choices = normalizeSelectOptions(values, { coercePrimitives: true });
-		return await this.#selectorAction<string[]>(selector, "select", { values: choices });
+		return await this.#selectorAction<SelectResult>(selector, "select", { values: choices });
+	}
+
+	/** Summarize the form `selector` names or sits in, that element's controls, or every form; see {@link FORM_SUMMARY_SOURCE}. */
+	async form(selector?: string): Promise<FormSummary | FormSummary[] | null> {
+		if (selector === undefined) return await this.evaluate<FormSummary[], []>(`(${FORM_SUMMARY_SOURCE})(null)`);
+		if ((await this.count(selector)) === 0) return null;
+		return await this.evaluateOnSelector<FormSummary>(selector, FORM_SUMMARY_SOURCE, []);
 	}
 
 	async extract(formatArg?: ReadableFormat | null, opts?: ReadableExtractOptions): Promise<string> {
@@ -1218,6 +1234,11 @@ export class CmuxTab implements InProcessRunTab {
 		throw new ToolError("tab.waitForDownload() is not supported on the cmux backend");
 	}
 
+	/** Saving a response body from the page needs Chromium's page protocol. */
+	async fetchFile(_url: string, _opts?: { timeout?: number; dir?: string; filename?: string }): Promise<never> {
+		throw new ToolError("tab.fetchFile() is not supported on the cmux backend");
+	}
+
 	/** Download history requires the Chromium browser CDP domain. */
 	async downloads(): Promise<Array<{ path: string; suggestedFilename: string; url: string; bytes: number }>> {
 		throw new ToolError("tab.downloads() is not supported on the cmux backend");
@@ -1355,19 +1376,11 @@ export class CmuxTab implements InProcessRunTab {
 	}
 
 	async console(options: BrowserConsoleOptions = {}): Promise<BrowserCaptureResult<BrowserConsoleEntry>> {
-		const result = await this.#readCmuxCapture("console", options);
-		return {
-			...result,
-			entries: result.entries.filter((entry): entry is BrowserConsoleEntry => entry.type === "console"),
-		};
+		return consoleCaptureResult(await this.#readCmuxCapture("console", options));
 	}
 
 	async errors(options: BrowserErrorOptions = {}): Promise<BrowserCaptureResult<BrowserErrorEntry>> {
-		const result = await this.#readCmuxCapture("errors", options);
-		return {
-			...result,
-			entries: result.entries.filter((entry): entry is BrowserErrorEntry => entry.type !== "console"),
-		};
+		return errorCaptureResult(await this.#readCmuxCapture("errors", options));
 	}
 
 	async clearConsole(): Promise<void> {
@@ -1957,7 +1970,10 @@ export class CmuxTab implements InProcessRunTab {
 					else element.selectedIndex = wanted[0].index;
 					inputEvent(element);
 					// The handlers may have reset the choice or replaced the options.
-					return Array.from(element.options).filter(option => option.selected).map(option => option.value);
+					const chosen = Array.from(element.options)
+						.filter(option => option.selected)
+						.map(option => ({ value: option.value, label: option.label, index: option.index }));
+					return element.multiple ? chosen : (chosen[0] ?? null);
 				}
 				case "uploadFile": {
 					const transfer = new DataTransfer();
@@ -2212,8 +2228,11 @@ class CmuxResponse {
 function refuseUnpressableClick(
 	call: string,
 	dblclick: string,
-	options: { button?: string; count?: number } | undefined,
+	options: { button?: string; count?: number; waitUnobscured?: number } | undefined,
 ): void {
+	if (options?.waitUnobscured !== undefined) {
+		throw new ToolError(`${call}{ waitUnobscured }) is not supported in a cmux browser`);
+	}
 	if (options?.button !== undefined && options.button !== "left") {
 		throw new ToolError(
 			`${call}{ button: ${JSON.stringify(options.button)} }) is not supported in a cmux browser, which only left-clicks elements`,
@@ -2235,7 +2254,7 @@ class CmuxElementHandle {
 		this.#selector = selector;
 	}
 
-	async click(options?: { button?: string; count?: number }): Promise<void> {
+	async click(options?: { button?: string; count?: number; waitUnobscured?: number }): Promise<void> {
 		refuseUnpressableClick("handle.click(", "handle.dblclick()", options);
 		await this.#tab.click(this.#selector);
 	}
@@ -2268,7 +2287,7 @@ class CmuxElementHandle {
 		await this.#tab.press(key, { selector: this.#selector });
 	}
 
-	async select(...values: SelectOptionInput[]): Promise<string[]> {
+	async select(...values: SelectOptionInput[]): Promise<SelectResult> {
 		return await this.#tab.select(this.#selector, ...values);
 	}
 
@@ -2507,8 +2526,8 @@ function cmuxRequestRecord(record: CmuxResponseRecord): NetworkRequestRecord {
 		status: record.status,
 		ok: record.status >= 200 && record.status < 300,
 		durationMs: record.durationMs,
-		requestHeaders: { ...record.requestHeaders },
-		responseHeaders: { ...record.headers },
+		requestHeaders: redactCredentialHeaders(record.requestHeaders),
+		responseHeaders: redactCredentialHeaders(record.headers),
 		sizes: { requestBody: 0, responseBody: Buffer.byteLength(record.body) },
 	};
 }
