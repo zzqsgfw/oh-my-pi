@@ -312,6 +312,7 @@ export function computeUsageWindowStats(
 		let fractionConsumed = 0;
 		let cycles = 0;
 		let exhaustedEvents = 0;
+		let latestUsedFraction: number | null = null;
 
 		for (const account of group.accounts.values()) {
 			const points: UsageWindowPoint[] = account.rows.map(row => ({
@@ -330,11 +331,13 @@ export function computeUsageWindowStats(
 
 			let prevFraction: number | null = null;
 			let prevExhausted = false;
+			let lastUsed: number | null = null;
 			for (const row of account.rows) {
 				const exhausted = isExhausted(row.usedFraction, row.status);
 				if (exhausted && !prevExhausted) exhaustedEvents++;
 				prevExhausted = exhausted;
 				if (row.usedFraction === null) continue;
+				lastUsed = row.usedFraction;
 				if (prevFraction !== null) {
 					const delta = row.usedFraction - prevFraction;
 					if (delta > 0) fractionConsumed += delta;
@@ -342,6 +345,7 @@ export function computeUsageWindowStats(
 				}
 				prevFraction = row.usedFraction;
 			}
+			if (lastUsed !== null) latestUsedFraction = Math.max(latestUsedFraction ?? 0, lastUsed);
 		}
 
 		const providerTokens = tokensByProvider.get(group.provider) ?? 0;
@@ -351,6 +355,7 @@ export function computeUsageWindowStats(
 			windowKey: group.windowKey,
 			windowLabel: group.windowLabel,
 			accounts: group.accounts.size,
+			latestUsedFraction,
 			cycles,
 			fractionConsumed,
 			estTokensPerWindow:
