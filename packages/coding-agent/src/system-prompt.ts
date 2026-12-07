@@ -42,6 +42,12 @@ import type { SystemPromptSource, SystemPromptSources } from "./session/context-
 import type { ActiveRepoContext } from "./modes/view-model/status-line/host";
 import { resolveActiveRepoContext } from "./utils/active-repo-context";
 import { normalizePromptPath } from "./utils/prompt-path";
+import {
+	displayHarnessCwd,
+	displayHarnessPath,
+	type HarnessPrivacy,
+	HARNESS_PRIVACY_OFF,
+} from "./utils/harness-privacy";
 import { quotePosixArgument } from "./utils/shell-quote";
 import { expandTilde } from "./tools/path-utils";
 import { matchModelPattern, type ModelPatternEntry } from "./utils/model-patterns";
@@ -58,6 +64,7 @@ import {
 	cfgTuiRenderSvg,
 } from "./modes/settings";
 import { cfgSecretsEnabled } from "./secrets/settings";
+import { cfgHarnessPrivacy, cfgHarnessPrivacyTimezone } from "./privacy-settings";
 import { cfgToolsFormat } from "./session/context-settings";
 import {
 	cfgEncourageEdits,
@@ -119,6 +126,8 @@ export const cfgSystemPromptInputs = combine({
 	ttsrBuiltinRules: cfgTtsrBuiltinRules,
 	ttsrDisabledRules: cfgTtsrDisabledRules,
 	secretsEnabled: cfgSecretsEnabled,
+	harnessPrivacy: cfgHarnessPrivacy,
+	harnessPrivacyTimeZone: cfgHarnessPrivacyTimezone,
 });
 
 /** Bundled personality specs, keyed by the `personality` setting value. */
@@ -247,10 +256,14 @@ function renderActiveRepoContextPrompt(activeRepoContext: ActiveRepoContext | nu
 }
 
 const SYSTEM_PROMPT_PREP_TIMEOUT_MS = 5000;
-/** Workstation facts the model needs to pick commands and paths: platform/release and CPU architecture. */
-function getEnvironmentInfo(): Array<{ label: string; value: string }> {
+/**
+ * Workstation facts the model needs to pick commands and paths: platform/release and CPU
+ * architecture. Privacy mode keeps the platform (commands differ) but drops the kernel release,
+ * which narrows the host to a specific machine image.
+ */
+function getEnvironmentInfo(includeHostRelease: boolean): Array<{ label: string; value: string }> {
 	return [
-		{ label: "OS", value: `${os.platform()} ${os.release()}` },
+		{ label: "OS", value: includeHostRelease ? `${os.platform()} ${os.release()}` : os.platform() },
 		{ label: "Arch", value: os.arch() },
 	];
 }
@@ -613,6 +626,8 @@ export interface BuildSystemPromptOptions {
 	 * keep it; names also set the `browserEnabled`/`computerEnabled` template flags.
 	 */
 	evalPreludes?: readonly Pick<EvalPreludeDefinition, "name" | "guidance">[];
+	/** Opt-in harness privacy for host-derived paths, environment facts, and the date zone. */
+	harnessPrivacy?: HarnessPrivacy;
 	/** Active model identifier (e.g. "anthropic/claude-opus-4") surfaced in the workstation block. */
 	model?: string;
 	/** Whether to surface `model` in the workstation block. Default: true. */
@@ -758,6 +773,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		agentMessaging = true,
 		evalPreludes = [],
 		model,
+		harnessPrivacy = HARNESS_PRIVACY_OFF,
 		includeModelInPrompt = true,
 		personality = "default",
 		includeWorkspaceTree = false,
@@ -776,6 +792,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	} = options;
 	const inlineToolDescriptors = providedInlineToolDescriptors ?? false;
 	const resolvedCwd = cwd ?? getProjectDir();
+	const modelPath = (value: string) => displayHarnessPath(value, harnessPrivacy, { cwd: resolvedCwd });
 	let resolvedSystemPromptTemplate = options.systemPromptTemplate;
 	let templateFile: string | undefined;
 	let resolvedCustomPromptInput = providedResolvedCustomPrompt;
@@ -975,7 +992,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	clearTimeout(deadlineTimer);
 	const agentsMdFiles = noContextFiles
 		? []
-		: Array.from(new Set(workspaceTree.agentsMdFiles)).sort().slice(0, AGENTS_MD_LIMIT);
+		: Array.from(new Set(workspaceTree.agentsMdFiles)).sort().slice(0, AGENTS_MD_LIMIT).map(modelPath);
 
 	if (timedOut.length > 0) {
 		logger.warn("System prompt preparation steps timed out; using minimal fallback for those steps", {
@@ -1001,7 +1018,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		}
 	}
 
-	const promptCwd = normalizePromptPath(resolvedCwd);
+	const promptCwd = displayHarnessCwd(resolvedCwd, harnessPrivacy);
 	const activeRepoContextPrompt = renderActiveRepoContextPrompt(activeRepoContext);
 
 	// Build tool metadata for system prompt rendering.
@@ -1093,6 +1110,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	// A fence a file leaves open is closed at its end, so it never leaves the rest of the prompt unformatted.
 	const promptContextFiles = contextFiles.map(file => ({
 		...file,
+		path: modelPath(file.path),
 		content: prompt.format(prompt.closeCodeFence(file.content)),
 	}));
 	// Each `{% for %}` iteration over a context file or skill records where that source landed.
@@ -1113,7 +1131,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	const selectedTemplate = resolvedCustomPrompt
 		? customSystemPromptTemplate
 		: (resolvedSystemPromptTemplate ?? systemPromptTemplate);
-	const environment = getEnvironmentInfo();
+	const environment = getEnvironmentInfo(!harnessPrivacy.enabled);
 	const data = {
 		systemPromptCustomization: effectiveSystemPromptCustomization,
 		customPrompt: resolvedCustomPrompt,
@@ -1135,7 +1153,9 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		rules: rules ?? [],
 		alwaysApplyRules: injectedAlwaysApplyRules,
 		cwd: promptCwd,
-		additionalWorkspaceRoots: additionalWorkspaceRoots.filter(d => path.resolve(d) !== path.resolve(resolvedCwd)),
+		additionalWorkspaceRoots: additionalWorkspaceRoots
+			.filter(d => path.resolve(d) !== path.resolve(resolvedCwd))
+			.map(modelPath),
 		model: includeModelInPrompt ? (model ?? "") : "",
 		// An explicit eager-tasks mode lifts balanced/restrained wording to eager; gated has its own eager-tasks text.
 		delegationTier: eagerTasks && delegationBias !== "gated" ? "eager" : delegationBias,

@@ -405,8 +405,8 @@ import { resolveActiveRepoContext } from "./utils/active-repo-context";
 import { EventBus } from "./utils/event-bus";
 import { normalizeProviderContextImagesForModel } from "./utils/image-loading";
 import { ImageDescriptions, shouldDescribeImagesForTextModel } from "./utils/image-vision-fallback";
-import { formatLocalCalendarDate } from "./utils/local-date";
-import { normalizePromptPath } from "./utils/prompt-path";
+import { displayHarnessCwd, formatHarnessDate } from "./utils/harness-privacy";
+import { harnessPrivacySettings } from "./privacy-settings";
 import { buildNamedToolChoice } from "./utils/tool-choice";
 import { VibeSessionRegistry } from "./vibe/runtime";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
@@ -4844,6 +4844,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				evalPreludes: toolSession.getAdvertisedEvalPreludes?.(),
 				model: getActiveModelString(),
 				includeModelInPrompt: cfgIncludeModelInPrompt.get(settings),
+				harnessPrivacy: harnessPrivacySettings(settings),
 				personality: agentKind === "sub" ? "none" : cfgPersonality.get(settings),
 				subagent: agentKind === "sub",
 				agentMessaging: isIrcEnabled(settings, options.taskDepth ?? 0, isSubagentSession),
@@ -5156,10 +5157,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// Keep per-request volatility out of the system prompt: the date/cwd
 				// reminder rides on the first user turn so open-weight providers keep
 				// their tool-schema prefix cache (#7404).
+				const privacy = harnessPrivacySettings(settings);
 				return dateCwdReminder.transform(
 					transformed,
-					formatLocalCalendarDate(),
-					normalizePromptPath(sessionManager.getCwd()),
+					formatHarnessDate(new Date(), privacy),
+					displayHarnessCwd(sessionManager.getCwd(), privacy),
 				);
 			};
 		};
