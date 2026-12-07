@@ -71,6 +71,7 @@ defineRolePainter("image", "omp.figure.svg", (node, cx): Block => {
 	return code ? { rows: paddedMarkdown(cx, code) } : EMPTY_BLOCK;
 });
 
+
 defineRolePainter("image", "omp.figure.chart", (node, cx): Block => {
 	const inline = termOf<ChartTerm>(node).inline === true;
 	if (inline) return drawable(node, cx) ? paintImage(node, figureRoom(cx)) : EMPTY_BLOCK;
