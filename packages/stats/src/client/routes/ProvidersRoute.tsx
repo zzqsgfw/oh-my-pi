@@ -612,6 +612,22 @@ const INSIGHT_COLUMNS: Column<ProviderWindowInsight>[] = [
 		render: i => <span className="num">{formatInteger(i.accounts)}</span>,
 	},
 	{
+		key: "remaining",
+		header: "Remaining",
+		title: "Latest remaining fraction of the most-constrained account",
+		align: "right",
+		sort: i => (i.latestUsedFraction === null ? -1 : 1 - i.latestUsedFraction),
+		render: i => {
+			if (i.latestUsedFraction === null) return <span className="dim">–</span>;
+			const remaining = Math.max(0, 1 - i.latestUsedFraction);
+			return (
+				<span className="num" style={remaining <= 0.1 ? { color: "var(--warn)" } : undefined}>
+					{formatPercent(remaining, 0)}
+				</span>
+			);
+		},
+	},
+	{
 		key: "cycles",
 		header: "Resets",
 		title: "Window resets observed (drops in used fraction)",
