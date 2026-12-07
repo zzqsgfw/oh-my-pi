@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { GitProtocolHandler, InternalUrlRouter, listGitTags } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { getInternalUrlSuggestions } from "@oh-my-pi/pi-coding-agent/internal-urls/completion";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
@@ -205,6 +206,22 @@ describe("GitProtocolHandler", () => {
 		expect(headRes.immutable).toBe(false);
 		expect(headRes.content).toContain(mainSecondSha);
 		expect(headRes.content).toContain("Update README on main");
+	});
+
+	it("omits git author identity from commit metadata under harness privacy", async () => {
+		const privateCommit = await InternalUrlRouter.instance().resolve("git://commit/HEAD", {
+			cwd: repoDir,
+			settings: Settings.isolated({ "privacy.harness": true }),
+		});
+		expect(privateCommit.content).toContain("- Commit:");
+		expect(privateCommit.content).not.toContain("Test Author");
+		expect(privateCommit.content).not.toContain("test@example.com");
+
+		const defaultCommit = await InternalUrlRouter.instance().resolve("git://commit/HEAD", {
+			cwd: repoDir,
+			settings: Settings.isolated(),
+		});
+		expect(defaultCommit.content).toContain("Test Author <test@example.com>");
 	});
 
 	it("resolves git://branch/<name> with slashed branch names, ahead/behind counts, and recent commits", async () => {

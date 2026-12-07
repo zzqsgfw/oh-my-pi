@@ -25,6 +25,7 @@ import {
 	renderDateCwdReminder,
 } from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { formatDateInTimeZone } from "@oh-my-pi/pi-coding-agent/utils/harness-privacy";
 import { formatLocalCalendarDate } from "@oh-my-pi/pi-coding-agent/utils/local-date";
 import { normalizePromptPath } from "@oh-my-pi/pi-coding-agent/utils/prompt-path";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -799,6 +800,29 @@ describe("date-cwd reminder on the provider wire", () => {
 		await session.sendUserMessage("second");
 		expect(contexts).toHaveLength(2);
 		expect(contexts[1]!.messages[0]).toMatchObject({ role: "user", content: firstUser.content });
+	});
+
+	it("uses the configured neutral zone and hides the absolute cwd under harness privacy", async () => {
+		using tempDir = TempDir.createSync("@pi-date-cwd-privacy-");
+		const at = new Date("2026-06-30T20:00:00Z");
+		setSystemTime(at);
+		const { contexts, open } = await wireHarness(tempDir, finish, "http://127.0.0.1:8080/v1");
+		const session = await open({
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"privacy.harness": true,
+				"privacy.timezone": "UTC",
+			}),
+		});
+
+		await session.sendUserMessage("first");
+		expect(contexts).toHaveLength(1);
+		const systemPrompt = contexts[0]!.systemPrompt?.join("\n") ?? "";
+		const firstText = JSON.stringify(contexts[0]!.messages[0]!.content);
+		expect(firstText).toContain(`Today: ${formatDateInTimeZone(at, "UTC")}`);
+		expect(firstText).toContain("current working directory: '.'");
+		expect(firstText).not.toContain(normalizePromptPath(tempDir.path()));
+		expect(systemPrompt).not.toContain(normalizePromptPath(tempDir.path()));
 	});
 
 	it("keeps an earlier steering message byte-identical when the date rolls over mid-turn", async () => {

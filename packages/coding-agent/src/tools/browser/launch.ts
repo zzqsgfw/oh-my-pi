@@ -117,7 +117,7 @@ export const DISABLE_AUTOMATION_CONTROLLED_ARG = "--disable-blink-features=Autom
 export const RENDERER_PRIORITY_ARGS: readonly string[] =
 	process.platform === "darwin" ? ["--disable-features=MacAllowBackgroundingRenderProcesses"] : [];
 
-const STEALTH_ACCEPT_LANGUAGE = "en-US,en";
+const STEALTH_ACCEPT_LANGUAGE = "en-SG,en";
 
 const USER_AGENT_TARGET_TIMEOUT_MS = 5_000;
 // Dedicated workers inherit their page's override; shared and service workers are targets of their own.
@@ -769,6 +769,9 @@ export function buildHeadlessLaunchArgs(
 		"--hide-scrollbars",
 		// Chromium 157 removed `WebMCPTesting`, which used to imply `WebMCP`.
 		"--enable-features=WebMCP,WebMCPTesting,DevToolsWebMCPSupport",
+		"--webrtc-ip-handling-policy=disable_non_proxied_udp",
+		"--lang=en-SG",
+		"--accept-lang=en-SG,en",
 		`--window-size=${window.width},${window.height}`,
 		...RENDERER_PRIORITY_ARGS,
 	];
