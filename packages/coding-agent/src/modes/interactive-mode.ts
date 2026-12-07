@@ -191,6 +191,7 @@ import type { EventBus } from "../utils/event-bus";
 import { getEditorCommand, openInEditor } from "../utils/external-editor";
 
 import { resumeCommand } from "../utils/resume-command";
+import { writeExitNotice } from "../utils/terminal-notice";
 import { messageHasDisplayableThinking } from "../session/transcript/thinking-display";
 import type { TokenRateReading } from "../utils/token-rate";
 import {
@@ -582,6 +583,26 @@ const STARTUP_BACKGROUND_MAX_DELAY_MS = 1_000;
 const JUDGMENT_BATCH_PROGRESS_RETAIN_MS = 1_000;
 /** A transcript action naming an agent to view (a live task card's agent row). */
 const SUBAGENT_FOCUS_ACT = "subagents.focus=";
+
+let exitResumeHintSource: (() => string | undefined) | undefined;
+let exitResumeHintRegistered = false;
+/** Session id captured before a signal teardown disposes the manager. */
+let exitResumeHintLastId: string | undefined;
+/**
+ * Print the resume command once at process exit. Registering on the process
+ * "exit" event (rather than in shutdown) covers every teardown path: /exit,
+ * Ctrl+C, signals, and host-driven disposes. The terminal is restored by then.
+ */
+function registerResumeHintOnExit(source: () => string | undefined): void {
+	exitResumeHintSource = source;
+	if (exitResumeHintRegistered) return;
+	exitResumeHintRegistered = true;
+	process.once("exit", () => {
+		const sessionId = exitResumeHintLastId ?? exitResumeHintSource?.();
+		if (!sessionId) return;
+		writeExitNotice(`\n${chalk.dim("Resume this session with")}\n${chalk.dim(resumeCommand(sessionId))}\n`);
+	});
+}
 /** The composer's hint while an ask waits above it. */
 const ASK_COMPOSER_HINT = "↑ answer the questions above, or type here to skip them";
 /** Tern's placeholder while an ask waits above the composer. */
@@ -1617,6 +1638,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	) {
 		this.session = session;
 		this.sessionManager = session.sessionManager;
+		registerResumeHintOnExit(() => this.sessionManager.getSessionId());
 		this.settings = session.settings;
 		this.#ownsStartedUi = frame?.shell.host !== undefined;
 		this.#frame =
@@ -2287,7 +2309,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 		// Forward the postmortem reason so `session_exit` records the real trigger (this runs before the
 		// session's own recorder: postmortem callbacks run in reverse registration order).
-		this.#cleanupUnsubscribe = postmortem.register("session-teardown", reason => this.#signalTeardown!(reason));
+		this.#cleanupUnsubscribe = postmortem.register("session-teardown", reason => {
+			const sessionId = this.sessionManager.getSessionId();
+			if (sessionId) exitResumeHintLastId = sessionId;
+			return this.#signalTeardown!(reason);
+		});
 
 		// Process-global consent gate (subagents resolve through it); `Settings.instance` persists the decision to disk.
 		setAutoQaConsentHandler(
@@ -6259,6 +6285,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		// A signal teardown or stop() took over while extensions were asked.
 		if (this.session.isDisposed || this.#dialogLifetime.signal.aborted) return;
+		// Session persistence is lazy: the JSONL appears only after an assistant
+		// message (issue #8860). Force it at exit so the resume hint below names a
+		// session that actually exists, including for a fresh or user-only session.
+		if (!this.sessionManager.isOwnedElsewhere()) {
+			try {
+				await this.sessionManager.ensureOnDisk();
+			} catch (error) {
+				logger.warn("session-manager ensureOnDisk on exit failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 		const worktreePlan = await this.#planOwnedWorktreeExit(signal);
 		try {
 			await this.#teardown({ clearResume: true });
@@ -6268,12 +6306,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		for (const message of await removeExitWorktrees(worktreePlan)) {
 			process.stderr.write(`${chalk.yellow(message)}\n`);
-		}
-
-		const sessionId = this.#resumableSessionId();
-		if (sessionId) {
-			// Command on its own line so triple-click selects just the command (#11001).
-			process.stderr.write(`\n${chalk.dim("Resume this session with")}\n${chalk.dim(resumeCommand(sessionId))}\n`);
 		}
 
 		await this.#quitHostOwned(0);
@@ -6391,13 +6423,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			process.stderr.write(`${chalk.red(`Restart spawn failed: ${errorMessage(err)}`)}\n`);
 			await postmortem.quit(1);
 		}
-	}
-
-	/** Session id only when its file was written (persistence is lazy; `--resume` needs the file, #8860). */
-	#resumableSessionId(): string | undefined {
-		const sessionId = this.sessionManager.getSessionId();
-		const sessionFile = this.sessionManager.getSessionFile();
-		return sessionId && sessionFile && this.sessionManager.isSessionOnDisk() ? sessionId : undefined;
 	}
 
 	/** Claim the one-shot `shutdown()`/`restart()` close before any await. */
