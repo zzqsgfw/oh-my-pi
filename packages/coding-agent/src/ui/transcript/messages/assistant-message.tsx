@@ -59,7 +59,14 @@ import type { AssistantTextRenderer, AssistantThinkingRenderer } from "../../../
 import { extensionTheme, renderExtension } from "../../extensions/render-output";
 import type { WireReferenceResolver } from "../../../atoms";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "../figures/embed";
-import { figureSegments, mightHaveFigures, SvgFence } from "../figures/figure-markdown";
+import {
+	figureSegments,
+	IMAGE_FIGURE_MAX,
+	MATH_FIGURE_MAX,
+	mightHaveFigures,
+	SvgFence,
+} from "../figures/figure-markdown";
+import { RasterImage } from "../figures/svg-figure";
 import type { FigureCell } from "../figures/svg";
 import { ChartFigure } from "../figures/table-chart";
 import "../../styles/figures/figure";
@@ -195,6 +202,8 @@ type Part =
 	  }
 	| { kind: "chart"; source: string | Promise<void> }
 	| { kind: "svg"; source: string }
+	| { kind: "math"; source: string; code: string }
+	| { kind: "figimage"; blob: string; w: number; h: number; code: string }
 	| { kind: "embed"; html: string }
 	| {
 			kind: "thinking";
@@ -792,6 +801,42 @@ function ReplyPart(props: {
 				cell={props.figureCell}
 				maxRows={props.figureRows}
 				theme={currentTheme}
+			/>
+		);
+	}
+	if (kind === "math") {
+		const source = computed(() => {
+			const part = props.part();
+			return part?.kind === "math" ? part.source : "";
+		});
+		const code = computed(() => {
+			const part = props.part();
+			return part?.kind === "math" ? part.code : "";
+		});
+		return (
+			<SvgFence
+				source={source}
+				code={code}
+				nodeKey={slot}
+				cell={props.figureCell}
+				maxRows={props.figureRows}
+				theme={currentTheme}
+				max={MATH_FIGURE_MAX}
+			/>
+		);
+	}
+	if (kind === "figimage") {
+		const part = (): Extract<Part, { kind: "figimage" }> | undefined =>
+			props.part()?.kind === "figimage" ? (props.part() as Extract<Part, { kind: "figimage" }>) : undefined;
+		const image = part();
+		if (!image) return undefined;
+		return (
+			<RasterImage
+				raster={{ blob: image.blob, w: image.w, h: image.h }}
+				role="omp.figure"
+				nodeKey={slot}
+				term={{ code: image.code }}
+				max={IMAGE_FIGURE_MAX}
 			/>
 		);
 	}
