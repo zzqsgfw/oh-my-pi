@@ -23,6 +23,7 @@ import { generateEphemeralSecretId, normalizeSecretId } from "../../secrets/id";
 import { cfgSecretsEnabled, isSecretsPasteEnabled } from "../../secrets/settings";
 import type { AutocompleteProvider, SlashCommand } from "../../autocomplete/autocomplete";
 import { expandEmoticons } from "../../autocomplete/emoji";
+import { resumeCommand } from "../../utils/resume-command";
 import { createModelMentionSource } from "../../autocomplete/model-mention";
 import { createPromptActionAutocompleteProvider } from "../../autocomplete/prompt-actions";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
@@ -2066,6 +2067,10 @@ export class InputController {
 			// not stopped the terminal driver yet, and a kitty keyboard frame left pushed
 			// makes the parent shell receive Ctrl+C as `CSI 99;5u` (prints `9;5u`).
 			emergencyTerminalRestore();
+			const resumeId = this.ctx.sessionManager.getSessionId();
+			if (resumeId) {
+				process.stderr.write(`\nResume this session with\n${resumeCommand(resumeId)}\n`);
+			}
 			postmortem.exitProcess(130); // 128 + SIGINT
 		}
 
