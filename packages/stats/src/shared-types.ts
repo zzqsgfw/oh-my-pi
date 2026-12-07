@@ -969,6 +969,8 @@ export interface ProviderWindowInsight {
 	windowLabel: string;
 	/** Accounts with at least one snapshot for this window in range. */
 	accounts: number;
+	/** Used fraction of the most-constrained account at its latest snapshot; null when unreported. */
+	latestUsedFraction: number | null;
 	/** Window resets observed (drops in used fraction). */
 	cycles: number;
 	/**
