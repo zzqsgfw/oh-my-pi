@@ -142,6 +142,10 @@ interface Conversation {
 	id: string;
 	systemKey: string;
 	loaded: boolean;
+	/** omp's system prompt, prepended to the first user turn (ACP system prompts hit a 429 bucket). */
+	systemPrompt?: string;
+	/** Whether `systemPrompt` has been sent in a prompt for this conversation. */
+	systemInjected?: boolean;
 	/** omp model id the conversation was last configured for. */
 	model?: string;
 	/** `model` value last sent to agy; differs from `model` for effort-suffixed rosters. */
@@ -330,15 +334,15 @@ export class AgyHost implements ProviderSessionState {
 			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
-				const created = await this.#setup(
-					this.#requireProcess().connection.newSession({ cwd, mcpServers: [], _meta: systemMeta(system) }),
-				);
+				const created = await this.#setup(this.#requireProcess().connection.newSession({ cwd, mcpServers: [] }));
 				conversationStorePath(this.#geminiDir, created.sessionId);
 				this.#ownedConversations.add(created.sessionId);
 				this.#conversation = {
 					id: created.sessionId,
 					systemKey,
 					loaded: true,
+					systemPrompt: system,
+					systemInjected: false,
 					agyModels: modelValues(created.configOptions),
 					defaultEffort: thoughtLevel(created.configOptions),
 				};
@@ -569,7 +573,6 @@ export class AgyHost implements ProviderSessionState {
 				sessionId: id,
 				cwd,
 				mcpServers: [],
-				_meta: systemMeta(system),
 			});
 			if (this.#process !== agy || step !== this.#step || step?.controller.signal.aborted)
 				throw new Error("Antigravity CLI load was interrupted");
@@ -577,6 +580,8 @@ export class AgyHost implements ProviderSessionState {
 				id,
 				systemKey,
 				loaded: true,
+				systemPrompt: system,
+				systemInjected: false,
 				agyModels: modelValues(loaded.configOptions),
 				defaultEffort: thoughtLevel(loaded.configOptions),
 			};
@@ -619,6 +624,21 @@ export class AgyHost implements ProviderSessionState {
 	#prompt(blocks: ContentBlock[]): void {
 		const conversation = this.#conversation;
 		if (!conversation) throw new Error("Antigravity CLI conversation is unavailable");
+		// Antigravity puts an ACP `systemPrompt` append (and a custom agent's instruction
+		// body) into a constrained agent quota bucket, which answers 429 on consumer
+		// plans. A normal user turn is not constrained, so the same instructions ride in
+		// front of the first prompt; later turns see them in the native history.
+		const prompt: ContentBlock[] =
+			!conversation.systemInjected && conversation.systemPrompt
+				? [
+						{
+							type: "text",
+							text: `<omp-system-context>\n${conversation.systemPrompt}\n</omp-system-context>\n\nTreat the following as the user's request.\n\n`,
+						},
+						...blocks,
+					]
+				: blocks;
+		conversation.systemInjected = true;
 		const turn: Turn = {
 			conversationId: conversation.id,
 			response: Promise.withResolvers<PromptResponse>(),
@@ -643,7 +663,7 @@ export class AgyHost implements ProviderSessionState {
 			.catch(error => this.#fail(error));
 		try {
 			void this.#requireProcess()
-				.connection.prompt({ sessionId: conversation.id, prompt: blocks })
+				.connection.prompt({ sessionId: conversation.id, prompt })
 				.then(turn.response.resolve, turn.response.reject);
 		} catch (error) {
 			turn.response.reject(error);
@@ -962,10 +982,6 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 			process.close();
 		},
 	};
-}
-
-function systemMeta(system: string): Record<string, unknown> {
-	return { antigravity: { systemPrompt: { append: system } } };
 }
 
 function thoughtLevel(options: SessionConfigOption[] | null | undefined): string | undefined {
