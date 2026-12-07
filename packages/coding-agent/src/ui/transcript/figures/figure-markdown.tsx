@@ -150,6 +150,15 @@ export function figureSegments(
 	const definitions = linkDefinitions(tokens);
 	for (const token of tokens) {
 		if (options.showImages && options.renderSvg !== false) {
+			const mathToken = token as unknown as { type: string; text?: string; display?: boolean };
+			if (mathToken.type === "math" && mathToken.display === true && typeof mathToken.text === "string") {
+				const svg = latexToSvg(mathToken.text);
+				if (svg) {
+					flush();
+					segments.push({ kind: "math", source: svg, code: fenced("latex", mathToken.text) });
+					continue;
+				}
+			}
 			if (token.type === "code") {
 				const source = svgFenceSource(token as Tokens.Code);
 				if (source) {
