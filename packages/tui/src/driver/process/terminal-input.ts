@@ -114,6 +114,11 @@ const nativeConsoleMode: ConsoleMode = {
 };
 
 const DA1 = "\x1b[c";
+/** A terminal's OSC 10/11/12 reply, including the partial forms an echoed reply leaves behind. */
+const STRAY_COLOR_REPLY = /(?:\x1b)?\]1[012];rgb:[0-9a-f]{1,4}(?:\/[0-9a-f]{1,4}){2}(?:\x07|\x1b\\)?/i;
+/** The same reply with ESC already stripped by the PTY; keep a preceding rgb fragment too. */
+const PLAIN_COLOR_REPLY =
+	/(?:[0-9a-f]{1,4}\/){0,2}[0-9a-f]{1,4}\]1[012];rgb:[0-9a-f]{1,4}(?:\/[0-9a-f]{1,4}){2}(?:\x07|\x1b\\)?/gi;
 /** Bound a shutdown drain even on a silent terminal. After the barrier, wait out one quiet input window. */
 const DRAIN_MAX_MS = 1000;
 const DRAIN_IDLE_MS = 50;
@@ -709,7 +714,12 @@ export class ProcessTerminalInput implements TerminalInput {
 		// Recover a mode the host reset before the user's next paste (not mid-paste: one write per read).
 		if (this.#drain) this.#drain.activity();
 		else if (this.#rearmPaste && !this.#decoder.inPaste) this.#port.write("\x1b[?2004h");
-		this.#decoder.process(chunk);
+		// A prompt or a split probe can leave the terminal's OSC 10/11/12
+		// reply in cooked-mode echo, with its ESC already consumed. Strip the
+		// plain fragment before it becomes keystrokes.
+		const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+		const filtered = text.replace(PLAIN_COLOR_REPLY, "");
+		this.#decoder.process(filtered === text ? chunk : filtered);
 	};
 
 	#osSize(): { columns: number; rows: number } {
@@ -782,6 +792,7 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#onInput(event: InputEvent): void {
 		if (!this.#started) return;
+		if (event.type === "osc" && STRAY_COLOR_REPLY.test(event.raw)) return;
 		if (event.type === "tsp" && event.verb === "r" && !this.#capabilities.tsp) {
 			try {
 				const reply = JSON.parse(event.body) as { r?: unknown };
@@ -1137,6 +1148,8 @@ export class ProcessTerminalInput implements TerminalInput {
 				return;
 			case "other":
 				if (this.#onGlyphReply(reply.raw)) return;
+				// A malformed color reply is probe noise, not app input.
+				if (STRAY_COLOR_REPLY.test(reply.raw)) return;
 				// An OSC the driver has no use for (enhanced paste packets, app protocols): the app may.
 				if (reply.raw.startsWith("\x1b]")) this.#onInput({ type: "osc", raw: reply.raw });
 				return;
