@@ -18,6 +18,8 @@ import * as path from "node:path";
 
 export const GATE_VERSION = 1;
 export const IP_NET_COFFEE = "https://ip.net.coffee";
+export const CDNPING = "https://cdnping.org";
+export const IP125 = "https://ip125.com";
 
 /** Countries where OpenAI/Anthropic block or heavily risk-control sessions (ip.net.coffee's list). */
 export const RESTRICTED_CC = new Set(["CN", "HK", "MO", "RU", "KP", "IR", "SY", "CU", "BY", "VE"]);
@@ -31,7 +33,7 @@ export const TRACE_HOSTS = {
 export type HostKey = keyof typeof TRACE_HOSTS;
 
 /** Providers gated by default; DeepSeek and other domestic providers stay out. */
-export const DEFAULT_GATED_PROVIDERS = ["openai-codex", "codex", "openai", "anthropic"];
+export const DEFAULT_GATED_PROVIDERS = ["openai-codex", "codex", "openai", "anthropic", "antigravity-cli"];
 
 /** Which egress checks a gated provider's requests must match. */
 export const DEFAULT_PROVIDER_HOSTS: Record<string, HostKey[]> = {
@@ -39,6 +41,7 @@ export const DEFAULT_PROVIDER_HOSTS: Record<string, HostKey[]> = {
 	codex: ["chatgpt", "cloudflare"],
 	openai: ["chatgpt", "cloudflare"],
 	anthropic: ["claude", "cloudflare"],
+	"antigravity-cli": ["cloudflare"],
 };
 
 export interface TraceSnapshot {
@@ -64,6 +67,45 @@ export interface RiskSnapshot {
 	isAbuser: boolean | null;
 	isCrawler: boolean | null;
 	at: string;
+}
+
+/** Third-party IP-purity probes. These are signals, not a replacement for the trace lock. */
+export interface PurityFlags {
+	proxy: boolean | null;
+	vpn: boolean | null;
+	tor: boolean | null;
+	abuser: boolean | null;
+	hosting: boolean | null;
+}
+
+export interface PuritySource {
+	at: string;
+	ip: string;
+	countryCode: string;
+	asn: number | null;
+	isp: string;
+	classification: string;
+	risk: number | null;
+	native: string;
+	signals: string[];
+	flags: PurityFlags;
+	suspicious: boolean | null;
+}
+
+export interface PuritySnapshot {
+	at: string;
+	ip: string;
+	cdnping: PuritySource | null;
+	ip125: PuritySource | null;
+	errors: string[];
+}
+
+export interface PurityState {
+	at: string;
+	status: "ok" | "warning" | "mismatch";
+	problems: string[];
+	warnings: string[];
+	snapshot: PuritySnapshot;
 }
 
 export interface DnsGeo {
@@ -132,6 +174,7 @@ export interface GateState {
 		provider: string;
 		problems: string[];
 	};
+	purity?: PurityState;
 	monitor?: {
 		pid: number;
 		heartbeatAt: number;
@@ -272,6 +315,167 @@ export async function collectRisk(ip: string, timeoutMs = 8000): Promise<RiskSna
 	} catch {
 		return null;
 	}
+}
+
+function recordOf(value: unknown): Record<string, unknown> | undefined {
+	return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
+}
+
+function boolOf(value: unknown): boolean | null {
+	return typeof value === "boolean" ? value : null;
+}
+
+function numOf(value: unknown): number | null {
+	return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function stringOf(value: unknown): string {
+	return typeof value === "string" ? value : "";
+}
+
+function nested(value: unknown, ...keys: string[]): unknown {
+	let current: unknown = value;
+	for (const key of keys) {
+		const record = recordOf(current);
+		if (!record) return undefined;
+		current = record[key];
+	}
+	return current;
+}
+
+/** cdnping's browserless IP-intel endpoint, the same data behind cdnping.org/ip. */
+async function collectCdnpingPurity(ip: string, timeoutMs: number): Promise<PuritySource | null> {
+	try {
+		const response = await fetch(`${CDNPING}/api/ip/${encodeURIComponent(ip)}?_ipgate=${nonce()}`, {
+			signal: AbortSignal.timeout(timeoutMs),
+			headers: { connection: "close" },
+		});
+		if (!response.ok) return null;
+		const data = (await response.json()) as Record<string, unknown>;
+		const intel = recordOf(data.intel);
+		if (!intel) return null;
+		const flags = recordOf(intel.flags) ?? {};
+		const signals = Array.isArray(intel.signals)
+			? intel.signals.filter((value): value is string => typeof value === "string")
+			: [];
+		const hosting =
+			boolOf(flags.hosting) === true || boolOf(flags.hostingAsn) === true || boolOf(flags.hostingName) === true;
+		return {
+			at: new Date().toISOString(),
+			ip,
+			countryCode: stringOf(nested(intel, "geo", "country")),
+			asn: numOf(intel.asn),
+			isp: stringOf(intel.isp),
+			classification: stringOf(intel.type),
+			risk: numOf(intel.risk),
+			native: stringOf(intel.native),
+			signals,
+			flags: {
+				proxy: boolOf(flags.proxy),
+				vpn: boolOf(flags.vpn),
+				tor: boolOf(flags.tor),
+				abuser: null,
+				hosting,
+			},
+			// cdnping's `signals` are informational; hard flags are the block signal.
+			suspicious: null,
+		};
+	} catch {
+		return null;
+	}
+}
+
+/** ip125's browserless analysis endpoint, including the Blackbox signal bundle. */
+async function collectIp125Purity(ip: string, timeoutMs: number): Promise<PuritySource | null> {
+	try {
+		const response = await fetch(`${IP125}/api/analysis?ip=${encodeURIComponent(ip)}&_ipgate=${nonce()}`, {
+			signal: AbortSignal.timeout(timeoutMs),
+			headers: { connection: "close" },
+		});
+		if (!response.ok) return null;
+		const data = (await response.json()) as Record<string, unknown>;
+		const blackbox = recordOf(nested(data, "crowd", "blackbox", "data"));
+		const signals = recordOf(nested(blackbox, "signals")) ?? {};
+		const hard = (key: string): boolean | null => boolOf(signals[key]);
+		const trueSignals = Object.entries(signals)
+			.filter(([, value]) => value === true)
+			.map(([key]) => key);
+		const radar = recordOf(data.radar) ?? {};
+		const ipapi = recordOf(nested(data, "sources", "ipapi")) ?? {};
+		const ipinfo = recordOf(nested(data, "sources", "ipinfo")) ?? {};
+		const asn = numOf(data.asn) ?? (blackbox ? numOf(nested(blackbox, "asn", "number")) : null);
+		return {
+			at: new Date().toISOString(),
+			ip,
+			countryCode: stringOf(ipapi.countryCode) || stringOf(ipinfo.countryCode),
+			asn,
+			isp: stringOf(ipinfo.org) || stringOf(ipapi.isp),
+			classification: stringOf(radar.category) || stringOf(blackbox?.classification),
+			risk: null,
+			native: "",
+			signals: trueSignals,
+			flags: {
+				proxy: hard("proxy") ?? hard("goodvpn"),
+				vpn: hard("vpnasn"),
+				tor: hard("tor"),
+				abuser:
+					hard("sfs_listed") ??
+					hard("sfs_heavy_listed") ??
+					hard("sfs_toxic") ??
+					hard("ic3_listed") ??
+					hard("spamhaus"),
+				hosting: hard("hosting") ?? hard("cloud"),
+			},
+			suspicious: boolOf(blackbox?.suspicious),
+		};
+	} catch {
+		return null;
+	}
+}
+
+/** Two independent purity sources, fetched in parallel; failures stay local to one source. */
+export async function collectPurity(ip: string, timeoutMs = 12000): Promise<PuritySnapshot> {
+	const at = new Date().toISOString();
+	if (!isIPv4(ip)) return { at, ip, cdnping: null, ip125: null, errors: [`无效 IPv4: ${ip}`] };
+	const [cdnping, ip125] = await Promise.all([collectCdnpingPurity(ip, timeoutMs), collectIp125Purity(ip, timeoutMs)]);
+	const errors: string[] = [];
+	if (!cdnping) errors.push("cdnping 查询失败");
+	if (!ip125) errors.push("ip125 查询失败");
+	return { at, ip, cdnping, ip125, errors };
+}
+
+const HARD_PURITY_FLAGS = ["tor", "proxy", "vpn", "abuser"] as const;
+
+/** Turn third-party signals into gate problems (block) and warnings (display only). */
+export function evaluatePurity(
+	lock: LockSnapshot,
+	snapshot: PuritySnapshot,
+): { problems: string[]; warnings: string[] } {
+	const problems: string[] = [];
+	const warnings: string[] = [];
+	const expectedCC = (lock.traces.chatgpt?.loc ?? lock.traces.cloudflare?.loc ?? "").toUpperCase();
+	for (const [name, source] of [
+		["cdnping", snapshot.cdnping],
+		["ip125", snapshot.ip125],
+	] as const) {
+		if (!source) continue;
+		for (const flag of HARD_PURITY_FLAGS) {
+			if (source.flags[flag] === true) problems.push(`${name}: ${flag}`);
+		}
+		if (source.suspicious === true) problems.push(`${name}: 可疑信号`);
+		if (source.risk !== null && source.risk >= 50) problems.push(`${name}: risk=${source.risk}`);
+		if (expectedCC && source.countryCode && source.countryCode.toUpperCase() !== expectedCC) {
+			problems.push(`${name}: 国家 ${source.countryCode} != ${expectedCC}`);
+		}
+		const hosting = source.flags.hosting === true || /hosting|cloud/i.test(source.classification);
+		if (hosting) warnings.push(`${name}: 机房/云标记 (${source.classification || "hosting"})`);
+		const extra = source.signals.filter(
+			signal => !HARD_PURITY_FLAGS.includes(signal as (typeof HARD_PURITY_FLAGS)[number]),
+		);
+		if (extra.length > 0) warnings.push(`${name}: ${extra.slice(0, 4).join(", ")}`);
+	}
+	warnings.push(...snapshot.errors);
+	return { problems: [...new Set(problems)], warnings: [...new Set(warnings)] };
 }
 
 /**
@@ -523,7 +727,10 @@ export function isFresh(at: string | undefined, ttlMs: number, now = Date.now())
 }
 
 export function gatedProvidersOf(state: GateState): string[] {
-	return state.config?.gatedProviders ?? state.lock?.gatedProviders ?? DEFAULT_GATED_PROVIDERS;
+	if (state.config?.gatedProviders) return state.config.gatedProviders;
+	// Locks created before a new default provider was added keep their old
+	// snapshot; merge the current defaults so the gate covers today's providers.
+	return [...new Set([...(state.lock?.gatedProviders ?? []), ...DEFAULT_GATED_PROVIDERS])];
 }
 
 export function hostsForProvider(provider: string, state: GateState): HostKey[] {
