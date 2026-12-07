@@ -9,6 +9,7 @@
  */
 import { computed, effect, type JSXNode, type Reactive, read, untrack } from "@oh-my-pi/pi-tui";
 import { lexMarkdown, type Tokens } from "@oh-my-pi/pi-tui/text/markdown/lexer";
+import { latexToUnicode } from "@oh-my-pi/pi-tui/text/latex";
 import { buildChart, planChart } from "../../../auto-graph/chart-plan";
 import { analyzeTable } from "../../../auto-graph/table-data";
 import { renderChartSvg } from "../../../auto-graph/chart-svg";
@@ -24,13 +25,22 @@ export type ChartTerm = {
 	readonly inline: boolean;
 };
 
+/** Chart labels are plain SVG text: convert inline math to Unicode instead of leaving `$...$`. */
+function chartCellText(cell: Tokens.TableCell): string {
+	const tokens = cell.tokens;
+	if (!tokens?.length) return cell.text;
+	return tokens
+		.map(token => (token.type === "math" ? latexToUnicode((token as unknown as { text: string }).text) : token.raw))
+		.join("");
+}
+
 /** The chart SVG of the first table in `markdown`, or undefined when it has none worth drawing. */
 export function tableChartSvg(markdown: string): string | undefined {
 	const table = lexMarkdown(markdown).find((token): token is Tokens.Table => token.type === "table");
 	if (!table) return undefined;
 	const analysis = analyzeTable(
-		table.header.map(cell => cell.text),
-		table.rows.map(row => row.map(cell => cell.text)),
+		table.header.map(cell => chartCellText(cell)),
+		table.rows.map(row => row.map(cell => chartCellText(cell))),
 	);
 	const plan = planChart(analysis);
 	const spec = plan ? buildChart(analysis, plan) : undefined;
