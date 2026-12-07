@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Analysis } from "lmfpd-sdk";
-import { shapeFingerprintReport } from "../src/stats/fingerprint-report";
+import { type FingerprintObservation, shapeFingerprintReport } from "../src/stats/fingerprint-report";
 
 function analysis(overrides: Partial<Analysis> = {}): Analysis {
 	return {
@@ -114,7 +114,7 @@ describe("shapeFingerprintReport", () => {
 	});
 
 	test("scores a round when a middle challenge left a hole and keeps the refusal", () => {
-		const observations: Parameters<typeof shapeFingerprintReport>[0]["observations"] = [];
+		const observations: FingerprintObservation[] = [];
 		observations[0] = {
 			index: 0,
 			id: "en",

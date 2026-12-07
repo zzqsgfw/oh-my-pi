@@ -758,7 +758,7 @@ export class SessionStatusLine implements StatusLineModel {
 					? "ultrafast"
 					: "priority"
 				: undefined;
-		const speed = modelHasServiceTier(model)
+		const speed = model && modelHasServiceTier(model)
 			? serviceTierSpeed(session.effectiveServiceTier(model))
 			: undefined;
 		const accountEmail = model?.provider
