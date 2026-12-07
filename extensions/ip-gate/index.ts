@@ -14,12 +14,14 @@ import {
 	appendGateLog,
 	collectDns,
 	collectFullCheck,
+	collectPurity,
 	collectRisk,
 	collectTrace,
 	compareDns,
 	compareRisk,
 	compareTraces,
 	DEFAULT_GATED_PROVIDERS,
+	evaluatePurity,
 	type FullCheck,
 	type GateState,
 	gatedProvidersOf,
@@ -44,9 +46,11 @@ const STATUS_REFRESH_MS = 15_000;
 const HEARTBEAT_STALE_MS = 180_000;
 const RISK_EVERY_MS = 10 * 60_000;
 const DNS_EVERY_MS = 15 * 60_000;
+const PURITY_EVERY_MS = 15 * 60_000;
 const SLOW_POISON_TTL_MS = 30 * 60_000;
 const RISK_POISON_TTL_MS = 2 * 60 * 60_000;
 const DNS_POISON_TTL_MS = 60 * 60_000;
+const PURITY_POISON_TTL_MS = 30 * 60_000;
 const VIOLATION_BADGE_MS = 10 * 60_000;
 
 let monitorStarted = false;
@@ -107,6 +111,7 @@ function statusForState(state: GateState | null): string | undefined {
 	if (!state.lock) return "IP? 未锁定";
 	if (state.lastViolation && isFresh(state.lastViolation.at, VIOLATION_BADGE_MS)) return "IP✗ 已拦截";
 	const hostKeys = Object.keys(state.lock.traces) as HostKey[];
+	const purityBad = Boolean(state.purity?.problems.length && isFresh(state.purity.at, PURITY_POISON_TTL_MS));
 	const dnsBad = state.slow?.dns?.status === "mismatch" && isFresh(state.slow.dns.at, DNS_POISON_TTL_MS);
 	const hostBad = hostKeys.some(host => {
 		const slow = state.slow?.hosts?.[host];
@@ -115,7 +120,7 @@ function statusForState(state: GateState | null): string | undefined {
 			(slow?.riskProblems?.length && isFresh(slow.riskAt, RISK_POISON_TTL_MS))
 		);
 	});
-	if (dnsBad || hostBad) return "IP✗ 指标变化";
+	if (purityBad || dnsBad || hostBad) return "IP✗ 指标变化";
 	const ip = state.lock.traces.chatgpt?.ip ?? state.lock.traces.cloudflare?.ip ?? "?";
 	return `IP✓ ${ip}`;
 }
@@ -155,6 +160,30 @@ function formatDns(check: FullCheck): string {
 	return `DNS: ${dns.resolvers.length} 个解析器（${isps}${leak}）`;
 }
 
+function formatPurity(state: GateState): string {
+	const purity = state.purity;
+	if (!purity) return "纯度: 尚未检查";
+	const lines = [`纯度: ${purity.status} ${purity.at}`];
+	for (const [name, source] of [
+		["cdnping", purity.snapshot.cdnping],
+		["ip125", purity.snapshot.ip125],
+	] as const) {
+		if (!source) {
+			lines.push(`  ${name}: 获取失败`);
+			continue;
+		}
+		const flags = Object.entries(source.flags)
+			.filter(([, value]) => value === true)
+			.map(([key]) => key);
+		lines.push(
+			`  ${name}: ${source.countryCode || "?"} ${source.classification || "-"} risk=${source.risk ?? "?"}${flags.length ? ` [${flags.join(",")}]` : ""}`,
+		);
+	}
+	if (purity.problems.length > 0) lines.push(...purity.problems.map(item => `  ✗ ${item}`));
+	if (purity.warnings.length > 0) lines.push(...purity.warnings.map(item => `  ! ${item}`));
+	return lines.join("\n");
+}
+
 function formatCheck(check: FullCheck, problems: string[], warnings: string[]): string {
 	const lines = [`IP Gate 检查 ${check.at}`, "出口 trace:"];
 	for (const host of Object.keys(TRACE_HOSTS) as HostKey[]) lines.push(formatTrace(host, check.traces[host]));
@@ -180,7 +209,7 @@ function formatLockSummary(state: GateState): string {
 	} else {
 		lines.push("DNS: 未记录");
 	}
-	lines.push(`门控 provider: ${lock.gatedProviders.join(", ")}`);
+	lines.push(`门控 provider: ${gatedProvidersOf(state).join(", ")}`);
 	return lines.join("\n");
 }
 
@@ -208,6 +237,7 @@ function formatStatus(state: GateState | null): string {
 			`最近拦截: ${state.lastViolation.at} ${state.lastViolation.provider} — ${state.lastViolation.problems.join("；")}`,
 		);
 	}
+	lines.push(formatPurity(state));
 	lines.push(`状态文件: ${gateStatePath(getAgentDir())}`);
 	return lines.join("\n");
 }
@@ -285,14 +315,36 @@ async function monitorTick(): Promise<void> {
 				(!state.slow?.hosts?.[host]?.riskAt || now - Date.parse(state.slow.hosts[host]!.riskAt!) > RISK_EVERY_MS),
 		);
 		const dnsPromise = needDns ? collectDns() : Promise.resolve(undefined);
+		const needPurity = !state.purity || now - Date.parse(state.purity.at) > PURITY_EVERY_MS;
+		const purityIp = traces.cloudflare?.ip ?? traces.chatgpt?.ip;
+		const purityPromise = needPurity && purityIp ? collectPurity(purityIp) : Promise.resolve(undefined);
 		const riskPromises = riskHosts.map(
 			async host => [host, traces[host]?.ip ? await collectRisk(traces[host]!.ip!) : null] as const,
 		);
-		const [dns, ...riskResults] = await Promise.all([dnsPromise, ...riskPromises]);
+		const [dns, purity, ...riskResults] = await Promise.all([dnsPromise, purityPromise, ...riskPromises]);
 		const riskMap = new Map(
 			riskResults.filter(([, risk]) => risk !== null).map(([host, risk]) => [host, risk as RiskSnapshot]),
 		);
 		const at = new Date().toISOString();
+		const traceProblems = hosts.flatMap(host => compareTraces(lock, [host], traces));
+		const slowProblems = [...traceProblems];
+		if (needDns && dns) {
+			const egressCC = traces.cloudflare?.loc ?? lock.traces.cloudflare?.loc ?? "";
+			slowProblems.push(...compareDns(lock.dns, dns, egressCC));
+		}
+		const priorSlowBad = Boolean(
+			state.slow &&
+			(Object.values(state.slow.hosts ?? {}).some(host => host.problems.length > 0) ||
+				(state.slow.dns?.problems.length ?? 0) > 0),
+		);
+		const purityEval = purity ? evaluatePurity(lock, purity) : undefined;
+		const purityStatus = purityEval
+			? purityEval.problems.length > 0
+				? "mismatch"
+				: purityEval.warnings.length > 0
+					? "warning"
+					: "ok"
+			: undefined;
 		await updateGateState(agentDir, latest => {
 			latest.monitor = { pid: process.pid, heartbeatAt: Date.now() };
 			if (!latest.lock || latest.lock.lockedAt !== lock.lockedAt) return;
@@ -322,7 +374,34 @@ async function monitorTick(): Promise<void> {
 				slow.dns = { at, status: dnsProblems.length > 0 ? "mismatch" : "ok", problems: dnsProblems, snapshot: dns };
 			}
 			latest.slow = slow;
+			if (purity && purityEval && purityStatus) {
+				latest.purity = {
+					at: purity.at,
+					status: purityStatus,
+					problems: purityEval.problems,
+					warnings: purityEval.warnings,
+					snapshot: purity,
+				};
+			}
 		});
+		if (slowProblems.length > 0 && !priorSlowBad) {
+			const reason = slowProblems.join("；");
+			await appendGateLog(agentDir, `SLOW ${reason}`);
+			try {
+				monitorCtx?.ui.notify(`IP Gate 出口告警：${reason}`, "error");
+			} catch {
+				// A closed surface must not stop the monitor.
+			}
+		}
+		if (purityEval && purityEval.problems.length > 0 && state.purity?.status !== "mismatch") {
+			const reason = purityEval.problems.join("；");
+			await appendGateLog(agentDir, `PURITY ${reason}`);
+			try {
+				monitorCtx?.ui.notify(`IP Gate 纯度告警：${reason}`, "error");
+			} catch {
+				// A closed surface must not stop the monitor.
+			}
+		}
 	} finally {
 		monitorBusy = false;
 	}
@@ -375,6 +454,9 @@ export default function ipGateExtension(pi: ExtensionAPI): void {
 			const slowDns = state.slow?.dns;
 			if (slowDns?.status === "mismatch" && isFresh(slowDns.at, DNS_POISON_TTL_MS)) {
 				problems.push(...slowDns.problems.map(item => `[DNS] ${item}`));
+			}
+			if (state.purity?.problems.length && isFresh(state.purity.at, PURITY_POISON_TTL_MS)) {
+				problems.push(...state.purity.problems.map(item => `[纯度] ${item}`));
 			}
 			const current = await checkHostsStrict(hosts);
 			problems.push(...compareTraces(state.lock, hosts, current));
