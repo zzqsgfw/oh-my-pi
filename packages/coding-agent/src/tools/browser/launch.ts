@@ -786,6 +786,15 @@ export function buildHeadlessLaunchArgs(
 	const proxy = process.env.PUPPETEER_PROXY;
 	if (proxy) {
 		launchArgs.push(`--proxy-server=${proxy}`);
+		// Keep every host name, DNS prefetch, QUIC attempt, and WebRTC candidate on the
+		// proxy path. The proxy container owns the resolver; resolving here would leak the
+		// host's DNS configuration (and its egress) outside the container.
+		launchArgs.push(
+			"--disable-quic",
+			"--dns-prefetch-disable",
+			"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+			"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1",
+		);
 		// Chrome (since v72) bypasses proxies for localhost by default. When PUPPETEER_PROXY_BYPASS_LOOPBACK
 		// is true, add <-loopback> so traffic to localhost reaches the proxy (e.g. for mitmdump/auth capture).
 		const bypassLoopback = process.env.PUPPETEER_PROXY_BYPASS_LOOPBACK?.toLowerCase();

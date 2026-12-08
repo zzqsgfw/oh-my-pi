@@ -105,6 +105,26 @@ describe("browser open options CDP helpers", () => {
 		}
 	});
 
+	it("keeps DNS, QUIC, and WebRTC on the proxy path when a proxy is configured", () => {
+		const previous = process.env.PUPPETEER_PROXY;
+		process.env.PUPPETEER_PROXY = "http://127.0.0.1:3128";
+		try {
+			const args = buildHeadlessLaunchArgs({ width: 800, height: 600 });
+			expect(args).toEqual(
+				expect.arrayContaining([
+					"--proxy-server=http://127.0.0.1:3128",
+					"--disable-quic",
+					"--dns-prefetch-disable",
+					"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+					"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1",
+				]),
+			);
+		} finally {
+			if (previous === undefined) delete process.env.PUPPETEER_PROXY;
+			else process.env.PUPPETEER_PROXY = previous;
+		}
+	});
+
 	it("rejects insecure and a downloads folder on the relay before opening a tab", async () => {
 		// No relay listens here, so an option refused only after connecting fails differently, and no test reaches a real one.
 		const port = await findFreeCdpPort();
