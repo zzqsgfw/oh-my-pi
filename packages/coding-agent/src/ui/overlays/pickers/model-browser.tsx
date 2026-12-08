@@ -17,23 +17,20 @@ import { For, type JSXNode } from "@oh-my-pi/pi-tui";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import {
-	formatCostDetail,
 	heldRoles,
 	isFreeModel,
 	type ModelBrowserItem,
 	nextCreditRateNote,
-	previewPrice,
 	type RoleAssignment,
 	roleChipLabel,
 } from "../../../modes/view-model/overlays/model-browser";
 import { getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
 import "../../styles/pickers/model-browser";
 import type { ModelBrowserTerm } from "../../styles/pickers/model-browser";
+import { formatAaCostPerTask } from "../../../config/aa-metrics";
 import { applyEdit } from "../panels/common";
 import {
 	flatDescription,
-	formatTps,
-	formatTtft,
 	glyph,
 	intelligenceOf,
 	isSeparator,
@@ -225,7 +222,7 @@ export function modelPreview(
 		const facts: { k: TspText; v: TspText }[] = [];
 		if (ctx > 0) facts.push({ k: "ctx", v: tokenCount(ctx) });
 		if (out > 0) facts.push({ k: "out", v: tokenCount(out) });
-		facts.push({ k: "price", v: free ? "free" : formatCostDetail(model) });
+		facts.push({ k: "cost/task", v: formatAaCostPerTask(model) || (free ? "free" : "–") });
 		const credits = nextCreditRateNote(model);
 		if (credits) facts.push({ k: "then", v: credits });
 		facts.push({ k: "reasoning", v: model.reasoning ? "yes" : "no" });
@@ -249,15 +246,6 @@ export function modelPreview(
 	if (model.isRecommended) badges.push(<badge text="recommended" tone="success" />);
 	if (model.reasoning) badges.push(<badge text="reasoning" />);
 	if (model.input.includes("image")) badges.push(<badge text="vision" />);
-	const measured = browser.measured(item);
-	const speed: string[] = [];
-	if (measured) {
-		speed.push(`${formatTps(measured.perf.tps).replace("t/s", " t/s")}${measured.tier ? ` ${measured.tier}` : ""}`);
-		if (measured.perf.ttftMs !== null) speed.push(`${formatTtft(measured.perf.ttftMs).replace("s", " s")} TTFT`);
-		speed.push(`${measured.perf.samples} ${measured.perf.samples === 1 ? "sample" : "samples"}`);
-	} else if (model.tps != null && Number.isFinite(model.tps) && model.tps > 0) {
-		speed.push(`~${formatTps(model.tps).replace("t/s", " t/s")} (catalog)`);
-	}
 	const facts: { k: TspText; v: TspText }[] = [];
 	const fact = (k: string, v: string | undefined): void => {
 		if (v) facts.push({ k: [{ s: "muted", t: k }], v: [{ s: "mono", t: v }] });
@@ -278,8 +266,7 @@ export function modelPreview(
 		});
 	}
 	fact("Max output", out > 0 ? out.toLocaleString("en-US") : undefined);
-	fact("Price", free ? "free" : `${previewPrice(model)} per M`);
-	fact("Speed", speed.length > 0 ? speed.join(" · ") : undefined);
+	fact("Cost/task", formatAaCostPerTask(model) || (free ? "free" : undefined));
 	fact("Intelligence", intelligenceOf(model) === undefined ? undefined : String(intelligenceOf(model)));
 	fact("Input", model.input.join(" · "));
 	fact("Reasoning", model.reasoning ? "yes" : "no");

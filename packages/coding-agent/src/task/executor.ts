@@ -193,6 +193,8 @@ import {
 import { type AutoPrewalkDecision, classifyAutoPrewalk } from "../auto-prewalk/classifier";
 import { type JudgmentUsage, journalJudgmentUsage, type NativeJudgmentDeps } from "../judgment";
 import { cfgDisabledProviders } from "../config/model-settings";
+import { harnessPrivacySettings } from "../privacy-settings";
+import { displayHarnessCwd, displayHarnessPath } from "../utils/harness-privacy";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { getRetryFallbackRole, installRetryFallbackRole } from "../session/retry-fallback-chains";
 import {
@@ -4746,6 +4748,12 @@ function buildSubagentSessionOptions(
 	launch?: SubagentLaunchInputs,
 ): CreateAgentSessionOptions {
 	const inputs = spec.prompt;
+	const privacy = harnessPrivacySettings(settings);
+	const displayCwd = displayHarnessCwd(inputs.cwd, privacy);
+	const displayWorktree = inputs.worktree ? displayHarnessPath(inputs.worktree, privacy) : "";
+	const displayPlanReferencePath = inputs.planReferencePath
+		? displayHarnessPath(inputs.planReferencePath, privacy, { cwd: inputs.cwd })
+		: "";
 	// MCP proxies are minted per build, not captured in the spec: a kept-alive
 	// subagent revived after `/mcp reload` must see the manager's current tools.
 	const mcpTools = mcpFollower?.proxyTools() ?? [];
@@ -4779,9 +4787,9 @@ function buildSubagentSessionOptions(
 				agent: inputs.agentSystemPrompt,
 				context: inputs.context,
 				planReference: inputs.planReference,
-				planReferencePath: inputs.planReferencePath,
-				worktree: inputs.worktree,
-				cwd: inputs.cwd,
+				planReferencePath: displayPlanReferencePath,
+				worktree: displayWorktree,
+				cwd: displayCwd,
 				structured: inputs.structured,
 				outputSchema: inputs.outputSchema,
 				outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,

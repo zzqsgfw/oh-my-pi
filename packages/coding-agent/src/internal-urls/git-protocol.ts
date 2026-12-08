@@ -16,6 +16,8 @@ import type { VcsCommitDetails, VcsDiffOptions, VcsGitRepo, VcsHeadState, VcsNum
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import gitDoc from "../prompts/internal-urls/git.md" with { type: "text" };
 import { resolveCwd } from "./forge-diff";
+import { harnessPrivacySettings } from "../privacy-settings";
+import { displayHarnessCwd, type HarnessPrivacy } from "../utils/harness-privacy";
 import type {
 	InternalResource,
 	InternalUrl,
@@ -219,13 +221,15 @@ function extractPatchSection(showText: string): string {
 	return showText.slice(idx + 1);
 }
 
-function formatCommitMetadata(details: VcsCommitDetails): string[] {
-	const lines: string[] = [
-		`- Commit: \`${details.sha}\``,
-		`- Author: ${details.author.name} <${details.author.email}>`,
-	];
-	if (details.author.date) {
-		lines.push(`- Date: ${details.author.date}`);
+function formatCommitMetadata(details: VcsCommitDetails, privacy: HarnessPrivacy): string[] {
+	const lines: string[] = [`- Commit: \`${details.sha}\``];
+	// Author name/email come from the repository's git config, and the author date carries the
+	// contributor's UTC offset; both are host identity rather than source content.
+	if (!privacy.enabled) {
+		lines.push(`- Author: ${details.author.name} <${details.author.email}>`);
+		if (details.author.date) {
+			lines.push(`- Date: ${details.author.date}`);
+		}
 	}
 	if (details.parents.length > 0) {
 		lines.push(`- Parents: ${details.parents.map(parent => `\`${shortSha(parent)}\``).join(", ")}`);
@@ -312,6 +316,7 @@ async function resolveCommit(
 	rev: string,
 	url: InternalUrl,
 	signal: AbortSignal | undefined,
+	privacy: HarnessPrivacy,
 ): Promise<InternalResource> {
 	let details: VcsCommitDetails;
 	try {
@@ -331,7 +336,7 @@ async function resolveCommit(
 	const heading = subject
 		? `# Commit \`${shortSha(details.sha)}\`: ${subject}`
 		: `# Commit \`${shortSha(details.sha)}\``;
-	const lines: string[] = [heading, "", ...formatCommitMetadata(details)];
+	const lines: string[] = [heading, "", ...formatCommitMetadata(details, privacy)];
 
 	const statLines = formatNumstat(stats);
 	if (statLines.length > 0) {
@@ -432,6 +437,7 @@ async function resolveBranch(
 	name: string,
 	url: InternalUrl,
 	signal: AbortSignal | undefined,
+	privacy: HarnessPrivacy,
 ): Promise<InternalResource> {
 	const resolved =
 		(await repo.resolveRef(`refs/heads/${name}`, signal).catch(() => null)) ??
@@ -458,7 +464,7 @@ async function resolveBranch(
 		lines.push(`- Compared to \`${baseRef.label}\`: ${aheadList.length} ahead, ${behindList.length} behind`);
 	}
 
-	lines.push("", "## Tip Commit", ...formatCommitMetadata(details));
+	lines.push("", "## Tip Commit", ...formatCommitMetadata(details, privacy));
 
 	const commitLines: string[] = [];
 	if (head.commit && head.commit === resolved) {
@@ -499,6 +505,7 @@ async function resolveTag(
 	name: string,
 	url: InternalUrl,
 	signal: AbortSignal | undefined,
+	privacy: HarnessPrivacy,
 ): Promise<InternalResource> {
 	const resolved =
 		(await repo.resolveRef(`refs/tags/${name}`, signal).catch(() => null)) ??
@@ -526,7 +533,7 @@ async function resolveTag(
 	lines.push(
 		"",
 		"## Target Commit",
-		...formatCommitMetadata(details),
+		...formatCommitMetadata(details, privacy),
 		"",
 		`Full diff: \`git://commit/${details.sha}\``,
 	);
@@ -548,9 +555,10 @@ export class GitProtocolHandler implements ProtocolHandler {
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		const parsed = parseGitUrl(url);
 		const cwd = resolveCwd(context);
+		const privacy = harnessPrivacySettings(context?.settings);
 		const repo = vcs.git(cwd);
 		if (!repo) {
-			throw new Error(`git:// requires a git repository (not found from '${cwd}')`);
+			throw new Error(`git:// requires a git repository (not found from '${displayHarnessCwd(cwd, privacy)}')`);
 		}
 		const signal = context?.signal;
 		switch (parsed.kind) {
@@ -558,11 +566,11 @@ export class GitProtocolHandler implements ProtocolHandler {
 				return resolveOverview(repo, url, signal);
 			case "commit":
 			case "rev":
-				return resolveCommit(repo, parsed.rev, url, signal);
+				return resolveCommit(repo, parsed.rev, url, signal, privacy);
 			case "branch":
-				return resolveBranch(repo, parsed.name, url, signal);
+				return resolveBranch(repo, parsed.name, url, signal, privacy);
 			case "tag":
-				return resolveTag(repo, parsed.name, url, signal);
+				return resolveTag(repo, parsed.name, url, signal, privacy);
 			case "diff":
 				return resolveDiff(repo, parsed.mode, parsed.base, url, signal);
 		}

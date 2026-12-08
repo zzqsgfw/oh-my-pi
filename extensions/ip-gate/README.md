@@ -1,6 +1,6 @@
 # /ip-gate — 出口 IP 门控
 
-锁定一次「可用出口」，之后每次请求 `openai-codex` / `openai` / `anthropic` 前自检；对不上或自检失败就**结束当前对话**（请求不发、进程不杀、会话可继续用）。
+锁定一次「可用出口」，之后每次请求 `openai-codex` / `openai` / `anthropic` / `antigravity-cli` 前自检；对不上或自检失败就**结束当前对话**（请求不发、进程不杀、会话可继续用）。
 
 ## 用法
 
@@ -33,14 +33,17 @@
 - `ip.net.coffee/api/iprisk/<ip>`：trust_score、ASN、ISP、机房/VPN/代理/Tor/滥用标记
 - ip.net.coffee 的 DNS 泄露检测：解析器列表、ISP、是否出现中国大陆解析器
 - `api.openai.com` 可达性
+- 第三方纯度 API：`cdnping.org/api/ip/<ip>` 与 `ip125.com/api/analysis?ip=<ip>`（慢循环每 15 分钟一次；只把 tor/proxy/vpn/滥用/可疑信号/risk≥50/国家不符作为硬拦截，机房/云标记只警告）
 
 锁定时会拒绝：受限地区（CN/HK/MO/RU/KP/IR/SY/CU/BY/VE）、滥用记录、Tor、trust_score < 50、DNS 泄露。VPN/代理/机房 IP 只警告。
+
+纯度 API 的 `HOSTING_CLOUD_CONTENT`、`hosting` 信号只写入状态/日志，不拦截；IP125 会把 SingTel 商业宽带标成云类，直接拿它当硬门控会误杀。
 
 ## 拦截规则
 
 - **每个**被门控的模型请求前，实时抓 trace 与锁定值比对（并发请求共享一次探测）。IP、地区、warp/gateway 任一不同 → 拦截。
 - 每次探测都带唯一参数并 `Connection: close`，且强制执行前先做一次冲洗探测：Bun 会复用 HTTPS 代理隧道，Clash 切节点后不这样做会一直看到旧节点的 IP（容器实测）。
-- 慢循环（单一 leader 会话，60s 一轮）在后台刷新 trace、每 10 分钟刷 risk、每 15 分钟刷 DNS；risk/DNS 与锁定值不符时，后续请求直接拦截。
+- 慢循环（单一 leader 会话，60s 一轮）在后台刷新 trace、每 10 分钟刷 risk、每 15 分钟刷 DNS、每 15 分钟刷纯度 API；risk/DNS/纯度硬信号与锁定值不符时，后续请求直接拦截，并在状态栏、`/ip-gate status`、`gate.log` 与 stats 的 Network 页显示。
 - 自检本身失败（trace 超时等）→ 同样拦截，fail-closed。
 - 拦截时抛出一个终止性 provider 错误：当前 turn 结束并在对话里显示原因，**不调用 `ctx.abort()`、不杀进程**，避免 `omp --resume`。
 
@@ -53,7 +56,7 @@
 ## 文件
 
 - `index.ts` — 扩展：命令、请求前拦截、慢循环、状态栏
-- `gate-core.ts` — 指标采集、锁定校验、比对、状态文件
+- `gate-core.ts` — 指标采集、锁定校验、比对、纯度探测、状态文件
 - 状态/日志：`~/.omp/agent/ip-gate/state.json`、`gate.log`；可用 `PI_IP_GATE_DIR` 覆盖目录（测试用）
 
 宿主侧新增了 `before_provider_request` 的拒绝返回值：扩展返回 `blockProviderRequest(reason)`，`ExtensionRunner` 在请求发出前抛错（普通 handler 抛错会被吞掉，不能用来拦截）。

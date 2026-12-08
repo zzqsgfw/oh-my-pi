@@ -37,6 +37,7 @@ import {
 	type StatsFingerprintProvider,
 } from "./fingerprint";
 import { getGainDashboardStats } from "./gain-aggregator";
+import { readGateView } from "./ip-gate-view";
 import { netCoffeeResponse } from "./net-coffee";
 import { statsLive } from "./live";
 import {
@@ -235,6 +236,11 @@ export async function handleApi(req: Request): Promise<Response> {
 
 	if (path === "/api/status") {
 		return Response.json(statsLive().status());
+	}
+
+	if (path === "/api/ip-gate") {
+		const view = await readGateView();
+		return Response.json(view ?? { unavailable: true });
 	}
 
 	if (path === "/api/stats") {

@@ -116,7 +116,7 @@ export const DISABLE_AUTOMATION_CONTROLLED_ARG = "--disable-blink-features=Autom
 export const RENDERER_PRIORITY_ARGS: readonly string[] =
 	process.platform === "darwin" ? ["--disable-features=MacAllowBackgroundingRenderProcesses"] : [];
 
-const STEALTH_ACCEPT_LANGUAGE = "en-US,en";
+const STEALTH_ACCEPT_LANGUAGE = "en-SG,en";
 
 const USER_AGENT_TARGET_TIMEOUT_MS = 5_000;
 // Dedicated workers inherit their page's override; shared and service workers are targets of their own.
@@ -771,6 +771,9 @@ export function buildHeadlessLaunchArgs(
 		"--hide-scrollbars",
 		// Chromium 157 removed `WebMCPTesting`, which used to imply `WebMCP`.
 		"--enable-features=WebMCP,WebMCPTesting,DevToolsWebMCPSupport",
+		"--webrtc-ip-handling-policy=disable_non_proxied_udp",
+		"--lang=en-SG",
+		"--accept-lang=en-SG,en",
 		`--window-size=${window.width},${window.height}`,
 		...RENDERER_PRIORITY_ARGS,
 	];
@@ -785,6 +788,15 @@ export function buildHeadlessLaunchArgs(
 	const proxy = process.env.PUPPETEER_PROXY;
 	if (proxy) {
 		launchArgs.push(`--proxy-server=${proxy}`);
+		// Keep every host name, DNS prefetch, QUIC attempt, and WebRTC candidate on the
+		// proxy path. The proxy container owns the resolver; resolving here would leak the
+		// host's DNS configuration (and its egress) outside the container.
+		launchArgs.push(
+			"--disable-quic",
+			"--dns-prefetch-disable",
+			"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+			"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1",
+		);
 		// Chrome (since v72) bypasses proxies for localhost by default. When PUPPETEER_PROXY_BYPASS_LOOPBACK
 		// is true, add <-loopback> so traffic to localhost reaches the proxy (e.g. for mitmdump/auth capture).
 		const bypassLoopback = process.env.PUPPETEER_PROXY_BYPASS_LOOPBACK?.toLowerCase();

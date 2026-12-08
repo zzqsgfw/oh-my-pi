@@ -542,6 +542,18 @@ describe("ProcessTerminalInput terminal quirks", () => {
 		expect(h.input.rearmsPaste).toBe(false);
 	});
 
+	it("drops stray OSC 10/11/12 replies and their cooked-mode echo", async () => {
+		const h = await started();
+		h.feed("\x1b]11;rgb:3030/0a0a/2424\x07", "c0c/2a2a]11;rgb:3030/0a0a/2424", "\x1b]10;rgb:ffff/ffff/ffff\x1b\\");
+		expect(h.ids()).toEqual([]);
+	});
+
+	it("drops a bare rgb payload and neighboring reply residue", async () => {
+		const h = await started();
+		h.feed("rgb:3838/0c0c/2a2a];rgb:3838/0c0c/2a2a0;1c;6800;1c];rgb:3838/0c0c/2a2a");
+		expect(h.ids()).toEqual([]);
+	});
+
 	it("re-asserts bracketed paste once the terminal confirms it, outside multiplexers too", async () => {
 		const h = await started();
 		expect(h.input.rearmsPaste).toBe(false);
