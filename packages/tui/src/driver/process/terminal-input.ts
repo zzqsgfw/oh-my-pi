@@ -115,10 +115,17 @@ const nativeConsoleMode: ConsoleMode = {
 
 const DA1 = "\x1b[c";
 /** A terminal's OSC 10/11/12 reply, including the partial forms an echoed reply leaves behind. */
-const STRAY_COLOR_REPLY = /(?:\x1b)?\]1[012];rgb:[0-9a-f]{1,4}(?:\/[0-9a-f]{1,4}){2}(?:\x07|\x1b\\)?/i;
-/** The same reply with ESC already stripped by the PTY; keep a preceding rgb fragment too. */
-const PLAIN_COLOR_REPLY =
-	/(?:[0-9a-f]{1,4}\/){0,2}[0-9a-f]{1,4}\]1[012];rgb:[0-9a-f]{1,4}(?:\/[0-9a-f]{1,4}){2}(?:\x07|\x1b\\)?/gi;
+const COLOR_REPLY_PAYLOAD = "rgb:[0-9a-f]{1,4}(?:\\/[0-9a-f]{1,4}){2}";
+const STRAY_COLOR_REPLY = new RegExp(`(?:\\x1b)?\\]1[012];${COLOR_REPLY_PAYLOAD}(?:\\x07|\\x1b\\\\)?`, "i");
+/**
+ * The same reply with ESC already stripped by the PTY. A split reply can leave
+ * the bare rgb payload plus neighboring OSC/DA1 residue; drop the whole run so
+ * it cannot become keystrokes.
+ */
+const PLAIN_COLOR_REPLY = new RegExp(
+	`(?:\\x1b\\])?(?:[0-9a-f]{1,4}[\\/;\\[\\]]*)*${COLOR_REPLY_PAYLOAD}[0-9a-f\\/;\\[\\]]*(?:\\x07|\\x1b\\\\)?`,
+	"gi",
+);
 /** Bound a shutdown drain even on a silent terminal. After the barrier, wait out one quiet input window. */
 const DRAIN_MAX_MS = 1000;
 const DRAIN_IDLE_MS = 50;
@@ -716,8 +723,14 @@ export class ProcessTerminalInput implements TerminalInput {
 		else if (this.#rearmPaste && !this.#decoder.inPaste) this.#port.write("\x1b[?2004h");
 		// A prompt or a split probe can leave the terminal's OSC 10/11/12
 		// reply in cooked-mode echo, with its ESC already consumed. Strip the
-		// plain fragment before it becomes keystrokes.
+		// plain fragment before it becomes keystrokes. Complete escape
+		// sequences still belong to the decoder: filtering them here would
+		// hide the reply from the capability probe.
 		const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+		if (text.includes("\x1b")) {
+			this.#decoder.process(chunk);
+			return;
+		}
 		const filtered = text.replace(PLAIN_COLOR_REPLY, "");
 		this.#decoder.process(filtered === text ? chunk : filtered);
 	};
