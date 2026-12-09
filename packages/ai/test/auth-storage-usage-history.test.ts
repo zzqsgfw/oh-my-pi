@@ -38,17 +38,17 @@ describe("SqliteAuthCredentialStore usage history", () => {
 		store.close();
 	});
 
-	it("downsamples to one row per hour per series: same-bucket snapshots overwrite in place", () => {
+	it("downsamples to one row per five minutes per series: only a same-bucket sample overwrites", () => {
 		store.recordUsageSnapshots([entry({ recordedAt: T0, usedFraction: 0.1 })]);
-		store.recordUsageSnapshots([entry({ recordedAt: T0 + 10 * 60_000, usedFraction: 0.5, status: "warning" })]);
+		store.recordUsageSnapshots([entry({ recordedAt: T0 + 60_000, usedFraction: 0.5, status: "warning" })]);
 
 		const sameBucket = store.listUsageHistory();
 		expect(sameBucket).toHaveLength(1);
-		expect(sameBucket[0]?.recordedAt).toBe(T0 + 10 * 60_000);
+		expect(sameBucket[0]?.recordedAt).toBe(T0 + 60_000);
 		expect(sameBucket[0]?.usedFraction).toBe(0.5);
 		expect(sameBucket[0]?.status).toBe("warning");
 
-		store.recordUsageSnapshots([entry({ recordedAt: T0 + HOUR + 60_000, usedFraction: 0.7 })]);
+		store.recordUsageSnapshots([entry({ recordedAt: T0 + 5 * 60_000, usedFraction: 0.7 })]);
 		const nextBucket = store.listUsageHistory();
 		expect(nextBucket).toHaveLength(2);
 		expect(nextBucket.map(row => row.usedFraction)).toEqual([0.5, 0.7]);
