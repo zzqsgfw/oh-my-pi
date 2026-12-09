@@ -84,12 +84,13 @@ interface OpenedSealedRow {
 export const USAGE_REPORT_TTL_MS = 5 * 60_000;
 
 /**
- * Downsample usage history to at most one row per hour per account window: a
- * snapshot landing in the same hour bucket as the series' latest row
- * overwrites it in place. That bound makes further retention pruning
- * unnecessary — 1 row/hour is ~9k rows per account window per year.
+ * Keep quota history at usage-report resolution: at most one row per five
+ * minutes per account window. The old hourly bucket overwrote every 5-minute
+ * status-line sample in the same hour, so a live 57% → 99% climb collapsed to
+ * two endpoints. This is ~105k rows per account window per year; prune by age
+ * if a long-lived store needs a tighter bound.
  */
-const USAGE_HISTORY_BUCKET_MS = 60 * 60_000;
+const USAGE_HISTORY_BUCKET_MS = 5 * 60_000;
 
 /**
  * Merge client observed-usage flushes into at most one row per 5 minutes per
