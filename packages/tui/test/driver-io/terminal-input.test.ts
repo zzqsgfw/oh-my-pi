@@ -554,6 +554,18 @@ describe("ProcessTerminalInput terminal quirks", () => {
 		expect(h.ids()).toEqual([]);
 	});
 
+	it("drops a color payload whose leading r was split away", async () => {
+		const h = await started();
+		h.feed("gb:3030/0a0a/2424");
+		expect(h.ids()).toEqual([]);
+	});
+
+	it("drops a color payload split across reads", async () => {
+		const h = await started();
+		h.feed("];gb:3030/0a0a/", "2424");
+		expect(h.ids()).toEqual([]);
+	});
+
 	it("re-asserts bracketed paste once the terminal confirms it, outside multiplexers too", async () => {
 		const h = await started();
 		expect(h.input.rearmsPaste).toBe(false);
