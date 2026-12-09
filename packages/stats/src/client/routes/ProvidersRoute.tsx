@@ -1,6 +1,6 @@
 import { format } from "@oh-my-pi/pi-utils/dates";
 import { type ReactNode, useMemo, useState } from "react";
-import { getProviderDashboardStats, getProviderWindowStats } from "../api";
+import { getProviderDashboardStats, getProviderWindowStats, getStatsFocus } from "../api";
 import { Chart, type ChartSeries, Legend, ShareBar, TimeChart, useHiddenSeries } from "../charts";
 import { buildColorLookup, OTHER_COLOR, SERIES_COLORS } from "../data/colors";
 import {
@@ -88,8 +88,14 @@ export function ProvidersRoute({ active, range }: ProvidersRouteProps) {
 	const windows = useQuery(["provider-windows", range], ({ signal }) => getProviderWindowStats(range, null, signal), {
 		enabled: active,
 	});
+	const focus = useQuery(["stats-focus"], ({ signal }) => getStatsFocus(signal), {
+		enabled: active,
+		pollMs: 10_000,
+	});
+	const focusProvider = focus.data?.focus?.provider ?? null;
+	const focusModel = focus.data?.focus?.model ?? null;
 	const [picked, setPicked] = useState<WindowRef | null>(null);
-	const selected = resolveWindow(windows.data?.windowInsights ?? [], picked);
+	const selected = resolveWindow(windows.data?.windowInsights ?? [], picked, focusProvider);
 	const selectedProvider = selected?.provider ?? null;
 	const accounts = useQuery(
 		["provider-windows", range, selectedProvider],
@@ -148,7 +154,9 @@ export function ProvidersRoute({ active, range }: ProvidersRouteProps) {
 		<div className="page">
 			<PageHeader
 				title="Providers"
-				description={`Burn, reliability and subscription headroom per provider over ${meta.windowLabel}.`}
+				description={`Burn, reliability and subscription headroom per provider over ${meta.windowLabel}.${
+					focusProvider ? ` Current session: ${focusProvider}${focusModel ? `/${focusModel}` : ""}.` : ""
+				}`}
 			/>
 
 			<QueryView query={stats} skeleton={<ChartSkeleton height={112} />}>
@@ -247,7 +255,14 @@ export function ProvidersRoute({ active, range }: ProvidersRouteProps) {
 				</Card>
 
 				<QueryView query={stats} skeleton={<ChartSkeleton height={320} />}>
-					{({ hourly, providers }) => <PeakHoursCard hourly={hourly} providers={providers} stale={stats.stale} />}
+					{({ hourly, providers }) => (
+						<PeakHoursCard
+							hourly={hourly}
+							providers={providers}
+							stale={stats.stale}
+							focusProvider={focusProvider}
+						/>
+					)}
 				</QueryView>
 			</div>
 
@@ -259,7 +274,14 @@ export function ProvidersRoute({ active, range }: ProvidersRouteProps) {
 				stale={windows.stale}
 			>
 				<QueryView query={windows} skeleton={<TableSkeleton rows={6} />}>
-					{data => <WindowInsightsTable insights={data.windowInsights} selected={selected} onSelect={setPicked} />}
+					{data => (
+						<WindowInsightsTable
+							insights={data.windowInsights}
+							selected={selected}
+							onSelect={setPicked}
+							focusProvider={focusProvider}
+						/>
+					)}
 				</QueryView>
 			</Card>
 
@@ -268,6 +290,7 @@ export function ProvidersRoute({ active, range }: ProvidersRouteProps) {
 				accounts={accounts}
 				selected={selected}
 				onSelect={setPicked}
+				focusProvider={focusProvider}
 			/>
 		</div>
 	);
@@ -282,9 +305,14 @@ function windowPriority(insight: ProviderWindowInsight): number {
 	return group * 2 + bucket;
 }
 
-function sortWindowInsights(insights: readonly ProviderWindowInsight[]): ProviderWindowInsight[] {
+/** The active session's provider leads; provider-level quota does not have a model dimension. */
+function sortWindowInsights(
+	insights: readonly ProviderWindowInsight[],
+	focusProvider: string | null = null,
+): ProviderWindowInsight[] {
 	return [...insights].sort(
 		(a, b) =>
+			Number(b.provider === focusProvider) - Number(a.provider === focusProvider) ||
 			windowPriority(a) - windowPriority(b) ||
 			a.provider.localeCompare(b.provider) ||
 			b.fractionConsumed - a.fractionConsumed,
@@ -293,12 +321,23 @@ function sortWindowInsights(insights: readonly ProviderWindowInsight[]): Provide
 
 /**
  * The window charted below the insights table: the user's pick when it still
- * exists, else the first window of the picked provider, else the first
+ * exists, else the active session provider's first window, else the first
  * priority window (Gemini before Claude/GPT).
  */
-function resolveWindow(insights: readonly ProviderWindowInsight[], picked: WindowRef | null): WindowRef | null {
-	const ordered = sortWindowInsights(insights);
+function resolveWindow(
+	insights: readonly ProviderWindowInsight[],
+	picked: WindowRef | null,
+	focusProvider: string | null = null,
+): WindowRef | null {
+	const ordered = sortWindowInsights(insights, focusProvider);
 	if (picked && ordered.some(i => i.provider === picked.provider && i.windowKey === picked.windowKey)) return picked;
+	if (focusProvider) {
+		const focused = ordered.find(i => i.provider === focusProvider);
+		if (focused) return { provider: focused.provider, windowKey: focused.windowKey };
+		// The active provider may be a gateway without a quota window. Do not
+		// silently chart a different provider as if it were the session's.
+		return null;
+	}
 	const fallback = (picked && ordered.find(i => i.provider === picked.provider)) || ordered[0];
 	return fallback ? { provider: fallback.provider, windowKey: fallback.windowKey } : null;
 }
@@ -490,14 +529,16 @@ function PeakHoursCard({
 	hourly,
 	providers,
 	stale,
+	focusProvider,
 }: {
 	hourly: ProviderHourlyPoint[];
 	providers: ProviderAggregate[];
 	stale: boolean;
+	focusProvider: string | null;
 }) {
-	const [provider, setProvider] = useState(ALL_PROVIDERS);
-	const current =
-		provider === ALL_PROVIDERS || providers.some(p => p.provider === provider) ? provider : ALL_PROVIDERS;
+	const [provider, setProvider] = useState<string | null>(null);
+	const fallback = focusProvider && providers.some(p => p.provider === focusProvider) ? focusProvider : ALL_PROVIDERS;
+	const current = provider ?? fallback;
 
 	const hours = useMemo(() => {
 		const tokens = Array.from({ length: 24 }, () => 0);
@@ -591,12 +632,14 @@ function WindowInsightsTable({
 	insights,
 	selected,
 	onSelect,
+	focusProvider,
 }: {
 	insights: ProviderWindowInsight[];
 	selected: WindowRef | null;
 	onSelect: (ref: WindowRef) => void;
+	focusProvider: string | null;
 }) {
-	const rows = useMemo(() => sortWindowInsights(insights), [insights]);
+	const rows = useMemo(() => sortWindowInsights(insights, focusProvider), [insights, focusProvider]);
 	return (
 		<Table
 			rows={rows}
@@ -764,6 +807,7 @@ function WindowUtilizationCard({
 	accounts,
 	selected,
 	onSelect,
+	focusProvider,
 }: {
 	/** Every provider's window insights; `null` while they load. */
 	insights: ProviderWindowInsight[] | null;
@@ -771,6 +815,8 @@ function WindowUtilizationCard({
 	accounts: QueryResult<ProviderWindowStats>;
 	selected: WindowRef | null;
 	onSelect: (ref: WindowRef) => void;
+	/** Active session provider; it may have no quota window. */
+	focusProvider: string | null;
 }) {
 	const [hidden, toggleHidden] = useHiddenSeries();
 
@@ -889,7 +935,16 @@ function WindowUtilizationCard({
 			{insights === null ? (
 				<ChartSkeleton height={260} />
 			) : selected === null ? (
-				<EmptyState title="No usage snapshots in this range" hint={SNAPSHOT_HINT} />
+				<EmptyState
+					title={
+						focusProvider ? `No subscription window for ${focusProvider}` : "No usage snapshots in this range"
+					}
+					hint={
+						focusProvider
+							? "The active session provider has no usage snapshot; choose a provider in the table above."
+							: SNAPSHOT_HINT
+					}
+				/>
 			) : (
 				<QueryView query={accounts} skeleton={<ChartSkeleton height={260} />}>
 					{() =>

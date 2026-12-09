@@ -996,6 +996,13 @@ export interface ProviderWindowInsight {
 }
 
 /** Ingest state of the dashboard host's background session sync. */
+/** Main-session context used by dashboard defaults (provider/model); no secrets. */
+export interface StatsFocus {
+	provider: string;
+	model: string;
+	sessionFile?: string;
+}
+
 export interface LiveSyncStatus {
 	phase: "idle" | "syncing" | "error";
 	/** Files completed in the running sync (0 when not yet known). */
