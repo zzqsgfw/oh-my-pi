@@ -257,9 +257,11 @@ async function launchSessionStatsDashboard(
 		cache: sharedJudgmentCache(),
 	});
 	const { createFingerprintProbe } = await import("../stats/fingerprint-probe");
+	const model = owner.session.model;
 	return launchStatsDashboard(args, {
 		judge: async () => judge,
 		fingerprint: createFingerprintProbe({ settings: owner.settings, registry: owner.session.modelRegistry }),
+		...(model ? { focus: { provider: model.provider, model: model.id } } : {}),
 	});
 }
 

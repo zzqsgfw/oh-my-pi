@@ -79,18 +79,22 @@ export function parseStatsDashboardArgs(args: string): StatsDashboardArgs | { er
  */
 export async function launchStatsDashboard(
 	args: StatsDashboardArgs,
-	providers: { judge?: stats.StatsJudgeProvider; fingerprint?: stats.StatsFingerprintProvider } = {},
+	providers: {
+		judge?: stats.StatsJudgeProvider;
+		fingerprint?: stats.StatsFingerprintProvider;
+		focus?: stats.StatsFocus;
+	} = {},
 ): Promise<StatsDashboardLaunchResult> {
 	let requestedAddressIgnored = false;
-	const { judge, fingerprint } = providers;
+	const { judge, fingerprint, focus } = providers;
 
 	if (!activeStatsServer) {
-		activeStatsServer = await stats.startServer(args.port, args.host, { judge, fingerprint });
+		activeStatsServer = await stats.startServer(args.port, args.host, { judge, fingerprint, focus });
 	} else {
 		requestedAddressIgnored = args.port !== activeStatsServer.port || args.host !== activeStatsServer.hostname;
 		// Resolves to the live in-process server; only re-registers the host capabilities.
-		if (judge || fingerprint) {
-			await stats.startServer(activeStatsServer.port, activeStatsServer.hostname, { judge, fingerprint });
+		if (judge || fingerprint || focus) {
+			await stats.startServer(activeStatsServer.port, activeStatsServer.hostname, { judge, fingerprint, focus });
 		}
 	}
 

@@ -459,11 +459,13 @@ export class CommandController {
 			// matching src/cli/stats-cli.ts, to keep CLI startup fast.
 			const { formatStatsDashboardUrl, startServer } = await import("@oh-my-pi/omp-stats");
 			const { createFingerprintProbe } = await import("../../stats/fingerprint-probe");
+			const model = this.ctx.session.model;
 			const { hostname, port } = await startServer(undefined, undefined, {
 				fingerprint: createFingerprintProbe({
 					settings: this.ctx.settings,
 					registry: this.ctx.session.modelRegistry,
 				}),
+				...(model ? { focus: { provider: model.provider, model: model.id } } : {}),
 			});
 			const url = `${formatStatsDashboardUrl(hostname, port)}/#/traces?s=${encodeURIComponent(sessionFile)}`;
 			this.openInBrowser(url);

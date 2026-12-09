@@ -50,6 +50,7 @@ import {
 } from "./port-conflict";
 import { getStatsByModel, getTimeSeries } from "./rollup";
 import { buildSpotlightDashboardJson, getSpotlightSessionContext } from "./spotlight-aggregator";
+import type { StatsFocus } from "./shared-types";
 import {
 	buildSessionTrace,
 	getTraceEntry,
@@ -236,6 +237,10 @@ export async function handleApi(req: Request): Promise<Response> {
 
 	if (path === "/api/status") {
 		return Response.json(statsLive().status());
+	}
+
+	if (path === "/api/focus") {
+		return Response.json({ focus: getStatsFocus() });
 	}
 
 	if (path === "/api/ip-gate") {
@@ -683,6 +688,19 @@ export interface StartServerOptions {
 	judge?: StatsJudgeProvider;
 	/** Host sampler for the Fingerprint page; replaces any previously registered one. */
 	fingerprint?: StatsFingerprintProvider;
+	/** Main-session provider/model for dashboard defaults. */
+	focus?: StatsFocus;
+}
+
+/** Last main-session focus registered by a `/trace` or `/stats` caller. */
+let statsFocus: StatsFocus | null = null;
+
+export function setStatsFocus(focus: StatsFocus | null | undefined): void {
+	statsFocus = focus ?? null;
+}
+
+export function getStatsFocus(): StatsFocus | null {
+	return statsFocus;
 }
 
 /**
@@ -698,6 +716,7 @@ export async function startServer(
 ): Promise<StatsServerHandle> {
 	if (options.judge) setStatsJudgeProvider(options.judge);
 	if (options.fingerprint) setStatsFingerprintProvider(options.fingerprint);
+	if (options.focus) setStatsFocus(options.focus);
 	const requestedKey = `${hostname}:${port}`;
 	if (port !== 0) {
 		const active = activeServers.get(requestedKey);

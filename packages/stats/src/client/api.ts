@@ -18,6 +18,7 @@ import type {
 	SpotlightAgentScope,
 	SpotlightDashboardStats,
 	SpotlightSessionContext,
+	StatsFocus,
 	TimeRange,
 	ToolDashboardStats,
 } from "./types";
@@ -84,6 +85,11 @@ async function fetchJson<T>(endpoint: string, options?: RequestInit, previous?: 
  * the server never approves, so a cross-site page cannot trigger them.
  */
 const ACTION_HEADERS = { "X-Omp-Stats-Action": "1" };
+
+/** Main-session provider/model registered by `/trace` or `/stats`, when the host supplied one. */
+export async function getStatsFocus(signal?: AbortSignal): Promise<{ focus: StatsFocus | null }> {
+	return fetchJson<{ focus: StatsFocus | null }>(`${API_BASE}/focus`, { signal });
+}
 
 export async function getOverviewStats(range: TimeRange = "24h", signal?: AbortSignal): Promise<OverviewStats> {
 	return fetchJson<OverviewStats>(`${API_BASE}/stats/overview?range=${encodeURIComponent(range)}`, {

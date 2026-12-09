@@ -32,6 +32,7 @@ export type {
 	SpotlightAgentScope,
 	SpotlightDashboardStats,
 	SpotlightSessionContext,
+	StatsFocus,
 } from "./shared-types";
 export {
 	getSpotlightDashboardStats,

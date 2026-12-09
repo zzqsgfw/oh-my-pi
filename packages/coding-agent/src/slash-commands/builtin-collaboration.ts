@@ -237,11 +237,13 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				// matching src/cli/stats-cli.ts, to keep CLI startup fast.
 				const { formatStatsDashboardUrl, startServer } = await import("@oh-my-pi/omp-stats");
 				const { createFingerprintProbe } = await import("../stats/fingerprint-probe");
+				const model = runtime.session.model;
 				const { hostname, port } = await startServer(undefined, undefined, {
 					fingerprint: createFingerprintProbe({
 						settings: runtime.settings,
 						registry: runtime.session.modelRegistry,
 					}),
+					...(model ? { focus: { provider: model.provider, model: model.id } } : {}),
 				});
 				await runtime.output(
 					`${formatStatsDashboardUrl(hostname, port)}/#/traces?s=${encodeURIComponent(sessionFile)}`,
