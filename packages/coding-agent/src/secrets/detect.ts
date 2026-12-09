@@ -98,6 +98,9 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 	const value = text.trim();
 	const length = value.length;
 	if (length < 20 || length > 512 || /\s/.test(value)) return;
+	// Credentials are printable ASCII. CJK prose has no spaces, so without
+	// this guard an ordinary Chinese sentence reads as one high-entropy token.
+	if (/[^\x20-\x7e]/.test(value)) return;
 	if (
 		PLACEHOLDER_RE.test(value) ||
 		NON_SECRET_TOKEN_RE.test(value) ||

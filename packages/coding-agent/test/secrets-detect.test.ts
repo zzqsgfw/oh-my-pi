@@ -110,6 +110,14 @@ test.each([
 	expect(detectPastedSecrets(text)).toEqual([]);
 });
 
+test("does not flag Chinese prose without spaces as a high-entropy token", () => {
+	expect(
+		detectPastedSecrets(
+			"首先我要的是交互式可视化命令，你不准擅自自己开命令。然后port名你不准擅自乱指定，你这个session只准用8085这个端口",
+		),
+	).toEqual([]);
+});
+
 test("rejects values repasted as names, even after normalization", () => {
 	expect(isUnsafeSecretName(stripeKey, "different value")).toBe(true);
 	expect(isUnsafeSecretName("my secret token!", "prefix_MY_SECRETTOKEN_suffix")).toBe(true);
