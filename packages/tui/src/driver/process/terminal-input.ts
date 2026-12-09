@@ -150,7 +150,8 @@ const nativeConsoleMode: ConsoleMode = {
 
 const DA1 = "\x1b[c";
 /** A terminal's OSC 10/11/12 reply, including the partial forms an echoed reply leaves behind. */
-const COLOR_REPLY_PAYLOAD = "rgb:[0-9a-f]{1,4}(?:\\/[0-9a-f]{1,4}){2}";
+/** A cooked-mode echo can lose the leading r (or rg) of rgb:. */
+const COLOR_REPLY_PAYLOAD = "(?:r?g?b):[0-9a-f]{1,4}(?:\\/[0-9a-f]{1,4}){2}";
 const STRAY_COLOR_REPLY = new RegExp(`(?:\\x1b)?\\]1[012];${COLOR_REPLY_PAYLOAD}(?:\\x07|\\x1b\\\\)?`, "i");
 /**
  * The same reply with ESC already stripped by the PTY. A split reply can leave
@@ -158,9 +159,12 @@ const STRAY_COLOR_REPLY = new RegExp(`(?:\\x1b)?\\]1[012];${COLOR_REPLY_PAYLOAD}
  * it cannot become keystrokes.
  */
 const PLAIN_COLOR_REPLY = new RegExp(
-	`(?:\\x1b\\])?(?:[0-9a-f]{1,4}[\\/;\\[\\]]*)*${COLOR_REPLY_PAYLOAD}[0-9a-f\\/;\\[\\]]*(?:\\x07|\\x1b\\\\)?`,
+	`(?:\\x1b\\])?[;\\[\\]]*(?:[0-9a-f]{1,4}[\\/;\\[\\]]*)*${COLOR_REPLY_PAYLOAD}[0-9a-f\\/;\\[\\]]*(?:\\x07|\\x1b\\\\)?`,
 	"gi",
 );
+/** A partial color reply at the end of a read; hold it until the next read completes it. */
+const PARTIAL_COLOR_ECHO = /(?:[;[\]]*)(?:r?g?b):[0-9a-f]{0,4}(?:\/[0-9a-f]{0,4}){0,2}$/i;
+const COLOR_ECHO_HOLD_MS = 30;
 /** Bound a shutdown drain even on a silent terminal. After the barrier, wait out one quiet input window. */
 const DRAIN_MAX_MS = 1000;
 const DRAIN_IDLE_MS = 50;
@@ -307,6 +311,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	// Appearance.
 	#backgroundQuery: Sentinel | null = null;
 	#backgroundQueued = false;
+	#colorEcho = "";
+	#colorEchoTimer: ReturnType<typeof setTimeout> | null = null;
 	#schemeDebounce: (() => void) | null = null;
 	/** Last CSI ?997 report from a multiplexer that owns the color scheme; it outranks OSC 11 luminance. */
 	#reportedDark: boolean | null = null;
@@ -496,6 +502,11 @@ export class ProcessTerminalInput implements TerminalInput {
 		await Promise.race([Promise.all([keyboard, background, modes, cellAspect]), timeout]);
 		cancel();
 		this.#startup = false;
+		if (this.#env.VTE_VERSION) {
+			// GNOME Terminal/VTE leaves a stale shebang/shell row under the TUI.
+			// Erase the last row once, without moving the app's cursor.
+			this.#port.write(`\x1b7\x1b[${this.#size.rows};1H\x1b[2K\x1b8`);
+		}
 	}
 
 	/**
@@ -594,6 +605,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		} finally {
 			this.#drain?.finish();
 			this.#drain = undefined;
+			this.#flushColorEcho();
 			this.#decoder.clear();
 			this.#stopConsoleReader?.();
 			this.#stopConsoleReader = null;
@@ -822,12 +834,54 @@ export class ProcessTerminalInput implements TerminalInput {
 		// hide the reply from the capability probe.
 		const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
 		if (text.includes("\x1b")) {
+			this.#flushColorEcho();
 			this.#decoder.process(chunk);
 			return;
 		}
-		const filtered = text.replace(PLAIN_COLOR_REPLY, "");
-		this.#decoder.process(filtered === text ? chunk : filtered);
+		this.#bufferPlainInput(text);
 	};
+
+	#clearColorEchoTimer(): void {
+		if (this.#colorEchoTimer !== null) {
+			clearTimeout(this.#colorEchoTimer);
+			this.#colorEchoTimer = null;
+		}
+	}
+
+	#clearEchoedLine(): void {
+		// The reply is already on the terminal's current line; erase it so
+		// the next frame does not leave the raw rgb payload visible.
+		this.#port.write("\r\x1b[2K");
+	}
+
+	#flushColorEcho = (): void => {
+		this.#clearColorEchoTimer();
+		const pending = this.#colorEcho;
+		this.#colorEcho = "";
+		if (!pending) return;
+		const filtered = pending.replace(PLAIN_COLOR_REPLY, "");
+		if (!filtered && filtered !== pending) this.#clearEchoedLine();
+		if (filtered) this.#decoder.process(filtered);
+	};
+
+	#bufferPlainInput(text: string): void {
+		this.#colorEcho += text;
+		const stripped = this.#colorEcho.replace(PLAIN_COLOR_REPLY, "");
+		if (stripped !== this.#colorEcho) {
+			this.#colorEcho = stripped;
+			if (!stripped) this.#clearEchoedLine();
+		}
+		const partial = PARTIAL_COLOR_ECHO.exec(this.#colorEcho);
+		if (partial && partial.index >= 0) {
+			const head = this.#colorEcho.slice(0, partial.index);
+			this.#colorEcho = this.#colorEcho.slice(partial.index);
+			if (head) this.#decoder.process(head);
+			if (this.#colorEchoTimer !== null) clearTimeout(this.#colorEchoTimer);
+			this.#colorEchoTimer = setTimeout(this.#flushColorEcho, COLOR_ECHO_HOLD_MS);
+			return;
+		}
+		this.#flushColorEcho();
+	}
 
 	#osSize(): { columns: number; rows: number } {
 		const columns = this.#stdout.columns;
@@ -1114,6 +1168,12 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#queryBackground(): Promise<void> {
 		if (!this.#started || !this.#backgroundTrusted) return Promise.resolve();
+		// VTE 0.68 (GNOME Terminal) can echo the OSC 11 reply while a cooked
+		// child owns the pty; skip the probe and keep the dark default.
+		if (this.#env.VTE_VERSION) {
+			this.#update({ dark: true });
+			return Promise.resolve();
+		}
 		if (this.#backgroundQuery) {
 			this.#backgroundQueued = true;
 			return Promise.resolve();
