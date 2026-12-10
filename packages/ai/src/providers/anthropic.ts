@@ -2979,7 +2979,13 @@ const streamAnthropicOnce = (
 			stream.push({ type: "error", reason: result.stopReason, error: withRetained(retained) });
 			stream.end();
 		}
-	})();
+	})().catch(error => {
+		// The provider pump is a detached task; any throw outside its own
+		// try/catch must fail the stream instead of escaping to postmortem.
+		try {
+			stream.fail(error);
+		} catch {}
+	});
 
 	return stream;
 };
