@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { parseAgyUsagePayload } from "../src/usage/antigravity-cli";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { antigravityCliUsageProvider, parseAgyUsagePayload } from "../src/usage/antigravity-cli";
 
 const payload = {
 	status: "SUCCESS",
@@ -59,3 +62,38 @@ describe("parseAgyUsagePayload", () => {
 		expect(parseAgyUsagePayload({ status: "SUCCESS", command: { data: { groups: [] } } })).toBeNull();
 	});
 });
+
+test.skipIf(process.platform === "win32" || !Bun.which("setsid"))(
+	"runs agy usage without a controlling tty",
+	async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-usage-test-"));
+		const marker = path.join(root, "tty");
+		const fake = path.join(root, "agy");
+		const report = {
+			status: "SUCCESS",
+			command: { name: "usage", data: { groups: [{ name: "G", buckets: [{ id: "w", name: "W", remaining_fraction: 0.5 }] }] } },
+		};
+		await Bun.write(fake, `#!/bin/sh
+{ [ -t 0 ] && echo stdin-tty; } > "${marker}"
+if (exec 3</dev/tty) 2>/dev/null; then echo dev-tty >> "${marker}"; fi
+cat <<'JSON'
+${JSON.stringify(report)}
+JSON
+`);
+		await fs.chmod(fake, 0o755);
+		const old = process.env.PI_AGY_PATH;
+		process.env.PI_AGY_PATH = fake;
+		try {
+			const result = await antigravityCliUsageProvider.fetchUsage(
+				{ provider: "antigravity-cli", credential: { type: "oauth", accessToken: "test" } },
+				{ fetch, logger: { debug() {}, warn() {} } },
+			);
+			expect(result?.provider).toBe("antigravity-cli");
+			expect((await Bun.file(marker).text()).trim()).toBe("");
+		} finally {
+			if (old === undefined) delete process.env.PI_AGY_PATH;
+			else process.env.PI_AGY_PATH = old;
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+);
