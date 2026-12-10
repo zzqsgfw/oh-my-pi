@@ -31,7 +31,7 @@ import { compileModelPatterns } from "../utils/model-patterns";
 import { DEFAULT_USAGE_RESERVE_PCT } from "@oh-my-pi/pi-ai/auth-storage";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { configureCodexAccessPrograms } from "@oh-my-pi/pi-ai/providers/openai-codex/access-programs";
-import { configureProviderMaxInFlightRequests } from "@oh-my-pi/pi-ai/stream";
+import { configureCredentialMaxInFlightRequests, configureProviderMaxInFlightRequests } from "@oh-my-pi/pi-ai/stream";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { formatKeyHint } from "../ui/keys/hints";
 import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, getThinkingLevelMetadata } from "../thinking/levels";
@@ -256,6 +256,30 @@ export const cfgProvidersMaxInFlightRequests = register({
 effect(cfgProvidersMaxInFlightRequests, limits =>
 	configureProviderMaxInFlightRequests(normalizeProviderMaxInFlightRequests(limits)),
 );
+
+/**
+ * Per-credential concurrency cap. 0 leaves every credential unlimited; the
+ * provider-level cap above still bounds the aggregate.
+ */
+export const cfgAuthMaxInFlightPerCredential = register({
+	id: "auth.maxInFlightPerCredential",
+	type: "number",
+	default: 0,
+	validate: value => {
+		if (value === 0) return;
+		if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+			throw new Error("auth.maxInFlightPerCredential must be 0 (unlimited) or a positive integer");
+		}
+	},
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Max In-Flight per Credential",
+		description:
+			"Maximum concurrent LLM requests for each API key / OAuth account. 0 leaves each credential unlimited; the provider cap above still applies.",
+	},
+});
+effect(cfgAuthMaxInFlightPerCredential, value => configureCredentialMaxInFlightRequests(value > 0 ? value : undefined));
 // The limits bind every omp process of this config root, through the daemon.
 // Subprocess entrypoints install explicitly; this covers hosts embedded
 // through the session/settings graph.

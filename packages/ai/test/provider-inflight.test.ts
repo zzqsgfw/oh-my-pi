@@ -4,6 +4,7 @@ import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import {
 	__providerInFlightForTesting,
+	configureCredentialMaxInFlightRequests,
 	configureProviderMaxInFlightRequests,
 	configureProviderSlotBroker,
 	stream,
@@ -23,6 +24,7 @@ function context(): Context {
 afterEach(() => {
 	clearCustomApis();
 	configureProviderMaxInFlightRequests(undefined);
+	configureCredentialMaxInFlightRequests(undefined);
 	configureProviderSlotBroker(undefined);
 	__providerInFlightForTesting.setWaitObserver(undefined);
 });
@@ -690,5 +692,53 @@ describe("provider in-flight request limits", () => {
 		release.resolve();
 		await Promise.all([first, second]);
 		expect(fetches).toBe(2);
+	});
+});
+
+describe("credential in-flight request limits", () => {
+	test("one credential cannot take every provider slot", async () => {
+		registerMockApi();
+		configureCredentialMaxInFlightRequests(1);
+		configureProviderMaxInFlightRequests(undefined);
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let firstA = true;
+		let activeA = 0;
+		let activeB = 0;
+		let maxA = 0;
+		let maxB = 0;
+		const mock = createMockModel({
+			provider: "tests",
+			handler: async (_context, options) => {
+				const isA = options?.credentialId === 101 || options?.apiKey === "key-a";
+				if (isA) maxA = Math.max(maxA, ++activeA);
+				else maxB = Math.max(maxB, ++activeB);
+				try {
+					if (isA && firstA) {
+						firstA = false;
+						started.resolve();
+						await release.promise;
+					}
+					return { content: [isA ? "a" : "b"] };
+				} finally {
+					if (isA) activeA--;
+					else activeB--;
+				}
+			},
+		});
+		const keyA = { apiKey: async () => ({ apiKey: "key-a", credentialId: 101 }) };
+		const keyB = { apiKey: async () => ({ apiKey: "key-b", credentialId: 102 }) };
+		const first = streamSimple(mock.model, context(), keyA).result();
+		await started.promise;
+		const second = streamSimple(mock.model, context(), keyA).result();
+		// A different credential is not blocked by A's credential slot.
+		const other = await streamSimple(mock.model, context(), keyB).result();
+		expect(other.content).toEqual([{ type: "text", text: "b" }]);
+		await Bun.sleep(100);
+		expect(maxA).toBe(1);
+		release.resolve();
+		await Promise.all([first, second]);
+		expect(maxA).toBe(1);
+		expect(maxB).toBe(1);
 	});
 });

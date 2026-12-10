@@ -159,12 +159,23 @@ interface LocalSlots {
 }
 
 let configuredProviderMaxInFlightRequests: Record<string, number> = {};
+let configuredCredentialMaxInFlightRequests: number | undefined;
 let providerSlotBroker: ProviderSlotBroker | undefined;
 let providerInFlightWaitObserver: ((provider: string) => void) | undefined;
 const localSlots = new Map<string, LocalSlots>();
 
 export function configureProviderMaxInFlightRequests(limits: Record<string, number> | undefined): void {
 	configuredProviderMaxInFlightRequests = limits ?? {};
+}
+
+/**
+ * Cap in-flight requests for each individual credential (API key or OAuth
+ * account). The provider cap above remains an aggregate ceiling; this one
+ * keeps a single key/account from taking every slot in that ceiling.
+ */
+export function configureCredentialMaxInFlightRequests(limit: number | undefined): void {
+	configuredCredentialMaxInFlightRequests =
+		typeof limit === "number" && Number.isFinite(limit) && limit > 0 ? Math.max(1, Math.floor(limit)) : undefined;
 }
 
 /** Share in-flight limits across processes through `broker`; `undefined` keeps them per process. */
@@ -332,6 +343,22 @@ async function acquireProviderSlot(
 		releaseLocal();
 		throw error;
 	}
+}
+
+function resolveCredentialInFlightLimit(): number | undefined {
+	return configuredCredentialMaxInFlightRequests;
+}
+
+/** Stable, non-secret slot key for one provider credential. */
+function credentialSlotKey(
+	provider: string,
+	credentialId: number | undefined,
+	bearer: string | undefined,
+): string | undefined {
+	if (credentialId !== undefined) return `${provider}\0credential:${credentialId}`;
+	if (!bearer) return undefined;
+	const digest = crypto.createHash("sha256").update(bearer).digest("hex").slice(0, 16);
+	return `${provider}\0bearer:${digest}`;
 }
 
 export const __providerInFlightForTesting = {
@@ -951,7 +978,7 @@ function streamSimpleRequest<TApi extends Api>(
 		// One inner attempt against a resolved key, or against the Bedrock AWS
 		// credential chain when its optional resolver has no stored bearer key.
 		// Retryable auth failures are buffered until replay is safe.
-		const runAttempt = async (resolved?: ApiKeyResolution): Promise<AuthRetryFailure | undefined> => {
+		const runAttemptInner = async (resolved?: ApiKeyResolution): Promise<AuthRetryFailure | undefined> => {
 			const bufferedEvents: AssistantMessageEvent[] = [];
 			let emittedReplayUnsafeEvent = false;
 			const flushBuffered = (): void => {
@@ -1032,6 +1059,23 @@ function streamSimpleRequest<TApi extends Api>(
 				outer.fail(error);
 			}
 			return undefined;
+		};
+		/**
+		 * Acquire the per-credential slot after auth resolution, then run the
+		 * attempt. The provider-level slot is taken later, inside the dispatch.
+		 */
+		const runAttempt = async (resolved?: ApiKeyResolution): Promise<AuthRetryFailure | undefined> => {
+			const limit = resolveCredentialInFlightLimit();
+			if (limit === undefined) return runAttemptInner(resolved);
+			const credential = typeof resolved === "object" ? resolved : undefined;
+			const key = credentialSlotKey(model.provider, credential?.credentialId, resolvedApiKeyBearer(resolved));
+			if (key === undefined) return runAttemptInner(resolved);
+			const release = await acquireProviderSlot(key, limit, signal);
+			try {
+				return await runAttemptInner(resolved);
+			} finally {
+				release();
+			}
 		};
 		const emitFailure = (failure: AuthRetryFailure): void => {
 			emitBufferedEvents(outer, failure.bufferedEvents);
