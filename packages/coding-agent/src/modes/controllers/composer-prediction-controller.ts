@@ -272,7 +272,11 @@ export class ComposerPredictionController {
 			leafId: session.sessionManager.getLeafId(),
 			model: `${model.provider}/${model.id}`,
 		};
-		void this.#run(source, abort, cfgComposerPredictionAlternatives.get(this.#ctx.settings));
+		void this.#run(source, abort, cfgComposerPredictionAlternatives.get(this.#ctx.settings)).catch(error => {
+			// The run owns its provider/side-turn errors; this only catches an unexpected
+			// rejection from the detached task itself (e.g. metrics bookkeeping).
+			logger.debug("Composer prediction failed", { error: String(error) });
+		});
 	}
 
 	/** The composer painted the current prediction; its first painted frame counts it as shown. */
@@ -339,7 +343,15 @@ export class ComposerPredictionController {
 
 	async #run(source: PredictionSource, abort: AbortController, alternatives: boolean): Promise<void> {
 		const startedAt = performance.now();
-		const deadline = AbortSignal.timeout(this.#deadlineMs);
+		// A clearable deadline, not AbortSignal.timeout: a prediction that settles
+		// early must not leave an abort timer that later kills a completed side
+		// request's transport. Only a still-running prediction is cancelled.
+		const deadline = new AbortController();
+		const deadlineTimer = setTimeout(
+			() => deadline.abort(new DOMException("The operation timed out.", "TimeoutError")),
+			this.#deadlineMs,
+		);
+		deadlineTimer.unref?.();
 		let outcome: PredictionOutcome = "error";
 		let offered: number | undefined;
 		let offeredReply: string | undefined;
@@ -354,7 +366,7 @@ export class ComposerPredictionController {
 				}),
 				maxTokens: capFits(source.session) ? PREDICTION_MAX_TOKENS : undefined,
 				minimizeEffort: true,
-				signal: AbortSignal.any([abort.signal, deadline]),
+				signal: AbortSignal.any([abort.signal, deadline.signal]),
 				onUsage: message => {
 					if (pendingUsage) this.#recordUsage(source, pendingUsage);
 					pendingUsage = undefined;
@@ -375,9 +387,10 @@ export class ComposerPredictionController {
 				offeredReply = replyText;
 			}
 		} catch (error) {
-			outcome = abort.signal.aborted ? "cancelled" : deadline.aborted ? "timeout" : "error";
+			outcome = abort.signal.aborted ? "cancelled" : deadline.signal.aborted ? "timeout" : "error";
 			if (outcome === "error") logger.debug("Composer prediction failed", { error: String(error) });
 		} finally {
+			clearTimeout(deadlineTimer);
 			if (this.#abort === abort) this.#abort = undefined;
 			if (pendingUsage) this.#recordUsage(source, pendingUsage, offeredReply);
 		}
