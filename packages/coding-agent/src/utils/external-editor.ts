@@ -5,6 +5,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { $env, $which, Snowflake } from "@oh-my-pi/pi-utils";
+import { runEditorOnPty } from "./external-editor-pty";
 
 /**
  * Returns the user's preferred editor command, or a platform default.
@@ -95,13 +96,10 @@ export async function openInEditor(
  */
 export async function openEditorOnPath(editorCmd: string, filePath: string): Promise<number> {
 	const spawnCommand = resolveEditorSpawnCommand(editorCmd, filePath);
-	// Inherit the real pane pty so terminal editors (including emacsclient,
-	// which resolves the device via ttyname) render into the visible pane.
-	const child = Bun.spawn(spawnCommand.cmd, {
-		stdin: "inherit",
-		stdout: "inherit",
-		stderr: "inherit",
-		windowsVerbatimArguments: spawnCommand.windowsVerbatimArguments,
-	});
-	return child.exited;
+	// The editor runs on its own PTY so it still sees a tty (emacsclient
+	// resolves the device via ttyname) and renders in the pane. Inheriting the
+	// pane PTY instead delivered queued terminal replies (OSC/DA/DSR/mode
+	// reports) and their kernel echoes to the editor as keystrokes; the proxy
+	// consumes those before they can reach it.
+	return runEditorOnPty(spawnCommand.cmd, spawnCommand.windowsVerbatimArguments);
 }
