@@ -1,0 +1,10 @@
+{
+	"name": "omp-task-mix",
+	"version": "1.0.0",
+	"description": "Round-robin task subagents between the Codex account and OpenAI API",
+	"omp": {
+		"extensions": [
+			"./index.ts"
+		]
+	}
+}
