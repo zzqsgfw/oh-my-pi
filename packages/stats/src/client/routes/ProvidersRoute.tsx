@@ -821,6 +821,12 @@ function WindowUtilizationCard({
 	const [hidden, toggleHidden] = useHiddenSeries();
 
 	const providers = useMemo(() => [...new Set((insights ?? []).map(i => i.provider))], [insights]);
+	// The session provider leads the dropdown even when it has no quota window.
+	const providerOptions = useMemo(
+		() => (focusProvider && !providers.includes(focusProvider) ? [focusProvider, ...providers] : providers),
+		[providers, focusProvider],
+	);
+	const providerValue = selected?.provider ?? focusProvider ?? "";
 	const windows = useMemo(
 		() =>
 			sortWindowInsights((insights ?? []).filter(i => i.provider === selected?.provider)).map(i => ({
@@ -897,38 +903,44 @@ function WindowUtilizationCard({
 					: "Recorded limit utilization per account"
 			}
 			actions={
-				selected && (
+				insights !== null && providerOptions.length > 0 ? (
 					<div className="row" style={{ gap: 6 }}>
 						<select
 							className="input providers-select"
-							value={selected.provider}
+							value={providerValue}
 							onChange={e => {
 								const next = e.target.value;
-								const first = insights?.find(i => i.provider === next);
+								const first = insights.find(i => i.provider === next);
 								if (first) onSelect({ provider: next, windowKey: first.windowKey });
 							}}
 							aria-label="Provider"
 						>
-							{providers.map(p => (
-								<option key={p} value={p}>
-									{p}
-								</option>
-							))}
+							{providerValue === "" && <option value="">Select provider…</option>}
+							{providerOptions.map(p => {
+								const hasWindow = providers.includes(p);
+								return (
+									<option key={p} value={p} disabled={!hasWindow}>
+										{hasWindow ? p : `${p} (no usage snapshot)`}
+									</option>
+								);
+							})}
 						</select>
-						<select
-							className="input providers-select"
-							value={selected.windowKey}
-							onChange={e => onSelect({ provider: selected.provider, windowKey: e.target.value })}
-							aria-label="Window"
-						>
-							{windows.map(w => (
-								<option key={w.key} value={w.key}>
-									{w.label}
-								</option>
-							))}
-						</select>
+						{selected && (
+							<select
+								className="input providers-select"
+								value={selected.windowKey}
+								onChange={e => onSelect({ provider: selected.provider, windowKey: e.target.value })}
+								aria-label="Window"
+							>
+								{windows.map(w => (
+									<option key={w.key} value={w.key}>
+										{w.label}
+									</option>
+								))}
+							</select>
+						)}
 					</div>
-				)
+				) : null
 			}
 			stale={accounts.stale}
 		>
@@ -941,7 +953,7 @@ function WindowUtilizationCard({
 					}
 					hint={
 						focusProvider
-							? "The active session provider has no usage snapshot; choose a provider in the table above."
+							? "The active session provider has no usage snapshot; choose another provider from the dropdown above."
 							: SNAPSHOT_HINT
 					}
 				/>
