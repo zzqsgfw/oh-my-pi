@@ -248,6 +248,13 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 			}
 			return;
 		}
-	})();
+	})().catch(error => {
+		// The retry pump is a detached task: a throw outside the per-attempt
+		// try/catch must still settle the outer stream instead of becoming a
+		// process-level unhandled rejection.
+		try {
+			outer.fail(error);
+		} catch {}
+	});
 	return outer;
 }

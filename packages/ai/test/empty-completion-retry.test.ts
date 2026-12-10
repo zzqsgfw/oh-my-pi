@@ -232,6 +232,16 @@ describe("withReplaySafeStreamRetry", () => {
 		await expect(run.stream.result()).rejects.toBe(error);
 	});
 
+	it("fails the outer stream instead of rejecting its detached pump", async () => {
+		const error = new Error("policy failed after the attempt settled");
+		const run = retry(() => contentAttempt(), {
+			retryEmptyCompletion: () => {
+				throw error;
+			},
+		});
+		await expect(run.stream.result()).rejects.toBe(error);
+	});
+
 	// String-arg hosts emit `{}` as a delta, unlike hosts that stream an empty placeholder.
 	it.each(["", "{}"])("handles a transient failure after tool arguments %j", async delta => {
 		const tool: ToolCall = { type: "toolCall", id: "call-1", name: "read", arguments: {} };
