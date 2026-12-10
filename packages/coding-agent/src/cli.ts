@@ -60,10 +60,17 @@ import { stopPendingStartupComposer } from "./modes/startup-frame";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import type * as WorkerClient from "./subprocess/worker-client";
 import { captureProgramResumeToken, getProgramResumeToken } from "./utils/program-resume-token";
+import { dropInheritedLoopbackSshEnv } from "./utils/ssh-env";
 
 // Capture OSC7577_TOKEN into memory and remove it from process.env before any
 // subprocess, worker, or tool can inherit it.
 captureProgramResumeToken();
+
+// A terminal opened from a loopback SSH launcher can inherit SSH_CLIENT /
+// SSH_CONNECTION without owning an SSH pty. Treat that local tab as local for
+// clipboard and terminal capability detection; real SSH sessions keep the
+// markers (and are still classified as remote).
+dropInheritedLoopbackSshEnv();
 
 if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
 	process.stderr.write(
