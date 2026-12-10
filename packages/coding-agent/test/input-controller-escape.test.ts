@@ -6,6 +6,7 @@ import { cfgDoubleEscapeAction } from "@oh-my-pi/pi-coding-agent/modes/settings"
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import { trackUnhandled } from "./helpers/rejection";
 import { createInputContext, type InputContextOptions, pngImage, submitDraft } from "./helpers/tcodingagen16";
 
 const INTERRUPT = { reason: USER_INTERRUPT_LABEL };
@@ -226,6 +227,20 @@ describe("InputController escape behavior", () => {
 			expect(t.editor.expandedText()).toBe("typed while the hook ran");
 			expect(t.editor.pendingImages).toEqual([]);
 		});
+	});
+
+	it("keeps the process alive when the interrupt abort rejects", async () => {
+		const seen = trackUnhandled();
+		const t = setup({
+			ctx: { working: "turn" },
+			session: {
+				isStreaming: true,
+				abort: vi.fn(() => Promise.reject(new Error(USER_INTERRUPT_LABEL))),
+			},
+		});
+		t.esc();
+		await Bun.sleep(0);
+		expect(seen.release()).toEqual([]);
 	});
 
 	it("aborts the turn on Esc, backgrounding running tools only when a message was queued", () => {

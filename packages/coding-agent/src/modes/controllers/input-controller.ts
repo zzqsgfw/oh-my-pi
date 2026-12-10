@@ -372,7 +372,12 @@ export class InputController {
 	}
 
 	#abortStreamingTurn(): void {
-		void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
+		// The interrupt is expected to unwind; a rejection here is cleanup
+		// bookkeeping (or a raced agent_end), not a reason to take the process
+		// down through postmortem. Keep the session alive and log it.
+		void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }).catch(error => {
+			logger.warn("Interrupt abort failed; keeping the session alive", { error: String(error) });
+		});
 	}
 
 	/**
@@ -2735,7 +2740,11 @@ export class InputController {
 		];
 		const restored = this.#restoreEntriesToEditor(allQueued, { currentText: options?.currentText });
 		if (options?.abort) {
-			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, detachTools: allQueued.length > 0 });
+			void this.ctx.session
+				.abort({ reason: USER_INTERRUPT_LABEL, detachTools: allQueued.length > 0 })
+				.catch(error => {
+					logger.warn("Interrupt abort failed while restoring queued input", { error: String(error) });
+				});
 		}
 		return restored;
 	}
