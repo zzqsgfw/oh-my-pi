@@ -168,8 +168,23 @@ async function fetchAgyUsage(token: UsageToken, signal?: AbortSignal): Promise<u
 		};
 		await writeFile(tokenPath, JSON.stringify(stored), { mode: 0o600 });
 		const binary = await resolveAgyBinary();
-		const child = Bun.spawn([binary, "usage", "--json"], {
-			env: { ...Bun.env, HOME: home, SSH_TTY: "omp-agy-file-auth" },
+		// `agy` is a terminal-aware binary: inheriting OMP's stdin tty made it
+		// probe OSC 11/DA/DSR, and the pane's terminal replied into OMP's own
+		// input stream. Run it in a detached session with no tty and a dumb
+		// TERM; the JSON usage path never needs a terminal.
+		const setsid = process.platform === "win32" ? undefined : Bun.which("setsid");
+		const argv = setsid ? [setsid, "-w", binary, "usage", "--json"] : [binary, "usage", "--json"];
+		const child = Bun.spawn(argv, {
+			env: {
+				...Bun.env,
+				HOME: home,
+				SSH_TTY: "omp-agy-file-auth",
+				TERM: "dumb",
+				NO_COLOR: "1",
+				CLICOLOR: "0",
+				COLORTERM: "",
+			},
+			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",
 		});
