@@ -345,7 +345,7 @@ describe("ExtensionUiController editor UI", () => {
 
 		const pending = ui.editor("Focus", "hello");
 		await flushMicrotasks();
-		h.press("ctrl+g");
+		h.press("f2");
 		await flushMicrotasks();
 		expect(openInEditor).toHaveBeenCalledWith("vim", "hello");
 		// omp must not draw over the editor or read its keys while it runs.

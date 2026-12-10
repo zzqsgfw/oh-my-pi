@@ -151,7 +151,7 @@ export interface HookUIContext {
 
 	/**
 	 * Show a multi-line editor for text editing.
-	 * Supports Ctrl+G to open external editor ($VISUAL or $EDITOR).
+	 * Supports F2 to open external editor ($VISUAL or $EDITOR).
 	 * @param title - Title describing what is being edited
 	 * @param prefill - Optional initial text
 	 * @param options - Optional dialog controls such as an abort signal

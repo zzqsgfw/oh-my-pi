@@ -65,7 +65,7 @@ export interface HookSelectorProps {
 	readonly searchable?: boolean;
 	onLeft?(): void;
 	onRight?(): void;
-	/** Ctrl+G: edit the answer in the external editor. */
+	/** F2: edit the answer in the external editor. */
 	onExternalEditor?(): void;
 	/** Replaces the key hints. */
 	readonly helpText?: string;
@@ -88,7 +88,7 @@ export interface HookSelectorProps {
 	now?(): number;
 }
 
-const SEARCH_EXCLUDED_KEYS: Readonly<Record<string, true>> = { "ctrl+g": true };
+const SEARCH_EXCLUDED_KEYS: Readonly<Record<string, true>> = { f2: true };
 
 function normalize(option: HookSelectorOptionInput): HookSelectorOption {
 	if (typeof option === "string") return { label: option };
@@ -273,7 +273,7 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 			moveSlider(key.id === "h" ? -1 : 1);
 			return true;
 		}
-		if (props.onExternalEditor && key.id === "ctrl+g") {
+		if (props.onExternalEditor && key.id === "f2") {
 			props.onExternalEditor();
 			return true;
 		}

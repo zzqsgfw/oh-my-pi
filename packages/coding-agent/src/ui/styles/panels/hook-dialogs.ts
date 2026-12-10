@@ -112,7 +112,7 @@ defineRolePainter("col", "omp.overlay.hook-editor", (node, cx): Block => {
 		});
 	}
 	const cancel = term.prompt ? keyLabel(theme, "escape") : interruptGlyph(theme);
-	const tail = `${cancel} cancel  ${keyLabel(theme, appExternalEditorKeys()[0] ?? "ctrl+g")} external editor`;
+	const tail = `${cancel} cancel  ${keyLabel(theme, appExternalEditorKeys()[0] ?? "f2")} external editor`;
 	const followUp = appFollowUpKeys();
 	const hint = term.prompt
 		? `${keyLabel(theme, "enter")} or ${keyLabel(theme, followUp[0]!)} submit  ${tail}`

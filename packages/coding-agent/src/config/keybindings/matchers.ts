@@ -29,10 +29,10 @@ export function appToolsExpandKeys(keybindings: KeybindingsManager = getKeybindi
 	return keys.length > 0 ? keys : ["ctrl+o"];
 }
 
-/** Effective external-editor keys: `app.editor.external`, or Ctrl+G when unbound. */
+/** Effective external-editor keys: `app.editor.external`, or F2 when unbound. */
 export function appExternalEditorKeys(keybindings: KeybindingsManager = getKeybindings()): readonly KeyId[] {
 	const keys = keybindings.keysFor("app.editor.external");
-	return keys.length > 0 ? keys : ["ctrl+g"];
+	return keys.length > 0 ? keys : ["f2"];
 }
 
 /**

@@ -156,9 +156,9 @@ describe("HookEditor key handling", () => {
 });
 
 describe("HookEditor prompt-style mode", () => {
-	it("opens the external editor on Ctrl+G and submits its text", async () => {
+	it("opens the external editor on F2 and submits its text", async () => {
 		const externalEditor = vi.fn(async (text: string) => `${text} edited`);
-		const { editor, onSubmit } = drive("draft", ["\x07"], { promptStyle: true, externalEditor });
+		const { editor, onSubmit } = drive("draft", ["\x1bOQ"], { promptStyle: true, externalEditor });
 		// The edited text lands in the continuation after the editor's promise.
 		await externalEditor.mock.results[0]?.value;
 		await Promise.resolve();
