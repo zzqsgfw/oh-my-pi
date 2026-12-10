@@ -14565,6 +14565,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.agent.followUp(message);
 				} else this.#recordWithoutTurn([message]);
 			}
+		} catch (error) {
+			// A person stopping the turn is best-effort cleanup, not a fatal
+			// session error. The provider/session has already been signalled to
+			// stop; a racing agent_end or subagent unwind must not reject the
+			// UI's fire-and-forget abort promise into postmortem.
+			if (!userInterrupt) throw error;
+			logger.warn("User interrupt abort cleanup failed; keeping the session alive", {
+				error: error instanceof Error ? error.message : String(error),
+			});
 		} finally {
 			this.#abortInProgress = false;
 			this.#drainStrandedQueuedMessages();
