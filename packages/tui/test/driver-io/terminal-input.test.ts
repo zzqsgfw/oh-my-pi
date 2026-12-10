@@ -457,6 +457,159 @@ describe("ProcessTerminalInput probe replies", () => {
 	});
 });
 
+describe("ProcessTerminalInput terminal responses", () => {
+	const replies = [
+		"\x1b]11;rgb:3838/0c0c/2a2a\x07",
+		"\x1b]11;rgb:3838/0c0c/2a2a\x1b\\",
+		"\x1b]10;rgb:ffff/ffff/ffff\x07",
+		"\x1b]12;rgb:0000/0000/0000\x1b\\",
+		"\x1b]4;0;rgb:0000/0000/0000\x07",
+		"\x1b[?1;2c",
+		"\x1b[>0;10;1c",
+		"\x1b[0n",
+		"\x1b[?2026;1$y",
+		"\x1b[?997;2n",
+	];
+
+	it("consumes every reply at every split boundary and byte by byte", async () => {
+		for (const reply of replies) {
+			for (let cut = 1; cut < reply.length; cut++) {
+				const h = await started();
+				h.feed(reply.slice(0, cut), reply.slice(cut));
+				expect(h.received).toEqual([]);
+			}
+			const h = await started();
+			h.bytes(reply);
+			expect(h.received).toEqual([]);
+		}
+	});
+
+	it.each([
+		["before the blue channel", ["\x1b]11;rgb:3838/0c0c", "/2a2a", "\x07"]],
+		["inside the blue channel", ["\x1b]11;rgb:3838/0c0c/2a", "2a", "\x07"]],
+		["between ESC and ST", ["\x1b]11;rgb:3838/0c0c/2a2a", "\x1b", "\\"]],
+	])("consumes the OSC 11 example split %s", async (_name, reads) => {
+		const h = await started();
+		h.feed(...reads);
+		expect(h.received).toEqual([]);
+		expect(h.input.capabilities.background).toEqual({ r: 56, g: 12, b: 42 });
+	});
+
+	it("takes a split cursor report as the reply to its query, never as a key", async () => {
+		const h = begin();
+		const position = h.input.queryCursor();
+		h.bytes("\x1b[12;40R");
+		expect(await position).toEqual({ row: 11, col: 39 });
+		expect(h.received).toEqual([]);
+	});
+
+	it("consumes introducer-less echoes at every split, tails included", async () => {
+		const echoes = [
+			"rgb:3838/0c0c/2a2a",
+			"gb:3030/0a0a/2424",
+			"11;rgb:3838/0c0c/2a2a",
+			"1;rgb:3030/0a0a/2424/2a2a\x07",
+			"];gb:3030/0a0a/2424",
+			"?62;22c",
+			">0;10;1c",
+		];
+		for (const echo of echoes) {
+			for (let cut = 1; cut < echo.length; cut++) {
+				const h = await started();
+				h.feed(echo.slice(0, cut), echo.slice(cut));
+				expect(h.received).toEqual([]);
+			}
+			const h = await started();
+			h.bytes(echo);
+			expect(h.received).toEqual([]);
+		}
+	});
+
+	it("discards an unterminated reply on timeout instead of typing its tail", async () => {
+		const h = await started();
+		h.feed("1;rgb:3030/0a0a/");
+		h.clock.advance(250);
+		expect(h.received).toEqual([]);
+		h.feed("2424/2a2a\x07");
+		expect(h.received).toEqual([]);
+	});
+
+	it("discards a torn string or report at its timeout and its late terminator", async () => {
+		const string = await started();
+		string.feed("\x1b]11;rgb:3838/0c0c");
+		string.clock.advance(1000);
+		string.feed("/2a2a\x07");
+		expect(string.received).toEqual([]);
+
+		const report = await started();
+		report.feed("\x1b[?62;");
+		report.clock.advance(1000);
+		report.feed("22c");
+		expect(report.received).toEqual([]);
+	});
+
+	it("keeps typed text, control keys and sequences around replies", async () => {
+		const h = await started();
+		h.feed("hello ", "rgb");
+		h.clock.advance(30);
+		h.feed("\x07", "\x1b[A");
+		expect(h.ids()).toEqual(["h", "e", "l", "l", "o", "space", "r", "g", "b", "ctrl+g", "up"]);
+
+		const escaped = await started();
+		escaped.feed("\x1b");
+		escaped.clock.advance(20);
+		expect(escaped.ids()).toEqual(["escape"]);
+
+		const bare = await started();
+		bare.feed("\x07");
+		expect(bare.ids()).toEqual(["ctrl+g"]);
+	});
+
+	it("keeps Alt chords whose introducer can start a reply string", async () => {
+		const h = await started();
+		h.feed("\x1b]x");
+		h.clock.advance(20);
+		h.feed("\x1b_hello");
+		h.clock.advance(120);
+		h.feed("\x1bPword");
+		h.clock.advance(120);
+		expect(h.ids()).toEqual(["alt+]", "x", "alt+_", "h", "e", "l", "l", "o", "alt+shift+p", "w", "o", "r", "d"]);
+	});
+
+	it("keeps input that follows a reply in the same read", async () => {
+		const h = await started();
+		h.feed("\x1b]11;rgb:3838/0c0c/2a2a\x07hi");
+		expect(h.ids()).toEqual(["h", "i"]);
+	});
+
+	it("never filters escape-looking bytes inside a bracketed paste", async () => {
+		const body = "rgb:3838/0c0c/2a2a\x07more\x1b]11;rgb:ffff/ffff/ffff\x07";
+		const h = await started();
+		h.feed("\x1b[200~rgb:3838/0c0c/2a2a\x07", "more\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[201~");
+		expect(h.received).toEqual([{ type: "paste", paste: { text: body } }]);
+	});
+
+	it("keeps the drain open while a reply is mid-sequence", async () => {
+		const h = await started();
+		const drained = h.input.drainInput(async () => {});
+		let finished = false;
+		void drained.then(() => {
+			finished = true;
+		});
+		// A cooked echo of a color reply split before its tail: without the
+		// reply context the drain's 50ms idle would hand the tail to the editor.
+		h.feed("1;rgb:3030/0a0a/");
+		h.clock.advance(60);
+		await Promise.resolve();
+		expect(finished).toBe(false);
+		h.feed("2424/2a2a\x07");
+		h.clock.advance(50);
+		await drained;
+		expect(finished).toBe(true);
+		await h.input.stop();
+	});
+});
+
 describe("ProcessTerminalInput input, resize, title and mouse", () => {
 	it("delivers keys, pastes, mouse and focus to listeners", () => {
 		const h = begin();
@@ -564,6 +717,74 @@ describe("ProcessTerminalInput terminal quirks", () => {
 		const h = await started();
 		h.feed("];gb:3030/0a0a/", "2424");
 		expect(h.ids()).toEqual([]);
+	});
+
+	it("drops a split color reply whose OSC index prefix survived", async () => {
+		const h = await started();
+		h.feed("1;rgb:3030/0a0a/", "2424");
+		expect(h.ids()).toEqual([]);
+	});
+
+	it("does not turn a split OSC terminator into ctrl+g", async () => {
+		const h = await started();
+		h.feed("1;rgb:3030/0a0a/2424");
+		h.feed("\x07");
+		expect(h.ids()).toEqual([]);
+	});
+
+	it("does not turn an OSC terminator after a split residue into ctrl+g", async () => {
+		const h = await started();
+		h.feed("1;rgb:3030/0a0a/2424");
+		h.feed("/2a2a");
+		h.feed("\x07");
+		expect(h.ids()).toEqual([]);
+	});
+
+	it("drops a color reply tail and BEL arriving in the same read", async () => {
+		const h = await started();
+		h.feed("1;rgb:3030/0a0a/2424/2a2a\x07");
+		expect(h.ids()).toEqual([]);
+	});
+
+	it("sends no probe from any entry point under VTE and consumes late replies", async () => {
+		const h = await started({ env: { ...process.env, VTE_VERSION: "6800" } });
+		const out = h.out();
+		// Startup, background refresh, scheme ownership, mode queries, glyph and
+		// notification probes: none may write a query a VTE host can echo back.
+		for (const query of [
+			"\x1b]10;?",
+			"\x1b]11;?",
+			"\x1b]12;?",
+			"\x1b[6n",
+			"\x1b[c",
+			"\x1b[?u",
+			"\x1b[?996n",
+			"\x1b[>0q",
+			"\x1b[16t",
+			"\x1b[?2026$p",
+			"\x1b[?2048$p",
+			"\x1b[?2031$p",
+			"\x1b[?2027$p",
+			"\x1b[?2;1;0S",
+			"\x1b_25a1;s",
+			"\x1b]99;",
+		]) {
+			expect(out).not.toContain(query);
+		}
+		h.writes.length = 0;
+		h.input.refreshAppearance();
+		h.clock.advance(10_000);
+		expect(h.backgroundQueries()).toBe(0);
+		expect(h.out()).not.toContain("\x1b]11;?");
+		// A query a previous program left in flight, and a cooked-mode echo of
+		// one, are both consumed or dropped.
+		h.feed(
+			"\x1b]11;rgb:3838/0c0c/2a2a\x07",
+			"\x1b[?1;2c\x1b[>0;10;1c\x1b[0n",
+			"\x1b[12;40R",
+			"11;rgb:3838/0c0c/2a2a\x07",
+		);
+		expect(h.received).toEqual([]);
 	});
 
 	it("re-asserts bracketed paste once the terminal confirms it, outside multiplexers too", async () => {

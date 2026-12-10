@@ -18,6 +18,7 @@ import type { InputEvent, TerminalCapabilities } from "../contract";
 import { type Clock, systemClock } from "../input/clock";
 import { GLYPH_CONFIRMATION_CODEPOINT, GLYPH_SUPPORT_QUERY, glyphRegistrations, parseGlyphReply } from "../glyphs";
 import { InputDecoder, type InputDecoderOptions } from "../input/decoder";
+import { TSP_OPENERS } from "../input/tsp";
 import type { TerminalReply } from "../input/replies";
 import type {
 	CursorShape,
@@ -114,22 +115,6 @@ const nativeConsoleMode: ConsoleMode = {
 };
 
 const DA1 = "\x1b[c";
-/** A terminal's OSC 10/11/12 reply, including the partial forms an echoed reply leaves behind. */
-/** A cooked-mode echo can lose the leading r (or rg) of rgb:. */
-const COLOR_REPLY_PAYLOAD = "(?:r?g?b):[0-9a-f]{1,4}(?:\\/[0-9a-f]{1,4}){2}";
-const STRAY_COLOR_REPLY = new RegExp(`(?:\\x1b)?\\]1[012];${COLOR_REPLY_PAYLOAD}(?:\\x07|\\x1b\\\\)?`, "i");
-/**
- * The same reply with ESC already stripped by the PTY. A split reply can leave
- * the bare rgb payload plus neighboring OSC/DA1 residue; drop the whole run so
- * it cannot become keystrokes.
- */
-const PLAIN_COLOR_REPLY = new RegExp(
-	`(?:\\x1b\\])?[;\\[\\]]*(?:[0-9a-f]{1,4}[\\/;\\[\\]]*)*${COLOR_REPLY_PAYLOAD}[0-9a-f\\/;\\[\\]]*(?:\\x07|\\x1b\\\\)?`,
-	"gi",
-);
-/** A partial color reply at the end of a read; hold it until the next read completes it. */
-const PARTIAL_COLOR_ECHO = /(?:[;[\]]*)(?:r?g?b):[0-9a-f]{0,4}(?:\/[0-9a-f]{0,4}){0,2}$/i;
-const COLOR_ECHO_HOLD_MS = 30;
 /** Bound a shutdown drain even on a silent terminal. After the barrier, wait out one quiet input window. */
 const DRAIN_MAX_MS = 1000;
 const DRAIN_IDLE_MS = 50;
@@ -192,6 +177,676 @@ function sameCapabilities(a: TerminalCapabilities, b: TerminalCapabilities): boo
 	return true;
 }
 
+/**
+ * A state the response filter holds input in. The filter owns only sequences
+ * that a terminal sends; key sequences belong to the decoder.
+ */
+type ResponseHold =
+	/** `ESC [` seen: the next byte decides between a private report and a key. */
+	| "csi-head"
+	/** A private CSI report (`ESC [ ? …`, `ESC [ > …`) without its final byte. */
+	| "csi-report"
+	/** An OSC/DCS/APC/PM/SOS string without its BEL/ST. */
+	| "string"
+	/** A recognized introducer-less color echo without its BEL/ST. */
+	| "echo"
+	/** A prefix that may become a reply, but is typed input if it does not. */
+	| "echo-prefix"
+	/** Discarding the tail of a string whose held prefix timed out. */
+	| "drop-string"
+	/** Discarding the tail of a report whose held prefix timed out. */
+	| "drop-csi"
+	/** Discarding the tail of an echo whose held prefix timed out. */
+	| "drop-echo";
+
+/** A recognized or possible terminal reply inside introducer-less input. */
+interface EchoCandidate {
+	readonly kind: "escape" | "color" | "csi" | "prefix";
+	readonly start: number;
+	/** For `color`, the index just past its `rgb:`/`gb:`/`b:` head; for `csi`, past its final byte. */
+	readonly end: number;
+}
+
+/**
+ * CSI final bytes a terminal sends in a report: DA1/DA2 (`c`), DSR (`n`),
+ * CPR (`R`), window size (`t`), graphics (`S`), DECRPM (`y`), kitty flags (`u`).
+ */
+const REPORT_FINALS = "cnRtSuy";
+/** A reply longer than this is torn protocol data, not a key. */
+const MAX_RESPONSE_BYTES = 4096;
+/** Longest introducer-less prefix held while it may still become a reply. */
+const MAX_ECHO_PREFIX = 16;
+/** How long a report-shaped sequence waits for its terminator before its tail is discarded. */
+const RESPONSE_HOLD_MS = 1000;
+/** How long a recognized echo waits for BEL/ST before its tail is discarded. */
+const ECHO_REPLY_HOLD_MS = 250;
+/** How long an ambiguous prefix is held; unresolved, it is emitted as typed input. */
+const ECHO_PREFIX_HOLD_MS = 30;
+/**
+ * Whether a partial OSC/DCS/APC string is a terminal reply ("yes"), may still
+ * become one ("maybe"), or is an Alt chord plus typing ("no"). Mirrors the
+ * input tokenizer's check so a non-reply string stays typed input.
+ */
+function stringReplyKind(head: string): "yes" | "maybe" | "no" {
+	if (TSP_OPENERS.some(opener => head.startsWith(opener))) return "yes";
+	if (TSP_OPENERS.some(opener => opener.startsWith(head))) return "maybe";
+	const intro = head[1];
+	const body = head.slice(2);
+	if (intro === "]") {
+		if (/^\d+;/.test(body)) return "yes";
+		return /^\d*$/.test(body) ? "maybe" : "no";
+	}
+	if (intro === "_") {
+		if (/^(G[a-z]=|25a1;)/.test(body)) return "yes";
+		return /^(G[a-z]?|2|25|25a|25a1)?$/.test(body) ? "maybe" : "no";
+	}
+	if (intro === "P") {
+		if (/^(>\||\d+[$+]r)/.test(body)) return "yes";
+		return /^(>|\d+[$+]?)?$/.test(body) ? "maybe" : "no";
+	}
+	return "no";
+}
+
+/** Whether an unparsed OSC carries a color-report selector (palette 4, foreground 10, background 11, cursor 12). */
+function isColorReplyOsc(raw: string): boolean {
+	if (!raw.startsWith("\x1b]")) return false;
+	const body = raw.endsWith("\x07") ? raw.slice(2, -1) : raw.endsWith("\x1b\\") ? raw.slice(2, -2) : raw.slice(2);
+	const separator = body.indexOf(";");
+	const selector = separator === -1 ? body : body.slice(0, separator);
+	return selector === "4" || selector === "10" || selector === "11" || selector === "12";
+}
+
+function isDigitCode(code: number): boolean {
+	return code >= 0x30 && code <= 0x39;
+}
+
+/** CSI parameter bytes (digits and the `; : < = > ?` separators/private markers). */
+function isCsiParam(code: number): boolean {
+	return code >= 0x30 && code <= 0x3f;
+}
+
+/** CSI intermediate bytes (`$`, space, …). */
+function isCsiIntermediate(code: number): boolean {
+	return code >= 0x20 && code <= 0x2f;
+}
+
+/**
+ * Bytes a cooked-mode echo of a color reply leaves behind: the rgb payload
+ * (hex, `/`), and the OSC/CSI residue around it (`; [ ] ? > = :`).
+ */
+function isEchoTail(code: number): boolean {
+	return (
+		isDigitCode(code) ||
+		(code >= 0x41 && code <= 0x46) ||
+		(code >= 0x61 && code <= 0x66) ||
+		code === 0x2f ||
+		code === 0x3a ||
+		code === 0x3b ||
+		code === 0x3d ||
+		code === 0x3e ||
+		code === 0x3f ||
+		code === 0x5b ||
+		code === 0x5d
+	);
+}
+
+/** A reply can start a new token; it cannot begin in the middle of a word. */
+function isTokenBoundary(text: string, at: number): boolean {
+	if (at === 0) return true;
+	const code = text.charCodeAt(at - 1);
+	return !(isDigitCode(code) || (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a));
+}
+
+/** Length of the OSC color payload head (`rgb:`, `gb:`, `b:`; a cooked echo can lose leading letters). */
+function colorHeadLength(text: string, at: number): number {
+	const head = text.slice(at, at + 4).toLowerCase();
+	if (head.startsWith("rgb:")) return 4;
+	if (head.startsWith("gb:")) return 3;
+	if (head.startsWith("b:")) return 2;
+	return 0;
+}
+
+/** End of a private CSI report starting at `at`, or null when it is not complete in `text`. */
+function csiReportEnd(text: string, at: number): number | null {
+	let end = at + 1;
+	while (end < text.length && isCsiParam(text.charCodeAt(end))) end++;
+	while (end < text.length && isCsiIntermediate(text.charCodeAt(end))) end++;
+	if (end >= text.length) return null;
+	return REPORT_FINALS.includes(text[end]!) ? end + 1 : null;
+}
+
+/**
+ * Whether `text` is a whole prefix of a reply a cooked pty could have left
+ * behind. `atStart` marks the first byte of a read: a bare `r`/`g`/`b` there
+ * may be the split head of `rgb:`; in the middle of a word it is a key.
+ */
+function isEchoPrefix(text: string, atStart: boolean): boolean {
+	if (text === "" || text.length > MAX_ECHO_PREFIX) return false;
+	let at = 0;
+	const first = text.charCodeAt(0);
+	if (first === 0x3f || first === 0x3e || first === 0x3d) {
+		// A private report: `?`/`>`/`=` and parameter/intermediate bytes only.
+		at = 1;
+		while (at < text.length && isCsiParam(text.charCodeAt(at))) at++;
+		while (at < text.length && isCsiIntermediate(text.charCodeAt(at))) at++;
+		return at === text.length;
+	}
+	while (at < text.length && (text[at] === "[" || text[at] === "]" || text[at] === ";")) at++;
+	let digits = 0;
+	while (at < text.length && isDigitCode(text.charCodeAt(at)) && digits < 2) {
+		at++;
+		digits++;
+	}
+	while (at < text.length && (text[at] === "[" || text[at] === "]" || text[at] === ";")) at++;
+	// Residue in front of the head (`11;`, `];`) makes even a bare head letter a
+	// reply prefix. A bare letter alone is an ordinary key and must not be held:
+	// only the rare `rg`/`rgb`/`gb` tokens are worth the wait.
+	const residue = at;
+	const rest = text.slice(at).toLowerCase();
+	if (rest === "") return residue > 0;
+	if (rest === "rg" || rest === "rgb" || rest === "gb") return true;
+	return (residue > 0 || atStart) && (rest === "r" || rest === "g" || rest === "b");
+}
+
+/** The first reply-shaped byte run in `text`, or a trailing prefix that may become one. */
+function findEchoCandidate(text: string): EchoCandidate | null {
+	for (let at = 0; at < text.length; at++) {
+		if (text.charCodeAt(at) === 0x1b) return { kind: "escape", start: at, end: at };
+		if (!isTokenBoundary(text, at)) continue;
+		const head = colorHeadLength(text, at);
+		if (head > 0) {
+			// A split reply leaves the tail of an earlier payload right before the
+			// next head (`…/2a2a]11;rgb:…`); it belongs to the reply too.
+			let start = at;
+			while (start > 0 && isEchoTail(text.charCodeAt(start - 1))) start--;
+			return { kind: "color", start, end: at + head };
+		}
+		const code = text.charCodeAt(at);
+		if (code === 0x3f || code === 0x3e || code === 0x3d) {
+			const end = csiReportEnd(text, at);
+			if (end !== null) return { kind: "csi", start: at, end };
+		}
+	}
+	// A reply split at the end of a read: hold the whole trailing token, but
+	// only from a boundary, so a word ending in `r`, `b` or a digit does not
+	// lose its head.
+	const from = Math.max(0, text.length - MAX_ECHO_PREFIX);
+	for (let start = from; start < text.length; start++) {
+		if (!isTokenBoundary(text, start)) continue;
+		if (isEchoPrefix(text.slice(start), start === 0)) return { kind: "prefix", start, end: start };
+	}
+	return null;
+}
+
+/**
+ * Consumes terminal replies before the key/text decoder.
+ *
+ * The decoder already reassembles escape sequences across reads. This filter
+ * covers the other half: a reply whose introducer was consumed by a cooked pty
+ * (or by the shell's line editor) arrives as plain text such as
+ * `11;rgb:3838/0c0c/2a2a` followed by BEL, and its tail no longer looks like a
+ * color payload. The machine:
+ *
+ * - holds report strings (OSC/DCS/APC/PM/SOS) until BEL/ST and private CSI
+ *   reports until their final byte, then hands the whole sequence to the
+ *   decoder, whose owners read it;
+ * - recognizes introducer-less color and private-CSI echoes, holds them across
+ *   reads through arbitrary residue and tails, and drops every held byte;
+ * - holds an incomplete sequence across reads and, on timeout, discards all of
+ *   it; only an ambiguous prefix that was never recognized as a reply is
+ *   emitted as typed input;
+ * - never emits a fragment of a recognized reply into the decoder.
+ *
+ * Bracketed paste bodies bypass the filter: their escapes are text.
+ */
+class TerminalResponseFilter {
+	readonly #clock: Clock;
+	readonly #emit: (text: string) => void;
+	readonly #echoConsumed: () => void;
+	readonly #decoderPending: () => boolean;
+	readonly #bytes = new TextDecoder();
+	#hold: ResponseHold | null = null;
+	#buffer = "";
+	/** A held string/echo ends with ESC: the next byte decides whether it is ST. */
+	#stEscape = false;
+	/** Whether the held string is a reply, may become one, or is an Alt chord. */
+	#stringReply: "yes" | "maybe" | "no" = "maybe";
+	#cancel: (() => void) | null = null;
+
+	constructor(clock: Clock, emit: (text: string) => void, echoConsumed: () => void, decoderPending: () => boolean) {
+		this.#clock = clock;
+		this.#emit = emit;
+		this.#echoConsumed = echoConsumed;
+		this.#decoderPending = decoderPending;
+	}
+
+	process(chunk: string | Uint8Array): void {
+		let text: string;
+		if (typeof chunk === "string") {
+			const tail = this.#bytes.decode();
+			text = tail + chunk;
+		} else {
+			text = this.#bytes.decode(chunk, { stream: true });
+		}
+		if (text === "") return;
+		if (this.#hold === null) this.#ground(text);
+		else this.#resume(text);
+	}
+
+	/** A recognized reply is mid-sequence: its tail must not reach a handoff target as text. */
+	get holdsReply(): boolean {
+		switch (this.#hold) {
+			case "string":
+			case "csi-report":
+			case "echo":
+			case "drop-string":
+			case "drop-csi":
+			case "drop-echo":
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	clear(): void {
+		this.#reset();
+		this.#bytes.decode();
+	}
+
+	#arm(ms: number): void {
+		this.#cancel?.();
+		this.#cancel = this.#clock.schedule(ms, this.#expire);
+	}
+
+	#reset(): void {
+		this.#cancel?.();
+		this.#cancel = null;
+		this.#hold = null;
+		this.#buffer = "";
+		this.#stEscape = false;
+		this.#stringReply = "maybe";
+	}
+
+	readonly #expire = (): void => {
+		this.#cancel = null;
+		const hold = this.#hold;
+		if (hold === "echo-prefix") {
+			// It never became a reply: this is typed input.
+			const text = this.#buffer;
+			this.#reset();
+			if (text) this.#emit(text);
+			return;
+		}
+		if (hold === "echo") {
+			// A recognized reply that never terminated: drop it, and keep
+			// dropping its tail until a terminator or a byte no reply contains.
+			this.#buffer = "";
+			this.#stEscape = false;
+			this.#hold = "drop-echo";
+			this.#echoConsumed();
+			this.#arm(RESPONSE_HOLD_MS);
+			return;
+		}
+		if (hold === "csi-head") {
+			// `ESC [` is also the head of a key: the decoder owns the ambiguity.
+			const text = this.#buffer;
+			this.#reset();
+			if (text) this.#emit(text);
+			return;
+		}
+		if (hold === "csi-report" || hold === "string") {
+			this.#buffer = "";
+			this.#stEscape = false;
+			this.#hold = hold === "string" ? "drop-string" : "drop-csi";
+			this.#arm(RESPONSE_HOLD_MS);
+			return;
+		}
+		// A drop mode with no terminator: resume filtering from a clean slate.
+		this.#reset();
+	};
+
+	#ground(text: string): void {
+		if (text === "") return;
+		if (this.#decoderPending()) {
+			this.#emit(text);
+			return;
+		}
+		const candidate = findEchoCandidate(text);
+		if (candidate === null) {
+			this.#emit(text);
+			return;
+		}
+		if (candidate.start > 0) this.#emit(text.slice(0, candidate.start));
+		const rest = text.slice(candidate.start);
+		if (candidate.kind === "escape") {
+			this.#startEscape(text, candidate.start);
+			return;
+		}
+		if (candidate.kind === "color") {
+			// Hold the residue and the head; consume the payload and its tails.
+			this.#buffer = rest.slice(0, candidate.end - candidate.start);
+			this.#hold = "echo";
+			this.#stEscape = false;
+			this.#echoRest(rest.slice(candidate.end - candidate.start));
+			return;
+		}
+		if (candidate.kind === "csi") {
+			// The complete private echo is recognized: drop it whole.
+			this.#echoConsumed();
+			const tail = rest.slice(candidate.end - candidate.start);
+			if (tail) this.#ground(tail);
+			return;
+		}
+		this.#buffer = rest;
+		this.#hold = "echo-prefix";
+		this.#arm(ECHO_PREFIX_HOLD_MS);
+	}
+
+	#startEscape(text: string, at: number): void {
+		const next = text[at + 1];
+		if (next === undefined) {
+			// A lone ESC is the Escape key; the decoder applies its timeout.
+			this.#emit(text.slice(at));
+			return;
+		}
+		if (next === "[") {
+			const third = text[at + 2];
+			if (third === undefined) {
+				this.#buffer = "\x1b[";
+				this.#hold = "csi-head";
+				this.#arm(RESPONSE_HOLD_MS);
+				return;
+			}
+			if (third === "?" || third === ">" || third === "=") {
+				this.#buffer = `\x1b[${third}`;
+				this.#hold = "csi-report";
+				this.#reportRest(text.slice(at + 3));
+				return;
+			}
+			// Keys, mouse, paste markers and application CSIs: the decoder
+			// already reassembles these across reads.
+			this.#emit(text.slice(at));
+			return;
+		}
+		if (next === "]" || next === "P" || next === "_") {
+			this.#buffer = `\x1b${next}`;
+			this.#hold = "string";
+			this.#stEscape = false;
+			this.#stringReply = "maybe";
+			this.#stringRest(text.slice(at + 2));
+			return;
+		}
+		// SS3, Alt chords and other two-byte sequences: the decoder knows them.
+		this.#emit(text.slice(at));
+	}
+
+	#stringRest(text: string): void {
+		let at = 0;
+		while (at < text.length) {
+			if (this.#stEscape) {
+				if (text[at] === "\\") {
+					const complete = `${this.#buffer}\\`;
+					this.#reset();
+					this.#emit(complete);
+					if (at + 1 < text.length) this.#ground(text.slice(at + 1));
+					return;
+				}
+				// An ESC that is not ST tears the string. Hand the whole head back:
+				// the tokenizer drops a reply and keeps an Alt chord as a key.
+				const torn = this.#buffer + text.slice(at);
+				this.#reset();
+				this.#emit(torn);
+				return;
+			}
+			const ch = text[at];
+			if (ch === "\x07") {
+				const complete = `${this.#buffer}\x07`;
+				this.#reset();
+				this.#emit(complete);
+				if (at + 1 < text.length) this.#ground(text.slice(at + 1));
+				return;
+			}
+			if (ch === "\x1b") {
+				this.#stEscape = true;
+				this.#buffer += ch;
+				at++;
+				continue;
+			}
+			this.#buffer += ch;
+			at++;
+			if (this.#buffer.length > MAX_RESPONSE_BYTES) {
+				this.#buffer = "";
+				this.#hold = "drop-string";
+				this.#stEscape = false;
+				this.#arm(RESPONSE_HOLD_MS);
+				return;
+			}
+		}
+		this.#stringReply = stringReplyKind(this.#buffer);
+		if (this.#stringReply !== "yes") {
+			// Not a proven reply (`ESC ] x` Alt chord, or a head the tokenizer
+			// already knows how to time): the decoder owns that ambiguity.
+			const textBuf = this.#buffer;
+			this.#reset();
+			this.#emit(textBuf);
+			return;
+		}
+		this.#arm(RESPONSE_HOLD_MS);
+	}
+
+	#reportRest(text: string): void {
+		let at = 0;
+		while (at < text.length) {
+			const code = text.charCodeAt(at);
+			if (code >= 0x40 && code <= 0x7e) {
+				const complete = `${this.#buffer}${text[at]}`;
+				this.#reset();
+				this.#emit(complete);
+				if (at + 1 < text.length) this.#ground(text.slice(at + 1));
+				return;
+			}
+			if (code === 0x1b || code < 0x20) {
+				// A control byte tears the report; the byte itself is app input.
+				const tail = text.slice(at);
+				this.#reset();
+				this.#ground(tail);
+				return;
+			}
+			this.#buffer += text[at];
+			at++;
+			if (this.#buffer.length > MAX_RESPONSE_BYTES) {
+				this.#buffer = "";
+				this.#hold = "drop-csi";
+				this.#arm(RESPONSE_HOLD_MS);
+				return;
+			}
+		}
+		this.#arm(RESPONSE_HOLD_MS);
+	}
+
+	#echoRest(text: string): void {
+		let at = 0;
+		while (at < text.length) {
+			const code = text.charCodeAt(at);
+			if (code === 0x07) {
+				this.#completeEcho();
+				if (at + 1 < text.length) this.#ground(text.slice(at + 1));
+				return;
+			}
+			if (code === 0x1b) {
+				if (at + 1 >= text.length) {
+					// The ST may be split between ESC and `\`.
+					this.#buffer += text[at];
+					this.#stEscape = true;
+					this.#arm(ECHO_REPLY_HOLD_MS);
+					return;
+				}
+				if (text[at + 1] === "\\") {
+					this.#completeEcho();
+					if (at + 2 < text.length) this.#ground(text.slice(at + 2));
+					return;
+				}
+				// Not ST: the reply ends here; an ESC starts the next sequence.
+				this.#completeEcho();
+				this.#ground(text.slice(at));
+				return;
+			}
+			if (isEchoTail(code)) {
+				this.#buffer += text[at];
+				at++;
+				continue;
+			}
+			// A byte no color reply/tail contains ends the echo. The byte is
+			// user input or the next sequence; the reply itself is dropped.
+			this.#completeEcho();
+			this.#ground(text.slice(at));
+			return;
+		}
+		this.#arm(ECHO_REPLY_HOLD_MS);
+	}
+
+	#completeEcho(): void {
+		const held = this.#buffer;
+		this.#reset();
+		if (held) this.#echoConsumed();
+	}
+
+	#dropString(text: string): void {
+		let at = 0;
+		while (at < text.length) {
+			if (this.#stEscape) {
+				if (text[at] === "\\") {
+					this.#reset();
+					if (at + 1 < text.length) this.#ground(text.slice(at + 1));
+					return;
+				}
+				this.#stEscape = false;
+			}
+			const ch = text[at];
+			if (ch === "\x07") {
+				this.#reset();
+				if (at + 1 < text.length) this.#ground(text.slice(at + 1));
+				return;
+			}
+			if (ch === "\x1b") this.#stEscape = true;
+			at++;
+		}
+		this.#arm(RESPONSE_HOLD_MS);
+	}
+
+	#dropCsi(text: string): void {
+		for (let at = 0; at < text.length; at++) {
+			const code = text.charCodeAt(at);
+			if (code >= 0x40 && code <= 0x7e) {
+				this.#reset();
+				if (at + 1 < text.length) this.#ground(text.slice(at + 1));
+				return;
+			}
+			if (code === 0x1b || code < 0x20) {
+				const tail = text.slice(at);
+				this.#reset();
+				this.#ground(tail);
+				return;
+			}
+		}
+		this.#arm(RESPONSE_HOLD_MS);
+	}
+
+	#dropEcho(text: string): void {
+		let at = 0;
+		while (at < text.length) {
+			const code = text.charCodeAt(at);
+			if (this.#stEscape) {
+				if (text[at] === "\\") {
+					this.#reset();
+					if (at + 1 < text.length) this.#ground(text.slice(at + 1));
+					return;
+				}
+				this.#stEscape = false;
+			}
+			if (code === 0x07) {
+				this.#reset();
+				if (at + 1 < text.length) this.#ground(text.slice(at + 1));
+				return;
+			}
+			if (code === 0x1b) {
+				this.#stEscape = true;
+				at++;
+				continue;
+			}
+			if (isEchoTail(code)) {
+				at++;
+				continue;
+			}
+			const tail = text.slice(at);
+			this.#reset();
+			this.#ground(tail);
+			return;
+		}
+		this.#arm(RESPONSE_HOLD_MS);
+	}
+
+	#resume(text: string): void {
+		if (this.#hold === "echo" && this.#stEscape) {
+			this.#stEscape = false;
+			if (text[0] === "\\") {
+				this.#completeEcho();
+				if (text.length > 1) this.#ground(text.slice(1));
+				return;
+			}
+			// The ESC was the Escape key, not ST: end the reply and hand it back.
+			this.#completeEcho();
+			this.#ground(`\x1b${text}`);
+			return;
+		}
+		switch (this.#hold) {
+			case "echo":
+				this.#echoRest(text);
+				return;
+			case "echo-prefix": {
+				// Reconsider the held prefix with the new bytes from the ground.
+				const combined = this.#buffer + text;
+				this.#reset();
+				this.#ground(combined);
+				return;
+			}
+			case "string":
+				this.#stringRest(text);
+				return;
+			case "csi-head":
+				this.#csiHeadRest(text);
+				return;
+			case "csi-report":
+				this.#reportRest(text);
+				return;
+			case "drop-string":
+				this.#dropString(text);
+				return;
+			case "drop-csi":
+				this.#dropCsi(text);
+				return;
+			case "drop-echo":
+				this.#dropEcho(text);
+				return;
+		}
+	}
+
+	#csiHeadRest(text: string): void {
+		const ch = text[0];
+		if (ch === "?" || ch === ">" || ch === "=") {
+			this.#buffer += ch;
+			this.#hold = "csi-report";
+			this.#reportRest(text.slice(1));
+			return;
+		}
+		// `ESC [` followed by anything else is a key or an app CSI; the decoder
+		// reassembles the whole sequence (and any text after it).
+		const complete = this.#buffer + text;
+		this.#reset();
+		this.#emit(complete);
+	}
+}
+
 export class ProcessTerminalInput implements TerminalInput {
 	readonly #port: TerminalPort;
 	readonly #stdin: TtyInput;
@@ -212,6 +867,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	readonly #consoleMode: ConsoleMode;
 	/** OSC 11 answers describe the terminal (Zellij on macOS breaks the passthrough). */
 	readonly #backgroundTrusted: boolean;
+	/** VTE replies to startup probes can be echoed into the composer; do not probe it. */
+	readonly #noProbes: boolean;
 	/** A multiplexer answers CSI ?996n with its own light/dark mode (Zellij); see `multiplexerOwnsColorScheme`. */
 	readonly #schemeOwner: boolean;
 	/** In-band reports yield to the pty size once they disagree for long (see `#armHerdrSettle`). */
@@ -262,8 +919,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	// Appearance.
 	#backgroundQuery: Sentinel | null = null;
 	#backgroundQueued = false;
-	#colorEcho = "";
-	#colorEchoTimer: ReturnType<typeof setTimeout> | null = null;
+	/** Terminal replies (and cooked-mode echoes of them) are consumed here, never decoded as keys. */
+	readonly #responses: TerminalResponseFilter;
 	#schemeDebounce: (() => void) | null = null;
 	/** Last CSI ?997 report from a multiplexer that owns the color scheme; it outranks OSC 11 luminance. */
 	#reportedDark: boolean | null = null;
@@ -319,6 +976,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#tmux = options.tmux ?? spawnTmux;
 		this.#consoleMode = options.consoleMode ?? nativeConsoleMode;
 		this.#backgroundTrusted = !(this.#platform === "darwin" && hasMultiplexerSession("zellij", env));
+		this.#noProbes = Boolean(env.VTE_VERSION);
 		this.#schemeOwner = multiplexerOwnsColorScheme(env);
 		// A grid-owning multiplexer inside the Herdr terminal (one known only by TERM
 		// included) owns its own pty, so its reports keep their precedence.
@@ -334,6 +992,13 @@ export class ProcessTerminalInput implements TerminalInput {
 			{ ...options.decoder, clock: this.#clock, backspaceIsCtrl: rawBackspaceIsCtrl(env) },
 		);
 		this.#decoder.isStalled = options.isLoopStalled;
+		this.#responses = new TerminalResponseFilter(
+			this.#clock,
+			text => this.#decoder.process(text),
+			() => this.#clearEchoedLine(),
+			() => this.#decoder.pending !== "",
+		);
+		this.#syncCprPending();
 	}
 
 	get columns(): number {
@@ -418,8 +1083,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		const background = this.#queryBackground();
 		// A multiplexer that owns the color scheme answers CSI ?996n itself; that
 		// CSI ?997 reply then outranks the forwarded OSC 11 background.
-		if (this.#schemeOwner) this.#port.write("\x1b[?996n");
-		const modes = this.#probe(this.#modeQueries(), () => this.#modesSettled());
+		if (this.#schemeOwner && !this.#noProbes) this.#port.write("\x1b[?996n");
+		// Build the mode queries only when they can be sent: building marks the
+		// hello/glyph/notification probes as outstanding even if nothing is written.
+		const modes = this.#noProbes ? Promise.resolve() : this.#probe(this.#modeQueries(), () => this.#modesSettled());
 		this.#port.write(PROBE_GUARD_END);
 
 		const { promise: timeout, resolve } = Promise.withResolvers<void>();
@@ -428,9 +1095,9 @@ export class ProcessTerminalInput implements TerminalInput {
 		cancel();
 		this.#startup = false;
 		if (this.#env.VTE_VERSION) {
-			// GNOME Terminal/VTE leaves a stale shebang/shell row under the TUI.
-			// Erase the last row once, without moving the app's cursor.
-			this.#port.write(`\x1b7\x1b[${this.#size.rows};1H\x1b[2K\x1b8`);
+			// VTE can leave old color replies and shell rows in the scrollback.
+			// Start every session on an erased screen.
+			this.#port.write("\x1b[2J\x1b[3J\x1b[H");
 		}
 	}
 
@@ -445,7 +1112,7 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.stop();
 			return flush();
 		}
-		const fence = this.#capabilities.tsp || this.tspExpected;
+		const fence = !this.#noProbes && (this.#capabilities.tsp || this.tspExpected);
 		let pending = fence ? this.#unansweredDa1 + 1 : 0;
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
 		let flushed = false;
@@ -461,7 +1128,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		const activity = (): void => {
 			if (!flushed || finished || pending > 0) return;
 			cancelIdle?.();
-			cancelIdle = this.#clock.schedule(DRAIN_IDLE_MS, finish);
+			// A terminal reply split across reads is still in flight: its tail
+			// belongs here, not to the program that takes over the pty. Poll
+			// until it terminates or the drain deadline ends.
+			cancelIdle = this.#clock.schedule(DRAIN_IDLE_MS, this.#responses.holdsReply ? activity : finish);
 		};
 		this.#drain = {
 			promise,
@@ -513,7 +1183,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		} finally {
 			this.#drain?.finish();
 			this.#drain = undefined;
-			this.#flushColorEcho();
+			this.#responses.clear();
 			this.#decoder.clear();
 			this.#stdin.off("data", this.#onData);
 			this.#stdin.off("end", this.#onEnd);
@@ -589,7 +1259,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	}
 
 	refreshAppearance(): void {
-		if (!this.#started) return;
+		// VTE can echo a color reply into the composer; it gets no probe at all.
+		if (!this.#started || this.#noProbes) return;
 		if (this.#multiplexer === "tmux" && this.#backgroundTrusted) {
 			this.#port.write(wrapPassthrough("\x1b]11;?\x07", "tmux"));
 			this.#schedule(TMUX_BACKGROUND_CACHE_MS, () => void this.#queryBackground());
@@ -630,6 +1301,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	}
 
 	queryCursor(): Promise<{ readonly row: number; readonly col: number } | null> {
+		if (this.#noProbes) return Promise.resolve(null);
 		if (this.#cpr) return this.#cpr.promise;
 		const request = Promise.withResolvers<{ row: number; col: number } | null>();
 		this.#cpr = request;
@@ -733,60 +1405,17 @@ export class ProcessTerminalInput implements TerminalInput {
 		// Recover a mode the host reset before the user's next paste (not mid-paste: one write per read).
 		if (this.#drain) this.#drain.activity();
 		else if (this.#rearmPaste && !this.#decoder.inPaste) this.#port.write("\x1b[?2004h");
-		// A prompt or a split probe can leave the terminal's OSC 10/11/12
-		// reply in cooked-mode echo, with its ESC already consumed. Strip the
-		// plain fragment before it becomes keystrokes. Complete escape
-		// sequences still belong to the decoder: filtering them here would
-		// hide the reply from the capability probe.
-		const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-		if (text.includes("\x1b")) {
-			this.#flushColorEcho();
-			this.#decoder.process(chunk);
-			return;
-		}
-		this.#bufferPlainInput(text);
+		// A paste body is opaque text: its escape-looking bytes are content, not replies.
+		if (this.#decoder.inPaste) this.#decoder.process(chunk);
+		else this.#responses.process(chunk);
+		// The filter may have just completed a reply the drain was waiting for.
+		if (this.#drain) this.#drain.activity();
 	};
-
-	#clearColorEchoTimer(): void {
-		if (this.#colorEchoTimer !== null) {
-			clearTimeout(this.#colorEchoTimer);
-			this.#colorEchoTimer = null;
-		}
-	}
 
 	#clearEchoedLine(): void {
-		// The reply is already on the terminal's current line; erase it so
+		// The cooked echo is already on the terminal's current line; erase it so
 		// the next frame does not leave the raw rgb payload visible.
 		this.#port.write("\r\x1b[2K");
-	}
-
-	#flushColorEcho = (): void => {
-		this.#clearColorEchoTimer();
-		const pending = this.#colorEcho;
-		this.#colorEcho = "";
-		if (!pending) return;
-		const filtered = pending.replace(PLAIN_COLOR_REPLY, "");
-		if (!filtered && filtered !== pending) this.#clearEchoedLine();
-		if (filtered) this.#decoder.process(filtered);
-	};
-
-	#bufferPlainInput(text: string): void {
-		this.#colorEcho += text;
-		const stripped = this.#colorEcho.replace(PLAIN_COLOR_REPLY, "");
-		if (stripped !== this.#colorEcho) {
-			this.#colorEcho = stripped;
-			if (!stripped) this.#clearEchoedLine();
-		}
-		const partial = PARTIAL_COLOR_ECHO.exec(this.#colorEcho);
-		if (partial && partial.index >= 0) {
-			const head = this.#colorEcho.slice(0, partial.index);
-			this.#colorEcho = this.#colorEcho.slice(partial.index);
-			if (head) this.#decoder.process(head);
-			if (this.#colorEchoTimer !== null) clearTimeout(this.#colorEchoTimer);
-			this.#colorEchoTimer = setTimeout(this.#flushColorEcho, COLOR_ECHO_HOLD_MS);
-			return;
-		}
-		this.#flushColorEcho();
 	}
 
 	#osSize(): { columns: number; rows: number } {
@@ -859,7 +1488,6 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#onInput(event: InputEvent): void {
 		if (!this.#started) return;
-		if (event.type === "osc" && STRAY_COLOR_REPLY.test(event.raw)) return;
 		if (event.type === "tsp" && event.verb === "r" && !this.#capabilities.tsp) {
 			try {
 				const reply = JSON.parse(event.body) as { r?: unknown };
@@ -875,6 +1503,7 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	/** Write `queries` followed by a DA1 sentinel; `onSettle` runs once its answer (or the expiry) arrives. */
 	#probe(queries: string, onSettle: () => void): Promise<void> {
+		if (this.#noProbes) return Promise.resolve();
 		const { promise, resolve } = Promise.withResolvers<void>();
 		const sentinel: Sentinel = {
 			settled: false,
@@ -1029,7 +1658,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	/** CPR replies are only told apart from F3 with modifiers while one is awaited. */
 	#syncCprPending(): void {
 		const probing = this.#emojiProbe !== null && this.#emojiProbe.length < EMOJI_PROBE_REPORTS;
-		this.#decoder.cprPending = this.#cpr !== null || probing;
+		// VTE sends no CPR query, so a CPR-shaped report there is a late reply.
+		this.#decoder.cprPending = this.#noProbes || this.#cpr !== null || probing;
 	}
 
 	#pollAppearance(): void {
@@ -1043,7 +1673,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		if (!this.#started || !this.#backgroundTrusted) return Promise.resolve();
 		// VTE 0.68 (GNOME Terminal) can echo the OSC 11 reply while a cooked
 		// child owns the pty; skip the probe and keep the dark default.
-		if (this.#env.VTE_VERSION) {
+		if (this.#noProbes) {
 			this.#update({ dark: true });
 			return Promise.resolve();
 		}
@@ -1221,8 +1851,8 @@ export class ProcessTerminalInput implements TerminalInput {
 				return;
 			case "other":
 				if (this.#onGlyphReply(reply.raw)) return;
-				// A malformed color reply is probe noise, not app input.
-				if (STRAY_COLOR_REPLY.test(reply.raw)) return;
+				// A malformed OSC 4/10/11/12 report is probe noise, not app input.
+				if (isColorReplyOsc(reply.raw)) return;
 				// An OSC the driver has no use for (enhanced paste packets, app protocols): the app may.
 				if (reply.raw.startsWith("\x1b]")) this.#onInput({ type: "osc", raw: reply.raw });
 				return;
