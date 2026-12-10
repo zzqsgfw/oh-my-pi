@@ -293,6 +293,19 @@ describe("ComposerPredictionController", () => {
 		expect((signal.reason as DOMException).name).toBe("TimeoutError");
 	});
 
+	it("clears the deadline once a prediction settles early", async () => {
+		const { controller, reply, turns } = harness({ deadlineMs: 20 });
+		controller.request();
+		const signal = turns[0]!.options.signal!;
+
+		await reply(0, "now run the tests");
+		await Bun.sleep(50);
+
+		// A completed side request must not have its transport aborted by a
+		// deadline that was armed only for the still-running prediction.
+		expect(signal.aborted).toBe(false);
+	});
+
 	it("journals the request's usage on the branch it was made from, even when the reply is discarded", async () => {
 		const { controller, reply, usageEntries, firstLeafId, advance } = harness();
 		controller.request();
