@@ -159,7 +159,9 @@ export const KEYBINDINGS = {
 		description: "Approve a pending tool call",
 	},
 	"app.editor.external": {
-		defaultKeys: "ctrl+g",
+		// Not Ctrl+G: OSC replies end in BEL (0x07 = Ctrl+G) and an echoed reply
+		// would otherwise open nano by itself. F2 is never produced by a reply.
+		defaultKeys: "f2",
 		description: "Open external editor",
 	},
 	"app.local.open": {

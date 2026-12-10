@@ -340,7 +340,7 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 		if (edited !== null) edit({ text: edited, cursor: edited.length });
 	};
 	const placeholder = prompt ? "Type your answer" : "Type here";
-	const externalKey = appExternalEditorKeys()[0] ?? "ctrl+g";
+	const externalKey = appExternalEditorKeys()[0] ?? "f2";
 	// Ctrl+Q leads: Ctrl+Enter does not reach every terminal (#1903).
 	const followUpKeys = appFollowUpKeys();
 	const followUpKey = followUpKeys.includes("ctrl+q") ? "ctrl+q" : (followUpKeys[0] ?? "ctrl+q");

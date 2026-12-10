@@ -217,7 +217,7 @@ export class ExtensionUiController {
 	#toolUIContext: ExtensionUIContext | undefined;
 	constructor(private ctx: InteractiveModeContext) {}
 
-	/** Ctrl+G in a dialog editor: the editor gets the terminal, the TUI stops rendering and reading keys until it exits. */
+	/** F2 in a dialog editor: the editor gets the terminal, the TUI stops rendering and reading keys until it exits. */
 	#editDialogExternally = async (text: string): Promise<string | null> => {
 		const command = getEditorCommand();
 		return command ? this.ctx.suspend(() => openInEditor(command, text)) : null;
@@ -1583,7 +1583,7 @@ export class ExtensionUiController {
 		return Math.max(3, this.ctx.shell.size().rows - 12);
 	}
 
-	/** Show a multi-line editor for hooks (with Ctrl+G support). */
+	/** Show a multi-line editor for hooks (with F2 support). */
 	showHookEditor(
 		title: string,
 		prefill?: string,
