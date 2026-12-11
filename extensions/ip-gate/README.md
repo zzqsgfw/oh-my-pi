@@ -1,3 +1,9 @@
+> **Retired.** The lock-based gate in this extension has been replaced by the
+> built-in `/ip-gate` command backed by `packages/gate` / `omp-gate-container`
+> (docs/custom/omp-gate.md). This extension now only shows a migration notice;
+> `status` / `check` / `lock` / `on` / `off` / `unlock` are no longer registered.
+> The old `~/.omp/agent/ip-gate/state.json` is left untouched for stats.
+
 # /ip-gate — 出口 IP 门控
 
 锁定一次「可用出口」，之后每次请求 `openai-codex` / `openai` / `anthropic` / `antigravity-cli` 前自检；对不上或自检失败就**结束当前对话**（请求不发、进程不杀、会话可继续用）。
