@@ -30,14 +30,15 @@
 - gate 容器在三种模式下都保持运行。运行中的 OMP 进程 `PI_PROXY` 是启动快照，停容器会直接切断 provider 请求。
 - `off` 是用户模式，目标就是“gate 完全不影响你”；不是调参模式。
 - `dry-run` 是唯一的调参模式；因为检查仍在执行，指标才有意义。调参不能在 `off` 下进行（结果全是零）。
-- `/ip-gate update` 必须要求/进入 `dry-run`；结束应用配置后保持 `dry-run`，不自动 `on`。用户再决定 `off` 或 `on`。
-- `/ip-gate on` 需要用户确认；模型不得自行开启。
+- `/ip-gate update` 必须要求/进入 `dry-run`；调参结束由 finalizer 自动切 `on`（复用 `/ip-gate on` 的完整性、egress、purity、DNS、trace 校验）；校验失败或 gate 被外部切到 `off` 时留在原模式并明确报告。`/ip-gate update --stay-dry-run` 则结束时保持 `dry-run`。
+- `/ip-gate on` 仍然需要用户确认；模型不得直接调用 on 或 admin mode。唯一的例外是 update finalizer，它必须消费 tuning session token，且只按 update 时记录的目标模式执行。
 
 ## 3. 命令与 skill
 
 ```text
 /ip-gate status        # 读 gate /state，不调模型
-/ip-gate update        # 进入 dry-run，向当前模型发送 ip-gate-tuning skill prompt
+/ip-gate update [--stay-dry-run]
+                       # 进入 dry-run，发送 ip-gate-tuning skill prompt；默认结束后自动 on
 /ip-gate dry-run       # 切到 dry-run；检查/记录，不拦截
 /ip-gate off           # 切到 off；完全不影响 provider
 /ip-gate on            # 切到 on；先校验，再拦截
@@ -50,7 +51,8 @@
   - 当前模式必须为 `dry-run`；
   - 只允许改 `tunables`，不得改 `guardrails`；
   - 只允许通过 `omp gate bench` / `omp gate config apply` 工作；
-  - 不得执行 `/ip-gate on`。
+  - 结束后必须调用 `omp gate update finish --session-token <token>`；
+  - 不得直接执行 `/ip-gate on` 或调用 admin mode。
 
 ## 4. config.json
 
@@ -166,9 +168,10 @@
 3. 向当前模型发送 `ip-gate-tuning` skill prompt；模型通过以下命令工作：
    - `omp gate bench --json`：采集当前 gate 出口的完整 purity/DNS/trace 指标；
    - `omp gate bench --config <draft> --shadow`：用候选配置在独立 shadow gate 上测试，不影响 live 转发；
-   - `omp gate config apply --draft <path>`：校验 guardrails 和白名单后原子替换 config，备份旧文件。
+   - `omp gate config apply --draft <path>`：校验 guardrails 和白名单后原子替换 config，备份旧文件；
+   - `omp gate update finish --session-token <token>`：作为最后一步消费 tuning session。
 4. 模型只修改 `tuning.allowedPaths`；发现没有任何提升时，必须如实报告，不能改 guardrails。
-5. apply 结束保持 `dry-run`；用户检查 `/ip-gate status` 后决定 `/ip-gate off` 或 `/ip-gate on`。
+5. finalizer 消费 token 后：若 update 未带 `--stay-dry-run` 且 gate 仍在 `dry-run`，复用 `/ip-gate on` 的完整性、egress、purity、DNS、trace 校验并自动切 `on`；校验失败则保持 `dry-run` 并在最终报告里说明原因。`--stay-dry-run` 时只结束 session，模式不变。
 
 配置写入约束：
 
@@ -308,12 +311,14 @@ packages/gate/
 | 不通过时拒绝 | 是 | 否（只记录） | 否 |
 | 配置可写 | 否 | 仅 update skill/apply | 否 |
 | `/ip-gate update` 起点 | 自动切 dry-run | 允许 | 切换 dry-run |
+| `/ip-gate update` 终点 | 默认 finalizer 校验后自动 `on` | `--stay-dry-run` 保持 dry-run | finalizer 默认校验后自动 `on` |
 | 指标有意义 | 是 | 是 | 否（全零） |
 
 补充固定用例：
 
-- `update` 永远不会自动 `on`；结束后保持 `dry-run`。
-- `on` 必须用户确认，模型不能自行开启。
+- `update` 默认在 finalizer 校验通过后自动 `on`；校验失败或 gate 被外部改为 `off` 时保持原模式并报告。
+- 直接 `/ip-gate on` 仍必须用户确认；模型只能通过带 tuning session token 的 finalizer 触发 update 的自动开启。
+- `--stay-dry-run` 的 update 结束后保持 `dry-run`。
 - `off` 下调参得到零指标，命令应提示先切 `dry-run`。
 
 ### 11.3 关键断言

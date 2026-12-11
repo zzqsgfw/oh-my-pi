@@ -4,12 +4,15 @@
  *   omp gate bench [--json] [--config <draft> --shadow]
  *   omp gate config init
  *   omp gate config apply --draft <path> --session-token <token>
+ *   omp gate update finish --session-token <token>
  *
  * The command lives here (not in the slash-command layer) so the tuning skill
  * has a supported, testable entry point: bench never mutates live forwarding,
  * `config apply` enforces dry-run + guardrails + the tunable whitelist, and a
  * successful apply pushes `/admin/reload` so the live gate actually runs the
- * configuration the skill measured.
+ * configuration the skill measured. `update finish` consumes the tuning
+ * session and auto-enables the gate through the same checks as `/ip-gate on`,
+ * unless the update was started with `--stay-dry-run`.
  */
 
 import * as fs from "node:fs/promises";
@@ -17,18 +20,21 @@ import type { BenchResult, BenchRunner, ConfigStore, HostClient } from "../share
 import { type GatePaths, resolveGatePaths } from "../shared/paths";
 import { type Clock, type GateMode, SYSTEM_CLOCK } from "../shared/types";
 import { createBenchRunner, GateBenchError } from "./bench";
+import { type GateCommandOutput, type GateIntegrityStatus, runGateUpdateFinish } from "./commands";
 import { createHostClient } from "./client";
 import { GateConfigError, createFileConfigStore } from "./config";
 import { createInProcessShadowGateRunner, type InProcessShadowGateRunnerOptions } from "./shadow";
 import type { ShadowGateRunner } from "./bench";
 
 export const GATE_CLI_USAGE = [
-	"Usage: omp gate <bench|config>",
+	"Usage: omp gate <bench|config|update>",
 	"  bench [--json]                      full check from the live gate (default)",
 	"  bench --config <draft> --shadow     run the candidate config on an isolated shadow gate",
 	"  config init                         write the default config when none exists",
 	"  config apply --draft <path> --session-token <token>",
 	"                                      validate + atomically apply a tuning draft, then reload the live gate",
+	"  update finish --session-token <token>",
+	"                                      finish a tuning session; auto-enables after checks, or stays dry-run when the update used --stay-dry-run",
 	"Options: --gate-url <url> (default OMP_GATE_URL or config.gate.port), --json",
 ].join("\n");
 
@@ -42,6 +48,8 @@ export interface GateCliOptions {
 	draftPath?: string;
 	sessionToken?: string;
 	gateUrl?: string;
+	/** Test/embedded integrity override for `update finish`. */
+	verifyIntegrity?: () => Promise<GateIntegrityStatus>;
 	paths?: GatePaths;
 	env?: Record<string, string | undefined>;
 	store?: ConfigStore;
@@ -234,6 +242,32 @@ function formatApplyIssues(issues: readonly { path: string; message: string }[])
 	return issues.map(issue => `  - ${issue.path || "<config>"}: ${issue.message}`).join("\n");
 }
 
+async function runUpdateFinish(options: GateCliOptions, environment: Environment): Promise<GateCliResult> {
+	if (!options.sessionToken) return failure("update finish needs --session-token <token>");
+	const lines: string[] = [];
+	const runtime: GateCommandOutput = {
+		output: text => {
+			lines.push(text);
+		},
+	};
+	const result = await runGateUpdateFinish(runtime, options.sessionToken, {
+		paths: environment.paths,
+		env: environment.env,
+		store: environment.store,
+		clock: environment.clock,
+		client: options.client,
+		gateUrl: options.gateUrl,
+		requestTimeoutMs: options.timeoutMs,
+		verifyIntegrity: options.verifyIntegrity,
+	});
+	const text = lines.join("\n").trim();
+	return {
+		code: result.status === "finished" ? 0 : 1,
+		text: text || "update finish failed",
+		json: { ...result, output: lines },
+	};
+}
+
 async function runConfigApply(options: GateCliOptions, environment: Environment): Promise<GateCliResult> {
 	if (!options.draftPath) return failure("config apply needs --draft <path>");
 	if (!options.sessionToken) return failure("config apply needs --session-token <token>");
@@ -310,6 +344,10 @@ export async function runGateCli(options: GateCliOptions): Promise<GateCliResult
 			if (options.verb === "init") return await runConfigInit(environment);
 			if (options.verb === "apply") return await runConfigApply(options, environment);
 			return failure(`unknown config action: ${options.verb ?? "(none)"}\n${GATE_CLI_USAGE}`);
+		}
+		if (options.action === "update") {
+			if (options.verb === "finish") return await runUpdateFinish(options, environment);
+			return failure(`unknown update action: ${options.verb ?? "(none)"}\n${GATE_CLI_USAGE}`);
 		}
 		if (options.action === "help" || options.action === "") {
 			return { code: 0, text: GATE_CLI_USAGE };

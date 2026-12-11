@@ -22,7 +22,14 @@ describe("/ip-gate builtin", () => {
 		expect(spec).toBeDefined();
 		expect(spec?.allowArgs).toBe(true);
 		expect(spec?.subcommandOptional).toBe(true);
-		expect(spec?.subcommands?.map(command => command.name)).toEqual(["status", "update", "dry-run", "off", "on"]);
+		expect(spec?.subcommands?.map(command => command.name)).toEqual([
+			"status",
+			"update",
+			"dry-run",
+			"off",
+			"on",
+			"allow",
+		]);
 		expect(spec?.subcommands?.some(command => command.name === "lock")).toBe(false);
 		expect(BUILTIN_SLASH_COMMAND_RESERVED_NAMES.has("ip-gate")).toBe(true);
 	});
@@ -34,6 +41,7 @@ describe("/ip-gate builtin", () => {
 		expect(parseGateSlashVerb("dry-run")).toBe("dry-run");
 		expect(parseGateSlashVerb("off")).toBe("off");
 		expect(parseGateSlashVerb("on")).toBe("on");
+		expect(parseGateSlashVerb("allow")).toBe("allow");
 		expect(parseGateSlashVerb("lock")).toBeNull();
 	});
 
@@ -53,6 +61,7 @@ describe("/ip-gate builtin", () => {
 			gateUrl: "http://127.0.0.1:3128",
 			mode: "dry-run",
 			previousMode: "off",
+			finishMode: "on",
 		};
 		const built = buildGateTuningPrompt(plan);
 		expect(built.message.customType).toBe("skill-prompt");
@@ -62,7 +71,12 @@ describe("/ip-gate builtin", () => {
 		expect(built.message.content).toContain("ip-gate-tuning");
 		expect(built.message.content).toContain("/state/config.draft.json");
 		expect(built.message.content).toContain("secret-apply-token");
-		expect(built.message.content).toContain("Never run `/ip-gate on`");
+		expect(built.message.content).toContain("Never call `/ip-gate on`");
+		expect(built.message.content).toContain("omp gate update finish --session-token");
+		expect(built.message.content).toContain("after tuning: auto-on");
+		expect(built.message.content).toContain("final bench");
+		expect(built.message.content).toContain("Do not report a count of candidate tests");
+		expect(built.message.content).not.toContain("candidate runs:");
 		expect(built.message.content).not.toContain("description: Tune");
 		expect(built.queueChipText).toBe("/ip-gate update");
 	});
@@ -116,6 +130,60 @@ describe("/ip-gate builtin", () => {
 		expect(message.customType).toBe("skill-prompt");
 		expect(message.attribution).toBe("user");
 		expect(message.content).toContain("tune-test");
+	});
+
+	it("passes --stay-dry-run into the tuning session", async () => {
+		const config = createDefaultGateConfig();
+		const hash = hashGateConfig(config);
+		const state = emptyGateState("dry-run", hash, "2026-12-10T00:00:00.000Z");
+		const sent: { content: string }[] = [];
+		const seen: unknown[] = [];
+		const runtime = {
+			output: vi.fn(),
+			report: vi.fn(),
+			session: {
+				promptCustomMessage: vi.fn(async (message: { content: string }) => {
+					sent.push(message);
+					return true;
+				}),
+			},
+		} as unknown as SlashCommandRuntime;
+		const store = {
+			load: async () => ({ config, path: "/cfg/config.json", hash, guardrailHash: "g", raw: "" }),
+			createDraft: async (options?: { finishMode?: "on" | "dry-run" }) => {
+				seen.push(options);
+				return {
+					session: {
+						id: "tune-test",
+						token: "token-test",
+						draftPath: "/state/config.draft.json",
+						createdAt: "2026-12-10T00:00:00.000Z",
+						expiresAt: "2026-12-10T00:30:00.000Z",
+						guardrailHash: "g",
+						finishMode: options?.finishMode,
+					},
+					path: "/state/config.draft.json",
+					config,
+				};
+			},
+		} as unknown as ConfigStore;
+		const client = {
+			state: async () => state,
+			setMode: async () => state,
+			reload: async () => state,
+		} as unknown as HostClient;
+
+		const result = await handleIpGateSlashCommand({ args: "update --stay-dry-run" }, runtime, {
+			store,
+			client,
+			gateUrl: "http://127.0.0.1:3128",
+			verifyIntegrity: async () => ({ ok: true, reasons: [] }),
+		});
+
+		expect(result).toEqual({ consumed: true, agentInvoked: true });
+		expect(seen).toEqual([{ finishMode: "dry-run" }]);
+		expect(sent[0]?.content).toContain("after tuning: stay dry-run");
+		expect(sent[0]?.content).toContain("omp gate update finish --session-token");
 	});
 
 	it("refuses /ip-gate on when the host has no confirmation surface", async () => {

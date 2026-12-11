@@ -133,6 +133,8 @@ export interface GateRuntimeOptions {
 	/** Writable state directory; enables state.json persistence (and mode across restarts). */
 	stateDir?: string;
 	configPath?: string | null;
+	/** Trusted-provider allowlist file; read live by the server. */
+	allowlistPath?: string;
 	/** Bind address. The Docker image publishes only 127.0.0.1 from the host. */
 	listenHost?: string;
 	/** Listen port; 0 binds an ephemeral port (shadow benches). */
@@ -175,6 +177,7 @@ export async function startGateRuntime(options: GateRuntimeOptions): Promise<Gat
 			options.stateStore ??
 			(options.stateDir ? new FileGateStateStore({ path: path.join(options.stateDir, "state.json") }) : undefined),
 		configPath: options.configPath ?? undefined,
+		allowlistPath: options.allowlistPath,
 		listenHost: options.listenHost ?? "127.0.0.1",
 		port: options.port,
 		purity: initial.purity,

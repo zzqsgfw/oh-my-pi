@@ -8,7 +8,8 @@
  * model can drive `omp gate bench` / `omp gate config apply`.
  *
  * Safety rules enforced here:
- * - `update` requires/enters `dry-run` and can never enable the gate.
+ * - `update` requires/enters `dry-run`; its finalizer may auto-enable the gate
+ *   after the same checks as `on`, unless the update used `--stay-dry-run`.
  * - `on` needs an explicit user confirmation from the TUI; non-interactive
  *   hosts refuse it.
  * - There is no `lock` subcommand.
@@ -25,7 +26,7 @@ import type { SlashCommandResult, SlashCommandRuntime, SlashCommandSpec } from "
 const SKILL_NAME = "ip-gate-tuning";
 const SKILL_FALLBACK_FILE = "packages/gate/skills/ip-gate-tuning/SKILL.md";
 
-const GATE_VERBS = ["status", "update", "dry-run", "off", "on"] as const;
+const GATE_VERBS = ["status", "update", "dry-run", "off", "on", "allow"] as const;
 
 /** The skill body without its YAML frontmatter (the loader normally strips it). */
 function stripFrontmatter(text: string): string {
@@ -65,7 +66,9 @@ function tuningArgs(tuning: GateTuningPlan): string {
 		`tuning session: ${tuning.session.id} (expires ${tuning.session.expiresAt})`,
 		`apply token: ${tuning.session.token}`,
 		`previous mode: ${tuning.previousMode}`,
+		`after tuning: ${(tuning.finishMode ?? "on") === "on" ? "auto-on" : "stay dry-run"}`,
 		"Apply with: omp gate config apply --draft <draft> --session-token <apply token>",
+		"Finish with: omp gate update finish --session-token <apply token>",
 	].join("\n");
 }
 
@@ -121,10 +124,27 @@ export async function handleIpGateSlashCommand(
 		}
 		return usage(GATE_COMMAND_USAGE, runtime);
 	}
+	const args = command.args.trim().split(/\s+/).slice(1);
+	const updateFinishMode = verb === "update" && args.includes("--stay-dry-run") ? "dry-run" : "on";
+	const commandOptions = { ...options };
+	if (verb === "update") commandOptions.updateFinishMode = updateFinishMode;
+	if (verb === "allow") {
+		const first = args[0]?.toLowerCase();
+		if (first === "add" || first === "remove") {
+			commandOptions.allowAction = first;
+			commandOptions.allowProviders = args.slice(1);
+		} else if (!first || first === "list" || first === "status") {
+			commandOptions.allowAction = "list";
+		} else {
+			// `/ip-gate allow kimi-code deepseek wuji` is shorthand for add.
+			commandOptions.allowAction = "add";
+			commandOptions.allowProviders = args;
+		}
+	}
 	const result = await runGateCommand(
 		verb,
 		{ output: runtime.output, report: runtime.report, confirm: runtime.confirm },
-		options,
+		commandOptions,
 	);
 	if (result.status === "failed") return commandConsumed({ failed: true });
 	if (result.status === "tuning") {
@@ -150,10 +170,11 @@ export const BUILTIN_GATE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		subcommandOptional: true,
 		subcommands: [
 			{ name: "status", description: "Read gate state (no model call)" },
-			{ name: "update", description: "Enter dry-run and tune DNS with the ip-gate-tuning skill" },
+			{ name: "update", description: "Enter dry-run, tune DNS, then auto-enable unless --stay-dry-run" },
 			{ name: "dry-run", description: "Run checks and record metrics; never refuse" },
 			{ name: "off", description: "Pure forwarding; the gate does not affect provider traffic" },
 			{ name: "on", description: "Refuse traffic that fails egress/purity checks (asks first)" },
+			{ name: "allow", description: "List/add/remove trusted providers that skip gate checks" },
 		],
 		handle: (command, runtime) => handleIpGateSlashCommand(command, runtime),
 	},

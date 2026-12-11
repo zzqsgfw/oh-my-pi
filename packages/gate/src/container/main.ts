@@ -94,6 +94,7 @@ export async function main(): Promise<void> {
 			.update(raw ?? JSON.stringify(config))
 			.digest("hex");
 	const stateDir = process.env.OMP_GATE_STATE_DIR?.trim();
+	const allowlistPath = process.env.OMP_GATE_ALLOWLIST?.trim() || undefined;
 	const stateFile = stateDir ? path.join(stateDir, "state.json") : null;
 	// The user's mode choice survives container recreation; `OMP_GATE_MODE`
 	// stays an explicit override and `config.gate.defaultMode` only seeds a
@@ -109,6 +110,7 @@ export async function main(): Promise<void> {
 		adminToken,
 		stateDir,
 		configPath,
+		allowlistPath,
 		listenHost,
 		clock: SYSTEM_CLOCK,
 		logger,

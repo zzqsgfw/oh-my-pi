@@ -1,6 +1,6 @@
 ---
 name: ip-gate-tuning
-description: Tune the OMP gate's DNS and purity benchmarks in dry-run. Use when /ip-gate update asks you to improve cdnping / ip125 / ip.net.coffee / DNS-leak / trace metrics by changing only whitelisted tunables through `omp gate bench` and `omp gate config apply`.
+description: Tune the OMP gate's DNS and purity benchmarks in dry-run, then finish the update session. Use when /ip-gate update asks you to improve cdnping / ip125 / ip.net.coffee / DNS-leak / trace metrics by changing only whitelisted tunables through `omp gate bench` and `omp gate config apply`, and to finish with `omp gate update finish`.
 ---
 
 # IP gate tuning
@@ -17,7 +17,8 @@ and the one-shot apply token. Use them exactly; never edit the live config.
 
 1. Confirm the mode is `dry-run` (`/ip-gate status` or `omp gate bench --json`).
    If it is `on`, STOP and tell the user to switch to `dry-run` or `off` first.
-   Never change the mode yourself.
+   Never call `/ip-gate on` or the gate mode admin endpoint directly. The only
+   mode action you may take is the finalizer in step 7.
 2. Change only paths listed in `tuning.allowedPaths` (default: `dns.servers`,
    `dns.candidates`, `dns.protocol`, `dns.timeoutMs`, `dns.cacheTtlSec`).
 3. Never change guardrails: `egress.allowed`, `purity.hardFlags`,
@@ -29,7 +30,12 @@ and the one-shot apply token. Use them exactly; never edit the live config.
    with `omp gate config apply --draft <draft> --session-token <token>`.
 6. Stay inside the iteration budget (`tuning.maxIterations`); stop early when
    a change does not beat `tuning.minImprovement`.
-7. Finish in `dry-run`. Do not switch modes at the end.
+7. Finish by calling `omp gate update finish --session-token <apply token>` as
+   the last command of the tuning turn. The finalizer consumes the session and
+   either auto-enables the gate after the same integrity/egress/purity/DNS/trace
+   checks as `/ip-gate on`, or leaves it `dry-run` and reports why. If the
+   update was started with `--stay-dry-run`, it only finishes the session and
+   leaves the gate `dry-run`. Do not call any other mode-changing command.
 
 ## Commands
 
@@ -39,9 +45,13 @@ and the one-shot apply token. Use them exactly; never edit the live config.
   isolated shadow gate. Live forwarding must not change.
 - `omp gate config apply --draft <draft> --session-token <token>` — validates
   schema + guardrail hashes + the tunable whitelist, backs up the old config,
-  and atomically replaces it. The token is single-use and expires.
+  and atomically replaces it. The token is consumed for apply and the session
+  expires; the finalizer may still consume the same session until it expires.
 - `omp gate bench --json` again after apply — the live gate must reload the
   applied config before the final numbers mean anything.
+- `omp gate update finish --session-token <token>` — the required finalizer;
+  consumes the session, then auto-enables the gate after checks (or stays
+  `dry-run` for `--stay-dry-run` or a failed check).
 
 ## Benchmarks
 
@@ -69,16 +79,26 @@ IP itself, report "no improvement"; do not touch guardrails or thresholds.
 4. Apply the best draft with `omp gate config apply --draft <draft>
    --session-token <token>`.
 5. Re-run `omp gate bench --json` to confirm the live gate picked it up.
-6. Report baseline vs final metrics, every shadow run, the applied paths, and
-   any metric that did not improve.
+6. If a candidate never improves, keep the live config and state "no
+   improvement" in the report.
+7. As the last command, run `omp gate update finish --session-token <token>`.
+   Include its result in the report; if auto-on is blocked, report the final
+   mode as `dry-run` and the reason.
+8. Report the final `omp gate bench --json` results to the user: egress
+   IP/loc/colo/warp/gateway, purity sources and flags, DNS resolvers/leak,
+   traces, and api.openai.com. Include the applied config paths and final mode.
+   Do not report a count of candidate tests; the bench result is the deliverable.
 
 ## Report format
 
 ```text
-mode: dry-run (unchanged)
-baseline: egress=<ip> loc=<loc> trust=<n> risk=<n> dns=<resolvers> api.openai=<ok>
-candidate runs: <n>
-applied: <path> = <value> (prev <value>)
-final: <same fields as baseline>
+mode: on (auto) | dry-run (auto-on blocked: <reason>) | dry-run (--stay-dry-run)
+final bench:
+  egress: <ip> loc=<loc> colo=<colo> warp=<on/off> gateway=<on/off>
+  purity: cdnping=<country/risk/flags> ip125=<country/risk/flags> risk=<trust/risk/flags>
+  dns: <resolvers> cn=<yes/no> isps=<isps>
+  traces: chatgpt=<loc/colo> claude=<loc/colo> cloudflare=<loc/colo>
+  api.openai: ok | fail
+applied: <path> = <value> (prev <value>) | unchanged
 verdict: improved | no improvement | blocked (<reason>)
 ```

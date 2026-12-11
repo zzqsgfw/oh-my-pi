@@ -10,6 +10,7 @@ import {
 	parseGateCommand,
 	runGateCommand,
 	runGateStatus,
+	runGateUpdateFinish,
 } from "@oh-my-pi/omp-gate/host/commands";
 import { createFileConfigStore } from "@oh-my-pi/omp-gate/host/config";
 import { createFakeClock, makeFullCheck, makeVerdict, startFakeGate } from "./fake-gate";
@@ -169,10 +170,96 @@ describe("/ip-gate commands", () => {
 		if (result.status !== "tuning") return;
 		expect(result.tuning.mode).toBe("dry-run");
 		expect(result.tuning.previousMode).toBe("dry-run");
+		expect(result.tuning.finishMode).toBe("on");
 		expect(result.tuning.session.token.length).toBeGreaterThan(20);
 		expect(await exists(result.tuning.draftPath)).toBe(true);
 		expect(gate.state.mode).toBe("dry-run");
 		expect(gate.requests.some(request => request.path === "/admin/mode")).toBe(false);
+	});
+
+	it("update honors --stay-dry-run for the finalizer target", async () => {
+		const fixture = await setup();
+		const gate = fakeGate({ mode: "off" });
+		const runtime = makeRuntime();
+		const result = await runGateCommand("update", runtime, {
+			...optionsFor(fixture, gate),
+			updateFinishMode: "dry-run",
+		});
+
+		expect(result.status).toBe("tuning");
+		if (result.status !== "tuning") return;
+		expect(result.tuning.finishMode).toBe("dry-run");
+		expect(result.tuning.session.finishMode).toBe("dry-run");
+	});
+
+	it("update finish auto-enables after the same checks as on", async () => {
+		const fixture = await setup();
+		const gate = fakeGate({ mode: "dry-run" });
+		const draft = await fixture.store.createDraft({ finishMode: "on" });
+		const runtime = makeRuntime();
+
+		const result = await runGateUpdateFinish(runtime, draft.session.token, {
+			...optionsFor(fixture, gate),
+			verifyIntegrity: async () => ({ ok: true, reasons: [] }),
+		});
+
+		expect(result.status).toBe("finished");
+		expect(result.mode).toBe("on");
+		expect(gate.state.mode).toBe("on");
+		expect(gate.requests.some(request => request.path === "/admin/check")).toBe(true);
+		expect(runtime.lines.join("\n")).toContain("gate is on");
+	});
+
+	it("update finish leaves dry-run when the check fails and cannot be replayed", async () => {
+		const fixture = await setup();
+		const failed = makeVerdict("dry-run");
+		failed.ok = false;
+		failed.reason = "egress_ip_drift";
+		failed.problems = ["egress 198.51.100.9 is not in egress.allowed"];
+		const gate = fakeGate({ mode: "dry-run", verdict: failed });
+		const draft = await fixture.store.createDraft({ finishMode: "on" });
+		const runtime = makeRuntime();
+
+		const result = await runGateUpdateFinish(runtime, draft.session.token, {
+			...optionsFor(fixture, gate),
+			verifyIntegrity: async () => ({ ok: true, reasons: [] }),
+		});
+		expect(result.status).toBe("failed");
+		expect(result.mode).toBe("dry-run");
+		expect(gate.state.mode).toBe("dry-run");
+		expect(runtime.lines.join("\n")).toContain("auto-on was blocked");
+
+		const replay = await runGateUpdateFinish(makeRuntime(), draft.session.token, optionsFor(fixture, gate));
+		expect(replay.status).toBe("failed");
+		expect(replay.sessionId).toBeNull();
+	});
+
+	it("update finish respects --stay-dry-run", async () => {
+		const fixture = await setup();
+		const gate = fakeGate({ mode: "dry-run" });
+		const draft = await fixture.store.createDraft({ finishMode: "dry-run" });
+		const runtime = makeRuntime();
+
+		const result = await runGateUpdateFinish(runtime, draft.session.token, optionsFor(fixture, gate));
+		expect(result.status).toBe("finished");
+		expect(result.mode).toBe("dry-run");
+		expect(gate.state.mode).toBe("dry-run");
+		expect(gate.requests.some(request => request.path === "/admin/check")).toBe(false);
+		expect(runtime.lines.join("\n")).toContain("remains dry-run");
+	});
+
+	it("update finish does not override a gate that is off", async () => {
+		const fixture = await setup();
+		const gate = fakeGate({ mode: "off" });
+		const draft = await fixture.store.createDraft({ finishMode: "on" });
+		const runtime = makeRuntime();
+
+		const result = await runGateUpdateFinish(runtime, draft.session.token, optionsFor(fixture, gate));
+		expect(result.status).toBe("failed");
+		expect(result.mode).toBe("off");
+		expect(gate.state.mode).toBe("off");
+		expect(gate.requests.some(request => request.path === "/admin/check")).toBe(false);
+		expect(runtime.lines.join("\n")).toContain("auto-on skipped");
 	});
 
 	it("update enters dry-run first when the gate is off", async () => {

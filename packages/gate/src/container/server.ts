@@ -32,6 +32,7 @@ import type {
 } from "../shared/interfaces";
 import { GATE_ADMIN_ROUTES, GATE_ADMIN_TOKEN_HEADER } from "../shared/interfaces";
 import { createIpWatcher } from "../shared/ip-watch";
+import { GateAllowlistStore } from "./allowlist";
 import { evaluateDns, evaluatePurity, evaluateTraces } from "../shared/purity";
 import { createRefusalEvent, formatTarget } from "../shared/refusal";
 import {
@@ -94,6 +95,8 @@ export interface ContainerGateServerOptions extends GateServerOptions {
 	purityFactory?: (config: GateConfig) => PurityEvaluator | null;
 	/** Rebuild the full-check collector on `/admin/reload`. */
 	fullCheckFactory?: (config: GateConfig) => FullCheckProvider | null;
+	/** Trusted-provider allowlist file; read live, skipped checks only. */
+	allowlistPath?: string;
 }
 
 export interface FileGateStateStoreOptions {
@@ -250,6 +253,7 @@ export class ContainerGateServer implements GateServer {
 	private lastVerdict: GateVerdict | null = null;
 	private lastVerdictAtMs = 0;
 	private checkCacheMs: number;
+	private readonly allowlist: GateAllowlistStore;
 
 	constructor(options: ContainerGateServerOptions) {
 		if (!options.adminToken) throw new Error("adminToken is required");
@@ -281,6 +285,9 @@ export class ContainerGateServer implements GateServer {
 		this.dnsLeakProbe = options.dnsLeakProbe ?? null;
 		this.fullCheck = options.fullCheck ?? null;
 		this.checkCacheMs = Math.max(0, options.checkCacheMs ?? options.config.egress.freshnessMs);
+		this.allowlist = new GateAllowlistStore(options.allowlistPath, (message, fields) =>
+			this.log.warn(message, fields),
+		);
 		this.ownsWatcher = !options.ipWatcher;
 		this.watcher = options.ipWatcher ?? this.createWatcher();
 		this.state = emptyGateState(options.mode, options.configHash, this.clock.isoNow());
@@ -488,15 +495,25 @@ export class ContainerGateServer implements GateServer {
 	}
 
 	private wireDrift(): void {
-		this.watcher.onDrift(verdict => {
+		this.watcher.onDrift(async verdict => {
 			if (this.state.mode === "off") return;
 			// A cached passing verdict must not survive an observed drift.
 			this.lastVerdict = null;
 			this.lastVerdictAtMs = 0;
-			const closed = this.tunnelsImpl.closeAll("egress_ip_drift");
+			// Trusted providers are exempt from drift teardown. Their streams must
+			// not be reset when the company egress flaps; only non-allowlisted
+			// tunnels are closed. New allowlisted CONNECTs are already handled at
+			// the entry check.
+			const live = this.tunnelsImpl.list();
+			const keep = new Set<string>();
+			for (const info of live) {
+				if (await this.allowlist.isAllowed(info.target.host)) keep.add(info.id);
+			}
+			const closed = this.tunnelsImpl.closeWhere("egress_ip_drift", info => keep.has(info.id));
 			this.log.warn("egress drift detected", {
 				ip: verdict.status.ip,
 				tunnelsClosed: closed,
+				tunnelsKept: keep.size,
 				problems: verdict.status.problems,
 			});
 			this.onWatcherVerdict(verdict);
@@ -745,6 +762,20 @@ export class ContainerGateServer implements GateServer {
 		};
 		client.once("close", onClientClose);
 		const cleanupClient = () => client.off("close", onClientClose);
+
+		// Entry decision: allowlisted targets bypass every gate check, including
+		// target policy and the gate resolver. This is deliberate: the allowlist
+		// is the user's trusted-provider guardrail, and these streams must also
+		// survive egress drift (see wireDrift below).
+		if (await this.allowlist.isAllowed(target.host)) {
+			cleanupClient();
+			if (clientClosed || client.destroyed) return;
+			this.log.info("allowlisted target; bypassing gate checks", {
+				target: formatTarget(target.host, target.port),
+			});
+			await this.openTunnel(target, provider, client, head, clientClosed || client.destroyed);
+			return;
+		}
 
 		try {
 			const mode = this.state.mode;

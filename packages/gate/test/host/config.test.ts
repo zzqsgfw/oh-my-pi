@@ -344,6 +344,44 @@ describe("gate config store", () => {
 		expect((await store.load()).config.dns.servers).toEqual(["10.0.0.9"]);
 	});
 
+	it("persists the update finish mode and consumes the session once", async () => {
+		await writeLive(validConfig());
+		const store = createFileConfigStore({ paths });
+		const draft = await store.createDraft({ finishMode: "dry-run" });
+		expect(draft.session.finishMode).toBe("dry-run");
+
+		const info = await store.consumeUpdateSession(draft.session.token);
+		expect(info?.applied).toBe(false);
+		expect(info?.session.finishMode).toBe("dry-run");
+		expect(await store.consumeUpdateSession(draft.session.token)).toBeNull();
+	});
+
+	it("allows update finish after apply and rejects config apply after finish", async () => {
+		await writeLive(validConfig());
+		const store = createFileConfigStore({ paths });
+		const draft = await store.createDraft();
+		expect(draft.session.finishMode).toBe("on");
+		const candidate = structuredClone(draft.config);
+		candidate.dns.servers = ["10.0.0.9"];
+		const applied = await store.apply({ sessionToken: draft.session.token, draft: candidate });
+		expect(applied.applied).toBe(true);
+
+		const info = await store.consumeUpdateSession(draft.session.token);
+		expect(info?.applied).toBe(true);
+		const replayed = await store.apply({ sessionToken: draft.session.token, draft: candidate });
+		expect(replayed.applied).toBe(false);
+		expect(replayed.issues[0]?.message).toContain("finished");
+	});
+
+	it("refuses to consume an expired update session", async () => {
+		await writeLive(validConfig());
+		const { clock, advance } = createFakeClock();
+		const store = createFileConfigStore({ paths, clock, sessionTtlMs: 1_000 });
+		const draft = await store.createDraft();
+		advance(2_000);
+		expect(await store.consumeUpdateSession(draft.session.token)).toBeNull();
+	});
+
 	it("rejects unknown, replayed, and expired tuning tokens", async () => {
 		await writeLive(validConfig());
 		const { clock, advance } = createFakeClock();

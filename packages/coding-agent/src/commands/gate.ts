@@ -14,11 +14,11 @@ export default class Gate extends Command {
 	static description = commandHelp.description;
 	static args = {
 		action: Args.string({
-			description: "bench | config",
+			description: "bench | config | update",
 			required: false,
 		}),
 		verb: Args.string({
-			description: "config action: apply | init",
+			description: "config: apply | init; update: finish",
 			required: false,
 		}),
 	};
@@ -28,7 +28,9 @@ export default class Gate extends Command {
 		shadow: Flags.boolean({ description: "Run the candidate config on an isolated shadow gate" }),
 		config: Flags.string({ description: "Candidate config file for `bench --shadow`" }),
 		draft: Flags.string({ description: "Draft config file for `config apply`" }),
-		"session-token": Flags.string({ description: "Single-use tuning session token for `config apply`" }),
+		"session-token": Flags.string({
+			description: "Tuning session token for `config apply` or `update finish`",
+		}),
 		"gate-url": Flags.string({ description: "Gate base URL (default: OMP_GATE_URL or config.gate.port)" }),
 	};
 

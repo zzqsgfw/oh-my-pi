@@ -141,4 +141,16 @@ export class ContainerTunnelRegistry implements TunnelRegistry {
 		}
 		return handles.length;
 	}
+
+	/** Close every tunnel except those whose info passes `keep`. */
+	closeWhere(reason: TunnelCloseReason, keep: (info: TunnelInfo) => boolean): number {
+		let closed = 0;
+		for (const handle of this.tunnels.values()) {
+			if (keep(handle.info)) continue;
+			if (!this.tunnels.delete(handle.info.id)) continue;
+			handle.close(reason);
+			closed += 1;
+		}
+		return closed;
+	}
 }

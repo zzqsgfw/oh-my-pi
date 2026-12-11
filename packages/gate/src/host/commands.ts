@@ -7,10 +7,12 @@
  * `ConfigStore`. Nothing here imports the coding-agent, so the gate package
  * stays a leaf workspace dependency.
  *
- * `update` never enables the gate: it requires or enters `dry-run`, opens a
- * tuning session (draft + one-shot apply token), and hands the session facts
- * back so the slash command can send the `ip-gate-tuning` skill prompt.
- * `on` validates the live config and a full egress/purity/DNS check, then
+ * `update` requires or enters `dry-run`, opens a tuning session (draft +
+ * one-shot apply token), and hands the session facts back so the slash command
+ * can send the `ip-gate-tuning` skill prompt. Its finalizer consumes that
+ * session and, after the same integrity + full-check validation as `on`,
+ * auto-enables the gate unless the update was started with `--stay-dry-run`.
+ * `on` still validates the live config and a full egress/purity/DNS check, then
  * requires an explicit user confirmation.
  */
 
@@ -23,17 +25,19 @@ import { SYSTEM_CLOCK } from "../shared/types";
 import type { Clock, FullCheck, GateConfig, GateMode, GateState, GateVerdict } from "../shared/types";
 import { createHostClient } from "./client";
 import { GateConfigError, createFileConfigStore } from "./config";
+import { addTrustedProviders, readGateAllowlist, removeTrustedProviders, resolveGateAllowlistPath } from "./allowlist";
 
-export const GATE_COMMAND_NAMES = ["status", "update", "dry-run", "off", "on"] as const;
+export const GATE_COMMAND_NAMES = ["status", "update", "dry-run", "off", "on", "allow"] as const;
 export type GateCommandName = (typeof GATE_COMMAND_NAMES)[number];
 
 export const GATE_COMMAND_USAGE =
 	"Usage: /ip-gate [status|update|dry-run|off|on]\n" +
 	"  status   read gate state (no model call)\n" +
-	"  update   enter dry-run and tune DNS with the ip-gate-tuning skill\n" +
+	"  update   enter dry-run, tune DNS, then auto-enable unless --stay-dry-run\n" +
 	"  dry-run  run checks and record metrics; never refuse\n" +
 	"  off      pure forwarding; the gate does not affect provider traffic\n" +
-	"  on       refuse traffic that fails egress/purity checks (asks first)";
+	"  on       refuse traffic that fails egress/purity checks (asks first)\n" +
+	"  allow    manage trusted providers that skip egress/purity checks";
 
 /** Output surface a slash-command host provides to the gate commands. */
 export interface GateCommandOutput {
@@ -63,6 +67,11 @@ export interface GateCommandOptions {
 	/** Integrity override; defaults to `FileConfigStore.verifyIntegrity`. */
 	verifyIntegrity?: () => Promise<GateIntegrityStatus>;
 	requestTimeoutMs?: number;
+	/** `/ip-gate update` finalizer target; defaults to `on`. */
+	updateFinishMode?: "on" | "dry-run";
+	/** `/ip-gate allow` action; bare allow lists the current file. */
+	allowAction?: "list" | "add" | "remove";
+	allowProviders?: string[];
 }
 
 /** Everything the slash command needs to render the tuning skill prompt. */
@@ -74,6 +83,8 @@ export interface GateTuningPlan {
 	gateUrl: string;
 	mode: GateMode;
 	previousMode: GateMode;
+	/** What the finalizer targets after tuning: auto-on unless --stay-dry-run. */
+	finishMode: "on" | "dry-run";
 }
 
 export type GateCommandResult =
@@ -407,7 +418,7 @@ export async function runGateUpdate(
 	}
 	let draft: GateDraft;
 	try {
-		draft = await environment.store.createDraft();
+		draft = await environment.store.createDraft({ finishMode: options.updateFinishMode ?? "on" });
 	} catch (error) {
 		await say(runtime, `ip-gate: failed to create a tuning session: ${describeError(error)}`);
 		return FAILED;
@@ -422,6 +433,7 @@ export async function runGateUpdate(
 			gateUrl: url ?? "",
 			mode: "dry-run",
 			previousMode,
+			finishMode: options.updateFinishMode ?? "on",
 		},
 	};
 }
@@ -525,6 +537,130 @@ export async function runGateOn(
 	return HANDLED;
 }
 
+/** Result of finishing an update session: consumed token, final target mode. */
+export interface GateUpdateFinishResult {
+	status: "finished" | "failed";
+	mode: GateMode | null;
+	finishMode: "on" | "dry-run";
+	applied: boolean;
+	sessionId: string | null;
+}
+
+/**
+ * Finish an `/ip-gate update` session. The token is consumed first so a
+ * finished update cannot be replayed; the gate is only auto-enabled when the
+ * session's finishMode is `on` and the gate is still in `dry-run` with every
+ * integrity/egress/purity/DNS/trace check passing. Any failure leaves the
+ * gate dry-run and reports why.
+ */
+export async function runGateUpdateFinish(
+	runtime: GateCommandOutput,
+	sessionToken: string,
+	options: GateCommandOptions = {},
+): Promise<GateUpdateFinishResult> {
+	const environment = createEnvironment(options);
+	let info;
+	try {
+		info = await environment.store.consumeUpdateSession(sessionToken);
+	} catch (error) {
+		await say(runtime, `ip-gate: update finish refused: ${describeError(error)}`);
+		return { status: "failed", mode: null, finishMode: "on", applied: false, sessionId: null };
+	}
+	if (!info) {
+		await say(
+			runtime,
+			"ip-gate: update finish refused: tuning session not found, expired, or already finished. Gate left unchanged.",
+		);
+		return { status: "failed", mode: null, finishMode: "on", applied: false, sessionId: null };
+	}
+	const finishMode = info.session.finishMode ?? "on";
+	const base = { finishMode, applied: info.applied, sessionId: info.session.id };
+	if (finishMode === "dry-run") {
+		await say(runtime, "ip-gate: update finished; gate remains dry-run (--stay-dry-run).");
+		return { ...base, status: "finished", mode: "dry-run" };
+	}
+
+	const config = await loadConfigOrReport(environment, runtime);
+	if (!config) return { ...base, status: "failed", mode: null };
+	const client = await createClient(environment, config);
+	if (!client) {
+		await say(runtime, "ip-gate: update finish refused: cannot resolve the gate URL.");
+		return { ...base, status: "failed", mode: null };
+	}
+	const url = gateUrlFor(environment, config);
+	const state = await readStateOrReport(client, runtime, url);
+	if (!state) return { ...base, status: "failed", mode: null };
+	if (state.mode === "on") {
+		await say(runtime, "ip-gate: update finished; gate is already on.");
+		return { ...base, status: "finished", mode: "on" };
+	}
+	if (state.mode !== "dry-run") {
+		await say(runtime, `ip-gate: update finished; gate is ${state.mode}, auto-on skipped and mode left unchanged.`);
+		return { ...base, status: "failed", mode: state.mode };
+	}
+	const autoConfirmRuntime: GateCommandOutput = {
+		output: runtime.output,
+		report: runtime.report,
+		confirm: async () => true,
+	};
+	const onResult = await runGateOn(autoConfirmRuntime, options);
+	if (onResult.status === "handled") {
+		await say(runtime, "ip-gate: update finished; gate is on.");
+		return { ...base, status: "finished", mode: "on" };
+	}
+	await say(runtime, "ip-gate: update finished; auto-on was blocked. Gate remains dry-run.");
+	return { ...base, status: "failed", mode: "dry-run" };
+}
+
+/** Manage the trusted-provider allowlist; the gate container reloads it live. */
+export async function runGateAllow(
+	runtime: GateCommandOutput,
+	options: GateCommandOptions = {},
+): Promise<GateCommandResult> {
+	const env = options.env ?? (process.env as Record<string, string | undefined>);
+	const action = options.allowAction ?? "list";
+	const providers = options.allowProviders ?? [];
+	if ((action === "add" || action === "remove") && providers.length === 0) {
+		await say(runtime, `ip-gate allow: ${action} needs at least one provider`);
+		return FAILED;
+	}
+	const path = resolveGateAllowlistPath(env);
+	try {
+		if (action === "add") {
+			const result = await addTrustedProviders(env, providers);
+			await say(
+				runtime,
+				`ip-gate allow: added ${result.changed.join(", ") || "(nothing)"}; gate reloads ${result.path} live.`,
+			);
+			await report(runtime, formatGateAllowlist(result.path, result.list));
+			return HANDLED;
+		}
+		if (action === "remove") {
+			const result = await removeTrustedProviders(env, providers);
+			await say(
+				runtime,
+				`ip-gate allow: removed ${result.changed.join(", ") || "(nothing)"}; gate reloads ${result.path} live.`,
+			);
+			await report(runtime, formatGateAllowlist(result.path, result.list));
+			return HANDLED;
+		}
+		const list = await readGateAllowlist(path);
+		await report(runtime, formatGateAllowlist(path, list));
+		return HANDLED;
+	} catch (error) {
+		await say(runtime, `ip-gate allow: ${describeError(error)}`);
+		return FAILED;
+	}
+}
+
+function formatGateAllowlist(path: string, list: import("../shared/allowlist").GateAllowlist): string {
+	const lines = [`allowlist: ${path}`];
+	const entries = Object.entries(list.providers);
+	if (entries.length === 0) lines.push("  (empty)");
+	for (const [provider, hosts] of entries) lines.push(`  ${provider}: ${hosts.join(", ")}`);
+	return lines.join("\n");
+}
+
 /** Parse the `/ip-gate` argument text; bare or empty means `status`. */
 export function parseGateCommand(args: string): GateCommandName | null {
 	const verb = args.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? "";
@@ -548,5 +684,7 @@ export async function runGateCommand(
 			return runGateSetMode(runtime, "off", options);
 		case "on":
 			return runGateOn(runtime, options);
+		case "allow":
+			return runGateAllow(runtime, options);
 	}
 }

@@ -27,6 +27,7 @@ import type {
 	GateDraft,
 	LoadedGateConfig,
 	TuningSession,
+	UpdateSessionInfo,
 } from "../shared/interfaces";
 import { configWriteIssues, isTunablePath } from "../shared/policy";
 import {
@@ -47,6 +48,7 @@ const CONFIG_MODE = 0o600;
 const SESSION_STATUS_ACTIVE = "active";
 const SESSION_STATUS_APPLIED = "applied";
 const SESSION_STATUS_EXPIRED = "expired";
+const SESSION_STATUS_FINISHED = "finished";
 
 /* ------------------------------------------------------------------------- */
 /* Errors                                                                     */
@@ -751,7 +753,11 @@ export async function readIntegrityMarker(configPath: string): Promise<GateConfi
 /* ------------------------------------------------------------------------- */
 
 interface StoredTuningSession extends TuningSession {
-	status: typeof SESSION_STATUS_ACTIVE | typeof SESSION_STATUS_APPLIED | typeof SESSION_STATUS_EXPIRED;
+	status:
+		| typeof SESSION_STATUS_ACTIVE
+		| typeof SESSION_STATUS_APPLIED
+		| typeof SESSION_STATUS_EXPIRED
+		| typeof SESSION_STATUS_FINISHED;
 	appliedAt: string | null;
 }
 
@@ -766,7 +772,12 @@ function isStoredSession(value: unknown): value is StoredTuningSession {
 		typeof value.createdAt === "string" &&
 		typeof value.expiresAt === "string" &&
 		typeof value.guardrailHash === "string" &&
-		typeof value.status === "string"
+		typeof value.status === "string" &&
+		(value.finishMode === undefined || value.finishMode === "on" || value.finishMode === "dry-run") &&
+		(value.status === SESSION_STATUS_ACTIVE ||
+			value.status === SESSION_STATUS_APPLIED ||
+			value.status === SESSION_STATUS_EXPIRED ||
+			value.status === SESSION_STATUS_FINISHED)
 	);
 }
 
@@ -794,7 +805,8 @@ type SessionLookupResult =
 	| { status: "ok"; lookup: SessionLookup }
 	| { status: "missing" }
 	| { status: "used"; lookup: SessionLookup }
-	| { status: "expired"; lookup: SessionLookup };
+	| { status: "expired"; lookup: SessionLookup }
+	| { status: "finished"; lookup: SessionLookup };
 
 export class FileConfigStore implements ConfigStore {
 	readonly paths: ConfigStoreOptions["paths"];
@@ -885,6 +897,7 @@ export class FileConfigStore implements ConfigStore {
 			createdAt: this.clock.isoNow(),
 			expiresAt: new Date(now + ttlMs).toISOString(),
 			guardrailHash: hashGuardrails(base),
+			finishMode: options.finishMode ?? "on",
 			status: SESSION_STATUS_ACTIVE,
 			appliedAt: null,
 		};
@@ -921,6 +934,11 @@ export class FileConfigStore implements ConfigStore {
 		}
 		if (lookup.status === "used") {
 			return empty([{ path: "session", message: `tuning session ${lookup.lookup.session.id} was already applied` }]);
+		}
+		if (lookup.status === "finished") {
+			return empty([
+				{ path: "session", message: `tuning session ${lookup.lookup.session.id} was already finished` },
+			]);
 		}
 		if (lookup.status === "expired") {
 			return empty([{ path: "session", message: `tuning session ${lookup.lookup.session.id} expired` }]);
@@ -1056,6 +1074,21 @@ export class FileConfigStore implements ConfigStore {
 			changedPaths,
 			issues: [],
 		};
+	}
+
+	async consumeUpdateSession(token: string): Promise<UpdateSessionInfo | null> {
+		const lookup = await this.findSession(token);
+		if (lookup.status === "missing" || lookup.status === "expired" || lookup.status === "finished") {
+			return null;
+		}
+		const session = lookup.lookup.session;
+		const expiresAt = Date.parse(session.expiresAt);
+		if (!Number.isFinite(expiresAt) || expiresAt <= this.clock.now()) {
+			return null;
+		}
+		const applied = session.status === SESSION_STATUS_APPLIED;
+		await this.writeSession({ ...session, status: SESSION_STATUS_FINISHED });
+		return { session, applied };
 	}
 
 	async restore(backupPath: string): Promise<LoadedGateConfig> {
@@ -1206,6 +1239,9 @@ export class FileConfigStore implements ConfigStore {
 				continue;
 			}
 			const lookup: SessionLookup = { session: parsed, file };
+			if (parsed.status === SESSION_STATUS_FINISHED) {
+				return { status: "finished", lookup };
+			}
 			if (parsed.status === SESSION_STATUS_APPLIED) {
 				return { status: "used", lookup };
 			}

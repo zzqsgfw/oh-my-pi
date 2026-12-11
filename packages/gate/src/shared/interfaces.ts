@@ -166,18 +166,29 @@ export interface LoadedGateConfig {
 
 export interface TuningSession {
 	id: string;
-	/** Bearer token required by `apply`; stored on disk, never in gate state. */
+	/** Bearer token required by `apply` and `update finish`; stored on disk, never in gate state. */
 	token: string;
 	draftPath: string;
 	createdAt: string;
 	expiresAt: string;
 	/** Guardrail hash captured when the session opened; apply rejects drift. */
 	guardrailHash: string;
+	/** Mode the `/ip-gate update` finalizer targets. Defaults to `on`. */
+	finishMode?: "on" | "dry-run";
 }
 
 export interface CreateDraftOptions {
 	base?: GateConfig;
 	ttlMs?: number;
+	/** Mode the update finalizer targets once tuning ends. Defaults to `on`. */
+	finishMode?: "on" | "dry-run";
+}
+
+/** Result of consuming an update session for its finalizer. */
+export interface UpdateSessionInfo {
+	session: TuningSession;
+	/** True when the token already applied a config; finishing is still allowed. */
+	applied: boolean;
 }
 
 export interface GateDraft {
@@ -223,6 +234,8 @@ export interface ConfigStore {
 	validate(candidate: unknown): ConfigValidationResult;
 	createDraft(options?: CreateDraftOptions): Promise<GateDraft>;
 	apply(request: ApplyConfigRequest): Promise<ApplyConfigResult>;
+	/** Consume the token once an update finishes; null when missing, expired, or already finished. */
+	consumeUpdateSession(token: string): Promise<UpdateSessionInfo | null>;
 	restore(backupPath: string): Promise<LoadedGateConfig>;
 	hash(config: GateConfig): string;
 	guardrailHash(config: GateConfig): string;

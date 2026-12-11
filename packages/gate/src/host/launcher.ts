@@ -37,6 +37,7 @@ import { GateConfigError, atomicWriteFile, createFileConfigStore, hashGateConfig
 import { createBunCommandRunner, createDockerRunner } from "./docker";
 import type { LauncherCommandRunner } from "./docker";
 import { parseDeadDockerProxyEndpoint, startDirectConnectProxy } from "./docker-proxy-fallback";
+import { resolveGateAllowlistPath } from "./allowlist";
 import type { DirectConnectProxy, LoopbackProxyEndpoint } from "./docker-proxy-fallback";
 
 export const GATE_IMAGE_REPOSITORY = "omp-gate";
@@ -45,6 +46,7 @@ export const DEFAULT_GATE_BUN_IMAGE = "oven/bun:1.4.4-slim";
 /** Container-internal mount points; never the host source tree. */
 export const GATE_CONTAINER_CONFIG_DIR = "/run/omp-gate/config";
 export const GATE_CONTAINER_STATE_DIR = "/run/omp-gate/state";
+export const GATE_CONTAINER_ALLOWLIST_DIR = "/run/omp-gate/allowlist";
 export const GATE_MANAGED_LABEL = "omp.gate.managed";
 export const GATE_CONTENT_HASH_LABEL = "omp.gate.content-hash";
 export const GATE_CONTAINER_ENTRY = "packages/gate/src/container/main.ts";
@@ -461,6 +463,8 @@ export interface GateRunSpecOptions {
 	configPath: string;
 	stateDir: string;
 	adminToken: string;
+	/** Host allowlist file; mounted read-only so the gate can reload it live. */
+	allowlistPath?: string;
 	containerName?: string;
 }
 
@@ -480,16 +484,25 @@ export function buildGateRunSpec(options: GateRunSpecOptions): DockerRunSpec {
 	if (options.configHash) {
 		env.OMP_GATE_CONFIG_HASH = options.configHash;
 	}
+	const mounts = [
+		{ source: path.dirname(options.configPath), target: GATE_CONTAINER_CONFIG_DIR, readOnly: true },
+		{ source: options.stateDir, target: GATE_CONTAINER_STATE_DIR },
+	];
+	if (options.allowlistPath) {
+		env.OMP_GATE_ALLOWLIST = `${GATE_CONTAINER_ALLOWLIST_DIR}/${path.basename(options.allowlistPath)}`;
+		mounts.push({
+			source: path.dirname(options.allowlistPath),
+			target: GATE_CONTAINER_ALLOWLIST_DIR,
+			readOnly: true,
+		});
+	}
 	return {
 		name,
 		image: options.image,
 		detach: true,
 		ports: [{ hostIp: "127.0.0.1", hostPort: options.port, containerPort: options.port }],
 		env,
-		mounts: [
-			{ source: path.dirname(options.configPath), target: GATE_CONTAINER_CONFIG_DIR, readOnly: true },
-			{ source: options.stateDir, target: GATE_CONTAINER_STATE_DIR },
-		],
+		mounts,
 		readOnly: true,
 		capDrop: ["ALL"],
 		noNewPrivileges: true,
@@ -607,6 +620,7 @@ export interface EnsureGateContainerOptions {
 	configPath: string;
 	stateDir: string;
 	adminToken: string;
+	allowlistPath?: string;
 	containerName?: string;
 	healthTimeoutMs?: number;
 	pollIntervalMs?: number;
@@ -715,6 +729,7 @@ export async function ensureGateContainer(options: EnsureGateContainerOptions): 
 		configPath: options.configPath,
 		stateDir: options.stateDir,
 		adminToken: options.adminToken,
+		allowlistPath: options.allowlistPath,
 		containerName: name,
 	});
 	try {
@@ -869,6 +884,8 @@ export interface GateLauncherOptions {
 	/** Config source; defaults to the file store (defaults are staked when missing). */
 	configStore?: ConfigStore;
 	containerName?: string;
+	/** Trusted-provider allowlist file; defaults to ~/.omp/gate/allowlist.json. */
+	allowlistPath?: string;
 	baseImage?: string;
 	imageRepository?: string;
 	dockerfilePath?: string;
@@ -922,6 +939,8 @@ class DefaultGateLauncher implements GateLauncher {
 	async ensure(): Promise<GateLaunchResult> {
 		const config = await this.resolveConfig();
 		await fs.mkdir(this.options.paths.stateDir, { recursive: true, mode: 0o700 });
+		const allowlistPath = this.options.allowlistPath ?? resolveGateAllowlistPath(process.env);
+		await fs.mkdir(path.dirname(allowlistPath), { recursive: true, mode: 0o700 });
 		const admin = await ensureAdminToken(this.options.paths.adminTokenPath);
 		const image = await ensureGateImage({
 			runner: this.runner,
@@ -945,6 +964,7 @@ class DefaultGateLauncher implements GateLauncher {
 			configPath: this.options.paths.configPath,
 			stateDir: this.options.paths.stateDir,
 			adminToken: admin.token,
+			allowlistPath,
 			containerName: this.containerName,
 			healthTimeoutMs: this.options.healthTimeoutMs,
 			pollIntervalMs: this.options.pollIntervalMs,

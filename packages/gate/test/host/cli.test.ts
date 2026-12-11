@@ -8,7 +8,7 @@ import type { ShadowGateHandle, ShadowGateRunner, ShadowGateStartRequest } from 
 import { createHostClient } from "@oh-my-pi/omp-gate/host/client";
 import { runGateCli } from "@oh-my-pi/omp-gate/host/cli";
 import { createFileConfigStore } from "@oh-my-pi/omp-gate/host/config";
-import { startFakeGate } from "./fake-gate";
+import { makeVerdict, startFakeGate } from "./fake-gate";
 import type { FakeGate } from "./fake-gate";
 
 function validConfig(): GateConfig {
@@ -203,6 +203,98 @@ describe("omp gate CLI", () => {
 		expect(json.applied).toBe(true);
 		expect(json.reloaded).toBe(false);
 		expect(json.reloadError).toContain("reload down");
+	});
+
+	it("finishes an update session by auto-enabling after checks", async () => {
+		await writeLive(validConfig());
+		const store = createFileConfigStore({ paths });
+		const draft = await store.createDraft({ finishMode: "on" });
+		const gate = liveGate("dry-run");
+		const result = await runGateCli({
+			action: "update",
+			verb: "finish",
+			sessionToken: draft.session.token,
+			json: true,
+			paths,
+			env: {},
+			client: createHostClient({ baseUrl: gate.url }),
+			verifyIntegrity: async () => ({ ok: true, reasons: [] }),
+		});
+		expect(result.code).toBe(0);
+		expect(gate.state.mode).toBe("on");
+		expect((result.json as { mode: string; status: string }).mode).toBe("on");
+		expect((result.json as { status: string }).status).toBe("finished");
+		expect(gate.requests.some(request => request.path === "/admin/check")).toBe(true);
+		expect(gate.requests.some(request => request.path === "/admin/mode")).toBe(true);
+	});
+
+	it("leaves the gate dry-run when update finish checks fail", async () => {
+		await writeLive(validConfig());
+		const store = createFileConfigStore({ paths });
+		const draft = await store.createDraft({ finishMode: "on" });
+		const failed = makeVerdict("dry-run");
+		failed.ok = false;
+		failed.problems = ["egress drift"];
+		const gate = startFakeGate({ mode: "dry-run", verdict: failed });
+		gates.push(gate);
+		const result = await runGateCli({
+			action: "update",
+			verb: "finish",
+			sessionToken: draft.session.token,
+			json: true,
+			paths,
+			env: {},
+			client: createHostClient({ baseUrl: gate.url }),
+			verifyIntegrity: async () => ({ ok: true, reasons: [] }),
+		});
+		expect(result.code).toBe(1);
+		expect(gate.state.mode).toBe("dry-run");
+		expect((result.json as { mode: string }).mode).toBe("dry-run");
+		expect(result.text).toContain("auto-on was blocked");
+	});
+
+	it("keeps dry-run for --stay-dry-run and rejects a missing token", async () => {
+		await writeLive(validConfig());
+		const store = createFileConfigStore({ paths });
+		const draft = await store.createDraft({ finishMode: "dry-run" });
+		const gate = liveGate("dry-run");
+		const result = await runGateCli({
+			action: "update",
+			verb: "finish",
+			sessionToken: draft.session.token,
+			json: true,
+			paths,
+			env: {},
+			client: createHostClient({ baseUrl: gate.url }),
+			verifyIntegrity: async () => ({ ok: true, reasons: [] }),
+		});
+		expect(result.code).toBe(0);
+		expect(gate.state.mode).toBe("dry-run");
+		expect((result.json as { mode: string }).mode).toBe("dry-run");
+
+		const missing = await runGateCli({ action: "update", verb: "finish", paths, env: {}, json: true });
+		expect(missing.code).toBe(1);
+		expect(missing.text).toContain("needs --session-token");
+	});
+
+	it("does not override a gate that is off during update finish", async () => {
+		await writeLive(validConfig());
+		const store = createFileConfigStore({ paths });
+		const draft = await store.createDraft({ finishMode: "on" });
+		const gate = liveGate("off");
+		const result = await runGateCli({
+			action: "update",
+			verb: "finish",
+			sessionToken: draft.session.token,
+			json: true,
+			paths,
+			env: {},
+			client: createHostClient({ baseUrl: gate.url }),
+			verifyIntegrity: async () => ({ ok: true, reasons: [] }),
+		});
+		expect(result.code).toBe(1);
+		expect(gate.state.mode).toBe("off");
+		expect(result.text).toContain("auto-on skipped");
 	});
 
 	it("rejects unknown commands with usage", async () => {
