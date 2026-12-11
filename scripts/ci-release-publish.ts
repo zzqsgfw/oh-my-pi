@@ -162,6 +162,7 @@ function npmDistTag(version: string): string {
 const STATS_CLIENT_LOCK = "stats-client";
 
 export const packages: PublishPackage[] = [
+	{ dir: "packages/gate", kind: "typescript" },
 	{ dir: "packages/utils", kind: "typescript" },
 	{ dir: "packages/wire", kind: "typescript" },
 	{ dir: "packages/omptype", kind: "typescript", publishJs: true },

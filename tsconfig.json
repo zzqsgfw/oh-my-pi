@@ -20,6 +20,9 @@
 			"path": "./packages/collab-web"
 		},
 		{
+			"path": "./packages/gate"
+		},
+		{
 			"path": "./packages/metaharness"
 		},
 		{
