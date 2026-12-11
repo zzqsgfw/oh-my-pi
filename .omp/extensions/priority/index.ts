@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionCommandContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 
 type AccountSelector = {
@@ -38,11 +38,11 @@ function requireProviderOrderSetting() {
 	return providerOrderSetting;
 }
 
-function currentModel(ctx: ExtensionCommandContext) {
+function currentModel(ctx: ExtensionContext) {
 	return ctx.model ?? ctx.models.current();
 }
 
-function loadOAuthAccounts(ctx: ExtensionCommandContext, provider: string): OAuthAccount[] {
+function loadOAuthAccounts(ctx: ExtensionContext, provider: string): OAuthAccount[] {
 	const snapshot = ctx.modelRegistry.authStorage.credentials.snapshot();
 	const accounts: OAuthAccount[] = [];
 	for (const row of snapshot.credentials) {
@@ -168,7 +168,7 @@ function saveProviderOrder(pi: ExtensionAPI, order: string[]): void {
 	requireProviderOrderSetting().set(pi.pi.settings, order);
 }
 
-function providersForModel(ctx: ExtensionCommandContext, modelId: string): string[] {
+function providersForModel(ctx: ExtensionContext, modelId: string): string[] {
 	const providers = new Set<string>();
 	for (const model of ctx.models.list()) {
 		if (model.id === modelId) providers.add(model.provider);
@@ -233,9 +233,62 @@ function report(
 }
 
 export default function priorityExtension(pi: ExtensionAPI) {
+	let completionContext: ExtensionContext | undefined;
+	pi.on("session_start", async (_event, ctx) => {
+		completionContext = ctx;
+	});
+
+	/** Argument completion for accounts, providers, and the even/priority values. */
+	const priorityCompletions = (prefix: string) => {
+		// The TUI replaces the full argument prefix with the selected value.
+		// Every value must therefore include the earlier tokens: `even ` or
+		// `<selector> 50 `, never a bare `50`.
+		const text = prefix.replace(/^\s+/, "");
+		const space = text.search(/\s/);
+		const firstToken = space === -1 ? text : text.slice(0, space);
+		const first = firstToken.toLowerCase();
+		const priorities = [
+			{ value: "100", label: "100", description: "Highest priority" },
+			{ value: "50", label: "50", description: "Default-ish mid priority" },
+			{ value: "0", label: "0", description: "Lowest non-parked priority" },
+			{ value: "-1", label: "-1", description: "Park: never call this account/provider" },
+		];
+
+		if (space === -1) {
+			const even = { value: "even ", label: "even", description: "Give every account/provider the same priority" };
+			const ctx = completionContext;
+			if (!ctx) return first.length === 0 || "even".startsWith(first) ? [even] : [];
+			const model = currentModel(ctx);
+			if (!model) return [];
+			const provider = model.provider;
+			const accounts = loadOAuthAccounts(ctx, provider);
+			const providerNames = providersForModel(ctx, model.id);
+			const selectors = accounts.length > 0
+				? accounts.map((account, index) => ({
+						value: `${account.email} `,
+						label: `${index + 1}. ${account.email}`,
+						description: account.plan ?? "OAuth account",
+					}))
+				: providerNames.map(name => ({ value: `${name} `, label: name, description: "provider for current model" }));
+			return [even, ...selectors].filter(
+				item =>
+					item.label.toLowerCase().startsWith(first) ||
+					(item.value.trim().toLowerCase().startsWith(first) && item.value !== "even "),
+			);
+		}
+
+		const selector = firstToken.trim();
+		if (selector.length === 0 || selector.toLowerCase() === "even") return null;
+		const rest = text.slice(space + 1).toLowerCase();
+		return priorities
+			.filter(item => item.value.startsWith(rest) || rest.length === 0)
+			.map(item => ({ ...item, value: `${selector} ${item.value} ` }));
+	};
+
 	pi.registerCommand("priority", {
 		description:
 			"List or set account priority for the current provider; for API-key providers, rank the providers that expose the current model",
+		getArgumentCompletions: priorityCompletions,
 		handler: async (args, ctx) => {
 			try {
 				const parts = args.trim().split(/\s+/).filter(Boolean);
