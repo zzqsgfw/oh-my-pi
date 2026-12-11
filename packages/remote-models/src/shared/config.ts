@@ -586,9 +586,11 @@ function parseUpstream(raw: unknown, index: number): UpstreamConfig {
 		fail(`${path}.type`, 'must be "serve" or "forward"');
 	}
 	const wire = optionalString(record, "wire", path) ?? "openai";
-	if (wire !== "openai" && wire !== "gemini") fail(`${path}.wire`, 'must be "openai" or "gemini"');
-	if (wire === "gemini" && type !== "forward") {
-		fail(`${path}.wire`, 'is only allowed when type is "forward"');
+	if (wire !== "openai" && wire !== "gemini" && wire !== "pi-native") {
+		fail(`${path}.wire`, 'must be "openai", "gemini", or "pi-native"');
+	}
+	if ((wire === "gemini" || wire === "pi-native") && type !== "forward") {
+		fail(`${path}.wire`, 'gemini and pi-native are only allowed when type is "forward"');
 	}
 	const baseUrl = requireString(record, "baseUrl", path);
 	assertHttpUrl(baseUrl, `${path}.baseUrl`, false);
@@ -612,7 +614,11 @@ function parseUpstream(raw: unknown, index: number): UpstreamConfig {
 		wire,
 		baseUrl,
 		auth,
-		models: parseModels(record.models, path, wire === "gemini" ? "/v1beta/models" : DEFAULT_DISCOVERY_PATH),
+		models: parseModels(
+			record.models,
+			path,
+			wire === "gemini" ? "/v1beta/models" : wire === "pi-native" ? "/v1/pi/models" : DEFAULT_DISCOVERY_PATH,
+		),
 		egress: parseEgress(record.egress, path, type as UpstreamType),
 		lifecycle: parseLifecycle(record.lifecycle, path),
 		ingress: parseIngress(record.ingress, path),
@@ -631,6 +637,9 @@ function parseUpstreams(raw: unknown): UpstreamConfig[] {
 	}
 	if (upstreams.filter(upstream => upstream.wire === "gemini").length > 1) {
 		fail("upstreams", 'at most one upstream may use wire "gemini"');
+	}
+	if (upstreams.filter(upstream => upstream.wire === "pi-native").length > 1) {
+		fail("upstreams", 'at most one upstream may use wire "pi-native"');
 	}
 	return upstreams;
 }

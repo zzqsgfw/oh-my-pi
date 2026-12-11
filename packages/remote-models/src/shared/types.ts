@@ -1,9 +1,12 @@
 /**
  * Shared contract for the remote-models package.
  *
- * One OpenAI-compatible provider face for remotely deployed models:
+ * One model gateway face for remotely deployed models:
  * - `serve`   — remote inference endpoints (vLLM / LiteLLM / llama.cpp / ...)
  * - `forward` — credential-forwarding gateways (auth-gateway / ...)
+ *
+ * Forward upstreams speak either OpenAI-compatible HTTP (`wire: openai`) or
+ * the OMP pi-native protocol (`wire: pi-native`).
  *
  * Pure data types only: no I/O, no environment reads. Config parsing lives in
  * `./config.ts`, model/route helpers in `./models.ts`.
@@ -103,8 +106,8 @@ export interface ServerConfig {
 
 export type UpstreamType = "serve" | "forward";
 
-/** Upstream wire protocol. v1: gemini is forward-only, exactly one upstream. */
-export type UpstreamWire = "openai" | "gemini";
+/** Upstream wire protocol. Gemini is forward-only; at most one Gemini upstream. */
+export type UpstreamWire = "openai" | "gemini" | "pi-native";
 
 export type UpstreamAuthType = "none" | "bearer" | "inject";
 
@@ -222,7 +225,7 @@ export interface UpstreamConfig {
 
 /** A model as seen by remote-model clients (prefix applied, upstream resolved). */
 export interface ExposedModel {
-	/** Prefix-applied model id returned by `/v1/models` and used in requests. */
+	/** Prefix-applied model id returned by `/v1/pi/models` and used in requests. */
 	id: string;
 	/** The upstream's own model id, sent upstream after routing. */
 	upstreamId: string;
@@ -236,6 +239,8 @@ export interface ExposedModel {
 	cost?: RemoteModelCost;
 	ownedBy: string;
 	created: number;
+	/** Raw `/v1/pi/models` spec for pi-native upstreams; never contains credentials. */
+	piNative?: Record<string, unknown>;
 }
 
 /* ------------------------------------------------------------------------- */

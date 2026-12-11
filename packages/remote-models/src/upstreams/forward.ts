@@ -1,11 +1,13 @@
 /**
  * Credential-forwarding upstream adapter.
  *
- * Proxies OpenAI-compatible `/v1/chat/completions` traffic to a remote
- * gateway (auth-gateway / LiteLLM / ...), injecting the upstream credential
- * from the server environment. Requests are gated by an egress IP watcher so
- * traffic only leaves through an allowed exit; a drift aborts live streams and
- * refuses new requests with 503.
+ * Proxies either OpenAI-compatible `/v1/chat/completions` traffic or the OMP
+ * pi-native `/v1/pi/stream` wire to a remote gateway (auth-gateway / LiteLLM /
+ * ...), injecting the upstream credential from the server environment. The
+ * pi-native catalog is discovered from `/v1/pi/models`; OpenAI catalogs come
+ * from `/v1/models`. Requests are gated by an egress IP watcher so traffic
+ * only leaves through an allowed exit; a drift aborts live streams and refuses
+ * new requests with 503.
  *
  * Privacy: request/response bodies and tokens are never logged; log fields are
  * metadata only. Status snapshots never carry URLs or credentials.
@@ -14,7 +16,14 @@
 import type { FetchLike } from "@oh-my-pi/omp-gate/shared/interfaces";
 import type { Clock, EgressProbe } from "@oh-my-pi/omp-gate/shared/types";
 import { createEgressGate, type EgressGateStatus, type UpstreamEgressGate } from "../egress";
-import { DEFAULT_DISCOVERY_PATH, joinUpstreamUrl, staticExposedModels, toExposedModel } from "../shared/models";
+import {
+	DEFAULT_DISCOVERY_PATH,
+	PI_NATIVE_MODELS_PATH,
+	PI_NATIVE_STREAM_PATH,
+	joinUpstreamUrl,
+	staticExposedModels,
+	toExposedModel,
+} from "../shared/models";
 import type {
 	ExposedModel,
 	RemoteModelInput,
@@ -117,6 +126,55 @@ function jsonResponse(status: number, code: string, message: string, extraHeader
 		status,
 		headers,
 	});
+}
+
+function parsePiNativeDiscoveredModels(payload: unknown, upstream: UpstreamConfig): ExposedModel[] {
+	if (!isRecord(payload)) throw new Error("pi-native discovery payload is not an object");
+	const data = payload.models;
+	if (!Array.isArray(data)) throw new Error("pi-native discovery payload has no models array");
+	const prefix = upstream.models.prefix;
+	const models: ExposedModel[] = [];
+	const seen = new Set<string>();
+	for (const item of data) {
+		if (!isRecord(item)) continue;
+		const nativeId = typeof item.id === "string" ? item.id.trim() : "";
+		if (nativeId.length === 0) continue;
+		const provider = typeof item.provider === "string" ? item.provider.trim() : "";
+		// Gateway pi-native specs carry provider and id separately. The edge
+		// exposes (and routes) the provider-qualified id the gateway expects.
+		const qualifiedId = provider.length > 0 && !nativeId.startsWith(`${provider}/`)
+			? `${provider}/${nativeId}`
+			: nativeId;
+		if (seen.has(qualifiedId)) continue;
+		seen.add(qualifiedId);
+		const spec: RemoteModelSpec = { id: qualifiedId };
+		const name = typeof item.name === "string" && item.name.trim().length > 0 ? item.name.trim() : undefined;
+		if (name !== undefined) spec.name = name;
+		const contextWindow = item.contextWindow;
+		if (typeof contextWindow === "number" && Number.isInteger(contextWindow) && contextWindow > 0) {
+			spec.contextWindow = contextWindow;
+		}
+		const maxTokens = item.maxTokens;
+		if (typeof maxTokens === "number" && Number.isInteger(maxTokens) && maxTokens > 0) spec.maxTokens = maxTokens;
+		const input = item.input;
+		if (Array.isArray(input)) {
+			const values = input.filter((value): value is RemoteModelInput => value === "text" || value === "image");
+			if (values.length > 0) spec.input = [...new Set(values)];
+		}
+		const cost = item.cost;
+		if (isRecord(cost)) {
+			const parsed: NonNullable<RemoteModelSpec["cost"]> = {};
+			for (const key of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+				const value = cost[key];
+				if (typeof value === "number" && Number.isFinite(value) && value >= 0) parsed[key] = value;
+			}
+			if (Object.keys(parsed).length > 0) spec.cost = parsed;
+		}
+		const exposed = toExposedModel(upstream, spec, prefix);
+		exposed.piNative = { ...item, id: exposed.id };
+		models.push(exposed);
+	}
+	return models;
 }
 
 function parseDiscoveredModels(payload: unknown, upstream: UpstreamConfig): ExposedModel[] {
@@ -253,7 +311,7 @@ class ForwardAdapter implements UpstreamAdapter {
 		}
 		try {
 			const discovered = await this.discoverModels();
-			if (discovered.length > 0) {
+			if (discovered.length > 0 || this.config.wire === "pi-native") {
 				this.models = discovered;
 				this.lastDiscoveryOkAt = this.clock.now();
 				this.lastDiscoveryError = null;
@@ -276,8 +334,10 @@ class ForwardAdapter implements UpstreamAdapter {
 
 	async handle(req: Request, ctx: RequestContext): Promise<Response> {
 		const url = new URL(req.url);
-		if (url.pathname !== CHAT_COMPLETIONS_PATH) {
-			return jsonResponse(404, "unsupported_route", "only /v1/chat/completions is supported");
+		const piNative = this.config.wire === "pi-native";
+		const expectedPath = piNative ? PI_NATIVE_STREAM_PATH : CHAT_COMPLETIONS_PATH;
+		if (url.pathname !== expectedPath) {
+			return jsonResponse(404, "unsupported_route", `only ${expectedPath} is supported`);
 		}
 		if (req.method !== "POST") {
 			return jsonResponse(405, "method_not_allowed", "method must be POST");
@@ -312,9 +372,13 @@ class ForwardAdapter implements UpstreamAdapter {
 			return jsonResponse(400, "invalid_body", "request body must be a JSON object");
 		}
 		// Route by the server-resolved model: never trust the client's model id.
-		payload.model = ctx.model.upstreamId;
+		if (piNative) {
+			payload.modelId = ctx.model.upstreamId;
+		} else {
+			payload.model = ctx.model.upstreamId;
+		}
 
-		const target = joinUpstreamUrl(this.config.baseUrl, `${CHAT_COMPLETIONS_PATH}${url.search}`);
+		const target = joinUpstreamUrl(this.config.baseUrl, `${expectedPath}${url.search}`);
 		const entry: ActiveStream = { controller: new AbortController(), drift: false };
 		this.active.add(entry);
 		const release = () => {
@@ -382,7 +446,9 @@ class ForwardAdapter implements UpstreamAdapter {
 		});
 		if (!response.ok) throw new Error(`discovery HTTP ${response.status}`);
 		const payload: unknown = await response.json();
-		return parseDiscoveredModels(payload, this.config);
+		return this.config.wire === "pi-native"
+			? parsePiNativeDiscoveredModels(payload, this.config)
+			: parseDiscoveredModels(payload, this.config);
 	}
 
 	private buildUpstreamHeaders(incoming: Headers): Headers {

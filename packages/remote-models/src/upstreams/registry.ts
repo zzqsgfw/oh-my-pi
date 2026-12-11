@@ -10,7 +10,8 @@
  * All receive the *normalized* UpstreamConfig produced by parseConfig():
  * defaults are already applied, secrets are referenced by env var name only.
  * `wire` selects the protocol: `forward` + `wire: "gemini"` is a native
- * Gemini passthrough; every other upstream speaks OpenAI-compatible HTTP.
+ * Gemini passthrough; `forward` + `wire: "pi-native"` is the OMP pi-native
+ * protocol; every other upstream speaks OpenAI-compatible HTTP.
  */
 
 import type { UpstreamAdapter, UpstreamConfig } from "../shared/types";

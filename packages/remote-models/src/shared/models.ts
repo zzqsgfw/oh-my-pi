@@ -6,6 +6,8 @@
 import { type ExposedModel, type RemoteModelInput, type RemoteModelSpec, type UpstreamConfig } from "./types";
 
 export const DEFAULT_DISCOVERY_PATH = "/v1/models";
+export const PI_NATIVE_MODELS_PATH = "/v1/pi/models";
+export const PI_NATIVE_STREAM_PATH = "/v1/pi/stream";
 export const DEFAULT_MODEL_INPUT: readonly RemoteModelInput[] = ["text"];
 
 /** Exposure id = prefix + upstream-native id. Prefix defaults to "". */

@@ -4,6 +4,8 @@
  *   GET  /healthz                 public, minimal liveness/readiness metadata
  *   GET  /v1/models               bearer; aggregated catalog of ready upstreams
  *   POST /v1/chat/completions     bearer; exact-model routing + streaming proxy
+ *   GET  /v1/pi/models            bearer; pi-native catalog
+ *   POST /v1/pi/stream            bearer; pi-native streaming proxy
  *   GET  /v1beta/models           edge token; Gemini model-list passthrough
  *   GET  /v1beta/models/{model}   edge token; Gemini model metadata passthrough
  *   POST /v1beta/models/{model}:generateContent        native Gemini passthrough
@@ -22,7 +24,13 @@
  */
 
 import type { ExposedModel, RequestContext, ServerConfig, UpstreamAdapter, UpstreamStatus } from "../shared/types";
-import { matchGeminiRoute, resolveModelRoute, validateGeminiQuery } from "../shared/models";
+import {
+	PI_NATIVE_MODELS_PATH,
+	PI_NATIVE_STREAM_PATH,
+	matchGeminiRoute,
+	resolveModelRoute,
+	validateGeminiQuery,
+} from "../shared/models";
 import { type AuthClient, createAuthRegistry, isModelAllowed } from "./auth";
 import { ConcurrencyLimiter, TokenBucketLimiter, readBodyLimited } from "./limits";
 import { createLogger, type LogFn, type LogSink } from "./log";
@@ -161,8 +169,10 @@ export function createRequestHandler(
 	// Gemini-wire upstreams are a native `/v1beta` passthrough only: they never
 	// contribute to the OpenAI `/v1/models` catalog or `/v1/chat/completions`.
 	const geminiUpstreams = config.upstreams.filter(upstream => upstream.wire === "gemini");
-	const openAIUpstreams = config.upstreams.filter(upstream => upstream.wire !== "gemini");
+	const piNativeUpstreams = config.upstreams.filter(upstream => upstream.wire === "pi-native");
+	const openAIUpstreams = config.upstreams.filter(upstream => upstream.wire === "openai");
 	const geminiAdapterIds = new Set(geminiUpstreams.map(upstream => upstream.id));
+	const piNativeAdapterIds = new Set(piNativeUpstreams.map(upstream => upstream.id));
 
 	let catalogCache: { at: number; entries: ModelEntry[] } | null = null;
 
@@ -229,7 +239,10 @@ export function createRequestHandler(
 
 	async function listModels(client: AuthClient, startedAt: number): Promise<Response> {
 		const entries = await readyCatalog();
-		const data = entries.filter(entry => isModelAllowed(client, entry.model.id)).map(entry => modelJson(entry.model));
+		const data = entries
+			.filter(entry => !piNativeAdapterIds.has(entry.adapter.id))
+			.filter(entry => isModelAllowed(client, entry.model.id))
+			.map(entry => modelJson(entry.model));
 		log({
 			event: "models.list",
 			client: client.id,
@@ -237,6 +250,121 @@ export function createRequestHandler(
 			durationMs: Math.max(0, now() - startedAt),
 		});
 		return jsonResponse(200, { object: "list", data });
+	}
+
+	async function listPiNativeModels(client: AuthClient, startedAt: number): Promise<Response> {
+		const entries = await readyCatalog();
+		const models = entries
+			.filter(entry => piNativeAdapterIds.has(entry.adapter.id))
+			.filter(entry => isModelAllowed(client, entry.model.id))
+			.map(entry => {
+				const raw = entry.model.piNative;
+				if (raw !== undefined) return { ...raw, id: entry.model.id };
+				const fallback: Record<string, unknown> = {
+					id: entry.model.id,
+					name: entry.model.name,
+					provider: entry.model.ownedBy,
+					input: entry.model.input,
+				};
+				if (entry.model.contextWindow !== undefined) fallback.contextWindow = entry.model.contextWindow;
+				if (entry.model.maxTokens !== undefined) fallback.maxTokens = entry.model.maxTokens;
+				return fallback;
+			});
+		log({
+			event: "pi.models",
+			client: client.id,
+			status: 200,
+			durationMs: Math.max(0, now() - startedAt),
+		});
+		return jsonResponse(200, { models });
+	}
+
+	async function piNativeStream(req: Request, client: AuthClient, startedAt: number): Promise<Response> {
+		const duration = () => Math.max(0, now() - startedAt);
+		const reject = (status: number, reason: string, message: string, model?: string): Response => {
+			log({ event: "pi.stream", client: client.id, model, status, durationMs: duration(), reason });
+			return errorResponse(status, message);
+		};
+
+		const bodyRead = await readBodyLimited(req, config.server.limits.maxBodyBytes);
+		if (!bodyRead.ok) {
+			return bodyRead.reason === "too_large"
+				? reject(413, "body_too_large", "request body too large")
+				: reject(499, "client_aborted", "client closed request");
+		}
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(new TextDecoder().decode(bodyRead.bytes));
+		} catch {
+			return reject(400, "invalid_json", "request body must be valid JSON");
+		}
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+			return reject(400, "invalid_json", "request body must be a JSON object");
+		}
+		const modelId = (parsed as { modelId?: unknown }).modelId;
+		if (typeof modelId !== "string" || modelId.length === 0) {
+			return reject(400, "missing_model", "request body must contain a string modelId");
+		}
+
+		const entries = await readyCatalog();
+		const entry = entries.find(candidate => candidate.model.id === modelId);
+		if (entry === undefined || !piNativeAdapterIds.has(entry.adapter.id)) {
+			return reject(404, "unknown_model", `model "${modelId}" is not available`, modelId);
+		}
+		if (!isModelAllowed(client, entry.model.id)) {
+			return reject(403, "model_not_allowed", `client may not use model "${modelId}"`, modelId);
+		}
+
+		const lease = concurrencyLimiter.tryAcquire(client.id);
+		if (lease === null) return reject(429, "concurrency_limit", "too many concurrent streams");
+
+		const controller = new AbortController();
+		const onClientAbort = () => controller.abort(req.signal.reason);
+		if (req.signal.aborted) controller.abort(req.signal.reason);
+		else req.signal.addEventListener("abort", onClientAbort, { once: true });
+		const release = () => {
+			req.signal.removeEventListener("abort", onClientAbort);
+			lease();
+		};
+
+		const upstreamRequest = buildUpstreamRequest(req, bodyRead.bytes, controller.signal);
+		const ctx: RequestContext = {
+			clientId: client.id,
+			route: PI_NATIVE_STREAM_PATH,
+			model: entry.model,
+			signal: controller.signal,
+			startedAt,
+			maxBodyBytes: config.server.limits.maxBodyBytes,
+		};
+
+		let upstreamResponse: Response;
+		try {
+			upstreamResponse = await entry.adapter.handle(upstreamRequest, ctx);
+		} catch {
+			release();
+			log({
+				event: "pi.stream",
+				client: client.id,
+				upstream: entry.adapter.id,
+				model: entry.model.id,
+				status: 502,
+				durationMs: duration(),
+				reason: "upstream_error",
+			});
+			return errorResponse(502, "upstream request failed");
+		}
+
+		return proxyResponse(upstreamResponse, {
+			event: "pi.stream",
+			clientId: client.id,
+			upstreamId: entry.adapter.id,
+			modelId: entry.model.id,
+			startedAt,
+			now,
+			log,
+			release,
+			signal: controller.signal,
+		});
 	}
 
 	async function chatCompletions(req: Request, client: AuthClient, startedAt: number): Promise<Response> {
@@ -270,6 +398,9 @@ export function createRequestHandler(
 		// Exact-match the exposed model id. Only ready upstreams contribute models.
 		const entries = await readyCatalog();
 		const entry = entries.find(candidate => candidate.model.id === modelId);
+		if (entry !== undefined && piNativeAdapterIds.has(entry.adapter.id)) {
+			return reject(400, "wrong_route", `model "${modelId}" is served on ${PI_NATIVE_STREAM_PATH}`, modelId);
+		}
 		if (entry === undefined) {
 			// Surface "known but unavailable" as 503 rather than 404.
 			const route = resolveModelRoute(modelId, openAIUpstreams);
@@ -522,6 +653,14 @@ export function createRequestHandler(
 		if (pathname === "/v1/models") {
 			if (req.method !== "GET" && req.method !== "HEAD") return methodNotAllowed("GET, HEAD");
 			return listModels(client, startedAt);
+		}
+		if (pathname === PI_NATIVE_MODELS_PATH) {
+			if (req.method !== "GET" && req.method !== "HEAD") return methodNotAllowed("GET, HEAD");
+			return listPiNativeModels(client, startedAt);
+		}
+		if (pathname === PI_NATIVE_STREAM_PATH) {
+			if (req.method !== "POST") return methodNotAllowed("POST");
+			return piNativeStream(req, client, startedAt);
 		}
 		if (pathname === "/v1/chat/completions") {
 			if (req.method !== "POST") return methodNotAllowed("POST");
