@@ -19,6 +19,12 @@ describe("resolveCliArgv", () => {
 			["launch", "--approval-mode=yolo", "fix", "the bug"],
 		],
 		["top-level maintenance command", ["gc", "--apply"], ["gc", "--apply"]],
+		["routes the gate CLI instead of prompting", ["gate", "bench", "--json"], ["gate", "bench", "--json"]],
+		[
+			"routes gate config apply",
+			["gate", "config", "apply", "--draft", "/tmp/d.json", "--session-token", "t"],
+			["gate", "config", "apply", "--draft", "/tmp/d.json", "--session-token", "t"],
+		],
 		[
 			"drops space-form launch flags but keeps trailing command flags (#8891)",
 			["--cwd", "/tmp", "update", "--force"],

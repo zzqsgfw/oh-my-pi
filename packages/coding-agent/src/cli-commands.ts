@@ -140,6 +140,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.galleryHelp,
 	},
 	{
+		name: "gate",
+		load: () => import("./commands/gate").then(m => m.default),
+		help: commandHelp.gateHelp,
+	},
+	{
 		name: "git",
 		load: () => import("./commands/git").then(m => m.default),
 		help: commandHelp.gitHelp,

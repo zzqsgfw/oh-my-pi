@@ -141,7 +141,23 @@ async function setFullProcessName(): Promise<void> {
 /** Install PI_PROXY handling before any command implementation can make a provider request. */
 async function installNetworkBootstrap(): Promise<void> {
 	// Latency boundary: proxy socket/error modules are unnecessary before the first frame.
-	const { installGlobalProxyFetch } = await import("@oh-my-pi/pi-ai/utils/proxy");
+	const { installGlobalProxyFetch, verifyProviderProxyTargets } = await import("@oh-my-pi/pi-ai/utils/proxy");
+	// The repo launcher exports the gate contract; refuse to start if a provider
+	// proxy override would route traffic around the gate (`omp-gate.md` §9).
+	const gateUrl = Bun.env.OMP_GATE_URL?.trim();
+	if (gateUrl) {
+		const providers = (Bun.env.OMP_GATE_PROVIDERS ?? "")
+			.split(",")
+			.map(provider => provider.trim())
+			.filter(provider => provider.length > 0);
+		const check = verifyProviderProxyTargets(Bun.env, gateUrl, providers);
+		if (!check.ok) {
+			throw new Error(
+				`OMP gate no-bypass check failed:\n${check.problems.map(problem => `  - ${problem}`).join("\n")}\n` +
+					"Unset the conflicting proxy variable or start without the gate (OMP_GATE=0).",
+			);
+		}
+	}
 	installGlobalProxyFetch();
 }
 

@@ -62,6 +62,72 @@ if [ -z "$bun_bin" ]; then
 	echo "omp: bun not found (install Bun or put it on PATH)" >&2
 	exit 127
 fi
+
+# --- OMP gate ----------------------------------------------------------------
+# First run: with no gate config, bootstrap a safe starting config (direct
+# egress probe + upstream DNS) before bringing up the gate. Then bring up (or
+# reuse) the loopback gate container and route every provider through it before
+# exec'ing OMP. Help/version and `omp gate ...` never touch it; OMP_GATE=0
+# bypasses the gate entirely.
+gate_enabled=1
+case ${OMP_GATE:-1} in 0) gate_enabled=0 ;; esac
+case ${1:-} in
+	--help | -h | --version | -v | help | --license | --smoke-test | gate) gate_enabled=0 ;;
+esac
+gate_config=${OMP_GATE_CONFIG:-$HOME/.config/omp/gate/config.json}
+if [ "$gate_enabled" = 1 ] && [ ! -f "$gate_config" ]; then
+	gate_bootstrap=$scripts_dir/../../gate/src/host/bootstrap.ts
+	if [ ! -f "$gate_bootstrap" ]; then
+		echo "omp: gate bootstrap not found at $gate_bootstrap (set OMP_GATE=0 to start without it)" >&2
+		exit 1
+	fi
+	if ! "$bun_bin" "$gate_bootstrap"; then
+		echo "omp: OMP gate bootstrap failed (set OMP_GATE=0 to start without it)" >&2
+		exit 1
+	fi
+fi
+if [ "$gate_enabled" = 1 ] && [ -f "$gate_config" ]; then
+	gate_launcher=$scripts_dir/../../gate/src/host/launcher.ts
+	if [ ! -f "$gate_launcher" ]; then
+		echo "omp: gate launcher not found at $gate_launcher (set OMP_GATE=0 to start without it)" >&2
+		exit 1
+	fi
+	if ! gate_env=$("$bun_bin" "$gate_launcher" ensure); then
+		echo "omp: OMP gate unavailable (set OMP_GATE=0 to start without it)" >&2
+		exit 1
+	fi
+	gate_url=$(printf '%s\n' "$gate_env" | sed -n 's/^PI_PROXY=//p' | head -n 1)
+	case $gate_url in
+		http://127.0.0.1:* | http://localhost:*) ;;
+		*)
+			echo "omp: gate launcher returned no loopback gate URL" >&2
+			exit 1
+			;;
+	esac
+	# Reject any PI_PROXY / PI_PROXY_<PROVIDER> override that points elsewhere:
+	# provider streams would bypass the gate (design §9). Unset it or OMP_GATE=0.
+	for gate_var in $(env | sed -n 's/^\(PI_PROXY[A-Za-z0-9_]*\)=.*$/\1/p'); do
+		eval "gate_value=\${$gate_var}"
+		if [ -n "$gate_value" ] && [ "$gate_value" != "$gate_url" ]; then
+			echo "omp: $gate_var=$gate_value bypasses the OMP gate ($gate_url); unset it or set OMP_GATE=0" >&2
+			exit 1
+		fi
+	done
+	while IFS= read -r gate_line; do
+		[ -n "$gate_line" ] || continue
+		gate_key=${gate_line%%=*}
+		gate_value=${gate_line#*=}
+		case $gate_key in
+			'' | *[!A-Za-z0-9_]*)
+				echo "omp: unexpected gate env line: $gate_line" >&2
+				exit 1
+				;;
+		esac
+		export "$gate_key=$gate_value"
+	done <<GATE_ENV
+$gate_env
+GATE_ENV
+fi
 # Herdr 0.7.5 validates the foreground process name. The macOS shell can
 # preserve OMP's identity while still running the development CLI through Bun.
 run_bun() {
