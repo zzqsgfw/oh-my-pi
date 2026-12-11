@@ -13,6 +13,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type Accessor, type JSXNode, onCleanup, type Signal, signal, type TextEdit, untrack } from "@oh-my-pi/pi-tui";
 import type { EditorTerm } from "@oh-my-pi/pi-tui/term/painters/editor";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
+import { errorMessage, logger } from "@oh-my-pi/pi-utils";
 import { isSingleGrapheme } from "@oh-my-pi/pi-utils/graphemes";
 import type { HookEditorOptions } from "../../../modes/view-model/overlays/hook-editor";
 import {
@@ -336,8 +337,12 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 	};
 	const external = async () => {
 		if (!options.externalEditor) return;
-		const edited = await options.externalEditor(untrack(line).text);
-		if (edited !== null) edit({ text: edited, cursor: edited.length });
+		try {
+			const edited = await options.externalEditor(untrack(line).text);
+			if (edited !== null) edit({ text: edited, cursor: edited.length });
+		} catch (error) {
+			logger.warn("External editor failed", { error: errorMessage(error) });
+		}
 	};
 	const placeholder = prompt ? "Type your answer" : "Type here";
 	const externalKey = appExternalEditorKeys()[0] ?? "f2";

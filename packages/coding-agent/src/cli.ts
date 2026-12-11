@@ -64,6 +64,7 @@ import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
 import { listenForPerfWindows } from "./perf/thread-listener";
 import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
 import { stopPendingStartupComposer } from "./modes/startup-frame";
+import type * as InterruptRejection from "./session/interrupt-rejection";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import type * as SessionLeaseClient from "./session/lease-client";
 import type * as WorkerClient from "./subprocess/worker-client";
@@ -141,7 +142,14 @@ async function setFullProcessName(): Promise<void> {
 /** Install PI_PROXY handling before any command implementation can make a provider request. */
 async function installNetworkBootstrap(): Promise<void> {
 	// Latency boundary: proxy socket/error modules are unnecessary before the first frame.
-	const { installGlobalProxyFetch, verifyProviderProxyTargets } = await import("@oh-my-pi/pi-ai/utils/proxy");
+	const [{ installGlobalProxyFetch, verifyProviderProxyTargets }, { stripStandardProxyEnv }] = await Promise.all([
+		import("@oh-my-pi/pi-ai/utils/proxy"),
+		import("@oh-my-pi/pi-utils"),
+	]);
+	// Provider traffic is PI_PROXY-only. Standard proxy variables are not an
+	// OMP provider contract; leaving them in this process would let Bun's native
+	// fetch and child processes route provider/general traffic around it.
+	stripStandardProxyEnv(process.env);
 	// The repo launcher exports the gate contract; refuse to start if a provider
 	// proxy override would route traffic around the gate (`omp-gate.md` §9).
 	const gateUrl = Bun.env.OMP_GATE_URL?.trim();
@@ -746,6 +754,14 @@ export async function runCli(argv: string[]): Promise<void> {
 if (isProcessEntry || !Bun.isMainThread) {
 	const postmortem: typeof Postmortem = require("@oh-my-pi/pi-utils/postmortem.js");
 	postmortem.installProcessHandlers();
+	// A deliberate interrupt (Esc, parent kill) can leave a fire-and-forget
+	// promise rejected with its label; consume exactly those rejections as
+	// warnings instead of process-fatal. Required lazily so the session message
+	// graph stays out of ordinary startup. The module dedupes repeated installs.
+	const {
+		installDeliberateInterruptRejectionInterceptor,
+	}: typeof InterruptRejection = require("./session/interrupt-rejection");
+	installDeliberateInterruptRejectionInterceptor();
 	// A one-shot CLI run (`omp --help | head`, `omp --version | true`, `omp <sub> | grep -m1`)
 	// whose stdout consumer closes before the write drains gets an EPIPE that Bun surfaces as
 	// an unhandled rejection. Treat a vanished stdout peer as an ordinary Unix disconnect

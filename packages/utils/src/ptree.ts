@@ -10,6 +10,7 @@
 import * as os from "node:os";
 import { Process, type ProcessTerminateOptions } from "@oh-my-pi/pi-natives";
 import type { Spawn, Subprocess } from "bun";
+import * as logger from "./logger";
 
 type InMask = "pipe" | "ignore" | Buffer | Uint8Array | null;
 
@@ -287,6 +288,9 @@ export class ChildProcess<In extends InMask = InMask> {
 					: new NonZeroExitError(-1, this.#stderrTail);
 				this.#exitReason = ex;
 				reject(ex);
+			})
+			.catch(error => {
+				logger.warn("Process exit handling failed", { pid: proc.pid, error });
 			});
 	}
 

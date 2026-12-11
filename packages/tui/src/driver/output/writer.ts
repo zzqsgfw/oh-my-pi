@@ -328,6 +328,12 @@ export class FrameWriter {
 	#watchLeaveAlt = false;
 	#stoppedRestore: { readonly leaveAlt: string; readonly idempotent: string } | null = null;
 
+	/** Track a recovery probe without letting a listener throw become an unhandled rejection; `whenAnchored` still sees it. */
+	#trackRecovery(recovery: Promise<void>): Promise<void> {
+		void recovery.catch(error => logger.warn("pi-tui: anchor recovery failed", { error: String(error) }));
+		return recovery;
+	}
+
 	/**
 	 * Start writing below the cursor. `cursor` is its 0-based position when
 	 * known (CPR at startup); otherwise the viewport top stays unknown until
@@ -397,7 +403,7 @@ export class FrameWriter {
 			prefix = this.#leaveAlt();
 			if (this.#stale && !this.#pendingClear) {
 				this.#send(prefix);
-				this.#recovery = this.#recover();
+				this.#recovery = this.#trackRecovery(this.#recover());
 				return undefined;
 			}
 		} else if (this.#resize) {
@@ -464,7 +470,7 @@ export class FrameWriter {
 				// The terminal adopted the echoed size, so a cursor report already in flight may
 				// predate it: retire that probe and ask again at the new size (no toggle: terminates).
 				this.#epoch++;
-				this.#recovery = this.#recover(this.#lastResize, true);
+				this.#recovery = this.#trackRecovery(this.#recover(this.#lastResize, true));
 				return;
 			}
 			this.#options.onInvalidate?.("repaint");
@@ -1119,7 +1125,7 @@ export class FrameWriter {
 			return;
 		}
 		if (this.#alt) this.#send(this.#leaveAlt());
-		this.#recovery = this.#recover(tx);
+		this.#recovery = this.#trackRecovery(this.#recover(tx));
 	}
 
 	/**

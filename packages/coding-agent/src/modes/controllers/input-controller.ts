@@ -6,7 +6,7 @@ import { createRoot, effect, type KeyEvent, type PasteEvent, type UiNode, untrac
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { isEnoent, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
+import { errorMessage, isEnoent, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
 import {
 	compactAudioAtoms,
@@ -860,7 +860,7 @@ export class InputController {
 			return true;
 		}
 		if (km.matches(key, "app.retry")) {
-			void this.handleRetry();
+			this.#runAsyncAction("app.retry", () => this.handleRetry());
 			return true;
 		}
 		return false;
@@ -870,14 +870,14 @@ export class InputController {
 	#customKeyHandler(key: KeyEvent): (() => void) | undefined {
 		const km = this.ctx.keybindings;
 		const actions: [Keybinding, () => void][] = [
-			["app.plan.toggle", () => void this.ctx.handlePlanModeCommand()],
-			["app.session.new", () => void this.ctx.handleNewCommand()],
-			["app.session.tree", () => void this.ctx.showTreeSelector()],
-			["app.session.fork", () => void this.ctx.showUserMessageSelector()],
+			["app.plan.toggle", () => this.#runAsyncAction("app.plan.toggle", () => this.ctx.handlePlanModeCommand())],
+			["app.session.new", () => this.#runAsyncAction("app.session.new", () => this.ctx.handleNewCommand())],
+			["app.session.tree", () => this.#runAsyncAction("app.session.tree", () => this.ctx.showTreeSelector())],
+			["app.session.fork", () => this.#runAsyncAction("app.session.fork", () => this.ctx.showUserMessageSelector())],
 			["app.session.resume", () => this.ctx.showSessionSelector()],
-			["app.message.followUp", () => void this.handleFollowUp()],
-			["app.stt.toggle", () => void this.ctx.handleSTTToggle()],
-			["app.live.toggle", () => void this.ctx.handleLiveCommand()],
+			["app.message.followUp", () => this.#runAsyncAction("app.message.followUp", () => this.handleFollowUp())],
+			["app.stt.toggle", () => this.#runAsyncAction("app.stt.toggle", () => this.ctx.handleSTTToggle())],
+			["app.live.toggle", () => this.#runAsyncAction("app.live.toggle", () => this.ctx.handleLiveCommand())],
 			["app.clipboard.copyLine", () => this.handleCopyCurrentLine()],
 			// A modifier chord, not a bare letter: it sends text into the main session, mid-run if it is working.
 			["app.btw.inject", () => this.ctx.handleBtwInjectKey()],
@@ -886,6 +886,22 @@ export class InputController {
 		];
 		for (const [action, handler] of actions) if (km.matches(key, action)) return handler;
 		return key.kind === "release" ? undefined : this.#extensionShortcuts.get(key.id);
+	}
+
+	/**
+	 * Run an async keybinding action without letting a sync throw or a rejected promise
+	 * escape the key handler; failures surface as an error instead of killing the TUI.
+	 */
+	#runAsyncAction(action: string, run: () => Promise<unknown>): void {
+		const fail = (error: unknown): void => {
+			logger.error("Keybinding action failed", { action, err: error });
+			this.ctx.showError(errorMessage(error));
+		};
+		try {
+			void run().catch(fail);
+		} catch (error) {
+			fail(error);
+		}
 	}
 
 	/** Vim keeps Esc while it means "leave Insert/Visual mode"; a quiet Normal mode gives it back. */

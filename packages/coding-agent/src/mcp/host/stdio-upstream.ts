@@ -422,7 +422,9 @@ export class StdioUpstream implements MCPTransport {
 		const id = typeof message.id === "string" || typeof message.id === "number" ? message.id : undefined;
 		if (typeof message.method === "string") {
 			if (id !== undefined) {
-				void this.#answer(id, message.method, message.params);
+				void this.#answer(id, message.method, message.params).catch(error => {
+					logger.warn("MCP stdio answer failed", { method: message.method, command: this.#spec.command, error });
+				});
 				return;
 			}
 			routeProgressNotification(message.method, message.params, token => this.#pending.get(token)?.onProgress);

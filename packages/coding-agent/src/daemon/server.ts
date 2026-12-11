@@ -6,7 +6,15 @@
  */
 import * as fs from "node:fs/promises";
 import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
-import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
+import {
+	errorMessage,
+	isEnoent,
+	isRecord,
+	logger,
+	postmortem,
+	setProcessName,
+	stripStandardProxyEnv,
+} from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "./build";
 import { processStartTime } from "./children";
 import { liveHandover } from "./launch";
@@ -327,7 +335,12 @@ class Daemon {
 				if (controller && state.inFlight.get(id) === controller) state.inFlight.delete(id);
 			}
 			state.connection.send(JSON.stringify({ id, ok: true, result }));
-			if (request.op === "shutdown") setTimeout(() => void this.shutdown(), 10);
+			if (request.op === "shutdown")
+				setTimeout(() => {
+					void this.shutdown().catch(error => {
+						logger.warn("Daemon shutdown after request failed", { error: errorMessage(error) });
+					});
+				}, 10);
 			if (request.op === "upgrade" && (result as DaemonResults["upgrade"]).reexec) {
 				void this.#replace(state.hello).catch(error => {
 					logger.error("Daemon replacement failed", { error: errorMessage(error) });
@@ -509,7 +522,9 @@ class Daemon {
 		this.#idleTimer = setTimeout(() => {
 			this.#idleTimer = undefined;
 			if (this.#closing || this.#keepsDaemonAlive() || (this.#touch && !this.#touch.stopIfIdle())) return;
-			void this.shutdown();
+			void this.shutdown().catch(error => {
+				logger.warn("Idle daemon shutdown failed", { error: errorMessage(error) });
+			});
 		}, this.#idleExitGraceMs);
 	}
 }
@@ -546,6 +561,10 @@ function graceMsFromEnv(name: string, fallback: number): number {
 
 /** Run the daemon until it goes idle, is shut down, or replaces itself. Returns at once when another daemon holds the lock. */
 export async function startDaemonFromEnvironment(): Promise<void> {
+	// The daemon is the shared parent for tools and services. Standard proxy
+	// variables here would leak into every child; provider traffic uses
+	// PI_PROXY in the OMP process instead.
+	stripStandardProxyEnv(process.env);
 	const resumed = process.env[DAEMON_RESUME_ENV] !== undefined;
 	delete process.env[DAEMON_RESUME_ENV];
 	await fs.mkdir(daemonDir(), { recursive: true, mode: 0o700 });

@@ -279,9 +279,11 @@ export async function runTrial(config: TrialConfig): Promise<TrialSummary> {
 		const signalSegment = (signal: "INT" | "KILL"): void => {
 			if (!running) return;
 			const pidFile = `/logs/segment-${segment}.pid`;
-			void host.sh(`docker exec ${shq(container)} sh -c ${shq(`kill -${signal} "$(cat ${pidFile})"`)}`, {
-				nothrow: true,
-			});
+			void host
+				.sh(`docker exec ${shq(container)} sh -c ${shq(`kill -${signal} "$(cat ${pidFile})"`)}`, {
+					nothrow: true,
+				})
+				.catch(error => log(`segment ${segment} ${signal} signal failed: ${errorMessage(error)}`));
 		};
 		timers.push(
 			setTimeout(
@@ -680,7 +682,12 @@ function startGatewayTunnel(
 			log(`gateway tunnel exited (${code}); restarting`);
 			await Bun.sleep(2_000);
 		}
-	})();
+	})().catch(error => {
+		// The keeper is detached; a spawn/stream failure must stop it, not surface as unhandled.
+		stopped = true;
+		child?.kill();
+		log(`gateway tunnel failed: ${errorMessage(error)}; not restarting`);
+	});
 	return {
 		stop() {
 			stopped = true;

@@ -1136,11 +1136,12 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		this.unsubscribe = undefined;
 		if (this.aliasOf) return;
 		const scoped = this.#local();
-		const closeOwned = async (): Promise<void> => {
-			const results = await Promise.allSettled(scoped.owned.map(memory => memory.close()));
-			for (const result of results) {
-				if (result.status === "rejected") {
-					logger.warn("Mnemopi: closing a bank failed", { error: String(result.reason) });
+		const closeOwned = (): void => {
+			for (const memory of scoped.owned) {
+				try {
+					memory.close();
+				} catch (error) {
+					logger.warn("Mnemopi: failed to close an owned bank on dispose.", { error: String(error) });
 				}
 			}
 		};
@@ -1175,7 +1176,9 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 				// to `postmortem.quit(0)`; if it exits first, the OS reclaims
 				// the handles (and a still-pending embed() goes down with the
 				// embed worker the caller is about to SIGKILL).
-				void consolidatePromise.finally(closeOwned);
+				void consolidatePromise.finally(closeOwned).catch((error: unknown) => {
+					logger.warn("Mnemopi: failed to close owned banks after consolidation.", { error: String(error) });
+				});
 				return;
 			}
 		} else {

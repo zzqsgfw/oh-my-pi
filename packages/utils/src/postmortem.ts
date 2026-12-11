@@ -827,11 +827,17 @@ export function installProcessHandlers(): void {
 		.on("SIGUSR1", async () => {
 			if (inspectorOpened) return;
 			inspectorOpened = true;
-			// Signal-only boundary: successful startup never constructs inspector.
-			const { default: inspector } = await import("node:inspector");
-			inspector.open(undefined, undefined, false);
-			const url = inspector.url();
-			process.stderr.write(`Inspector opened: ${url}\n`);
+			try {
+				// Signal-only boundary: successful startup never constructs inspector.
+				const { default: inspector } = await import("node:inspector");
+				inspector.open(undefined, undefined, false);
+				const url = inspector.url();
+				process.stderr.write(`Inspector opened: ${url}\n`);
+			} catch (err) {
+				// A debug signal must never take the process down; allow a later retry.
+				inspectorOpened = false;
+				logger.warn("Could not open the inspector on SIGUSR1", { err });
+			}
 		})
 		.on("SIGUSR2", () => {
 			const handler = debugSignalHandler;

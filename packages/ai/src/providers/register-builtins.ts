@@ -3,6 +3,7 @@
  */
 
 import type { CompatOf } from "@oh-my-pi/pi-catalog/types";
+import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { Api, AssistantMessage, AssistantMessageEvent, Context, Model, OptionsForApi } from "../types";
 import { type AbortSourceTracker, createAbortSourceTracker } from "../utils/abort";
@@ -227,7 +228,31 @@ function createLazyProviderStream<TModule, TApi extends Api>(
 				forwardStream(outer, inner, model, streamOptions, abortTracker, limits);
 			})
 			.catch(error => {
-				const message = createProviderStreamError(model, error);
+				let message: AssistantMessage;
+				try {
+					message = createProviderStreamError(model, error);
+				} catch (formatError) {
+					// A pathological error must still settle the stream with an error event.
+					logger.warn("provider stream error formatting failed", { error: String(formatError) });
+					message = {
+						role: "assistant",
+						content: [],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "error",
+						errorMessage: "Provider request failed",
+						timestamp: Date.now(),
+					};
+				}
 				outer.push({ type: "error", reason: "error", error: message });
 				outer.end(message);
 			});

@@ -562,11 +562,15 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		if (!dialog || !props.onRename) return;
 		const value = dialog.line.text.trim();
 		if (!value) return;
-		const title = await props.onRename(dialog.session, value);
-		batch(() => {
-			if (title !== undefined) titles.set(new Map(titles()).set(dialog.session.path, title));
-			rename.set(undefined);
-		});
+		try {
+			const title = await props.onRename(dialog.session, value);
+			batch(() => {
+				if (title !== undefined) titles.set(new Map(titles()).set(dialog.session.path, title));
+				rename.set(undefined);
+			});
+		} catch (err) {
+			showError(err);
+		}
 	};
 	const setPinned = async (pinned?: boolean): Promise<void> => {
 		const session = selected();

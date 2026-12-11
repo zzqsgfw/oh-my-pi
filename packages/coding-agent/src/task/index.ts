@@ -1707,7 +1707,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						// requested id would hit an unrelated pre-existing row.
 						const job = manager.getJob(jobId);
 						if (job) job.retainedArtifactsCleanup = cleanup;
-						else void cleanup();
+						else
+							void cleanup().catch(error => {
+								logger.warn("Failed to clean up background task artifacts", {
+									agentId: jobId,
+									error: String(error),
+								});
+							});
 					},
 				});
 				// An acquire-time abort and a post-acquire abort take the same

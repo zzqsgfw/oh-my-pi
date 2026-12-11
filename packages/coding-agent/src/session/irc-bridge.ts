@@ -1,5 +1,5 @@
 import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { type IrcMessage } from "../irc/irc-types";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
@@ -130,7 +130,11 @@ export class IrcBridge {
 	/** Registers a reply obligation that {@link waitForReplies} must outlast. */
 	trackReply(pending: Promise<void>): void {
 		this.#pendingReplies.add(pending);
-		void pending.finally(() => this.#pendingReplies.delete(pending));
+		void pending
+			.finally(() => this.#pendingReplies.delete(pending))
+			.catch(error => {
+				logger.warn("Failed to settle tracked IRC reply", { error: String(error) });
+			});
 	}
 
 	/** Takes queued IRC records in interrupt-before-aside order; `keepPeerMessages` leaves a

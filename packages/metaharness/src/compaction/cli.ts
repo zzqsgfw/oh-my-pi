@@ -216,7 +216,12 @@ async function main(argv: string[]): Promise<void> {
 			}
 		};
 		await refreshCap();
-		const capTimer = setInterval(() => void refreshCap(), 30_000);
+		const capTimer = setInterval(() => {
+			void refreshCap().catch(error => {
+				// Keep the last good cap: a malformed or unreadable summary must not end the arm run.
+				console.warn(`cap refresh failed (keeping cap ${cap ?? "pending"}):`, error);
+			});
+		}, 30_000);
 		stopCapWatch = () => clearInterval(capTimer);
 		const threshold = Number(values.threshold);
 		const rebuild = method.startsWith("fresh") || method === "jev" || method === "spotlight";

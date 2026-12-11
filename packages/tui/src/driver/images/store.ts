@@ -409,10 +409,12 @@ export class TerminalImages {
 	#track(work: Promise<unknown>): void {
 		this.#encoding.add(work);
 		this.#encodingCount.set(this.#encoding.size);
-		void work.finally(() => {
-			this.#encoding.delete(work);
-			this.#encodingCount.set(this.#encoding.size);
-		});
+		void work
+			.finally(() => {
+				this.#encoding.delete(work);
+				this.#encodingCount.set(this.#encoding.size);
+			})
+			.catch(error => logger.warn("pi-tui: tracked image work failed", { error: String(error) }));
 	}
 
 	#acquire(source: ImageSource): Entry {

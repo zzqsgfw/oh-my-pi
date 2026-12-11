@@ -2,7 +2,7 @@ import { type AgentMessage, isExcludedFromContext } from "@oh-my-pi/pi-agent-cor
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MeterProvider } from "@opentelemetry/api";
-import { logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import { logger, postmortem, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import { PLACEHOLDER_RE } from "../../secrets/placeholder";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../../eval/state";
 import composerPredictionPrompt from "../../prompts/system/composer-prediction-user.md" with { type: "text" };
@@ -347,7 +347,10 @@ export class ComposerPredictionController {
 		// request's transport. Only a still-running prediction is cancelled.
 		const deadline = new AbortController();
 		const deadlineTimer = setTimeout(
-			() => deadline.abort(new DOMException("The operation timed out.", "TimeoutError")),
+			() =>
+				deadline.abort(
+					postmortem.markExpectedCleanupError(new DOMException("The operation timed out.", "TimeoutError")),
+				),
 			this.#deadlineMs ?? cfgComposerPredictionTimeoutMs.get(this.#ctx.settings),
 		);
 		deadlineTimer.unref?.();

@@ -11817,7 +11817,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			models: createExtensionModelQuery(this.#modelRegistry, this.settings, () => this.model ?? undefined),
 			isIdle: () => !this.isStreaming,
 			abort: () => {
-				void this.abort();
+				void this.abort().catch(error => {
+					logger.warn("Failed to abort session from fallback command context", { error: String(error) });
+				});
 			},
 			hasPendingMessages: () => this.queuedMessageCount > 0,
 			shutdown: () => {
@@ -18621,7 +18623,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					break;
 			}
 		}
-		if (restored.length > 0) void this.fetchUsageReports();
+		if (restored.length > 0)
+			void this.fetchUsageReports().catch(error => {
+				logger.warn("Failed to refresh usage reports after reset recovery", { error: String(error) });
+			});
 		return { restoredCredentialIds: restored, poolLimited };
 	}
 

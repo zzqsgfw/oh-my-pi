@@ -20,6 +20,7 @@ import {
 	type UiNode,
 } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { logger } from "@oh-my-pi/pi-utils";
 import type { TspPrefsControl, TspPrefsSection, TspSpan } from "@oh-my-pi/pi-wire";
 import type {
 	InstalledPlugin,
@@ -455,7 +456,15 @@ export function createPluginSettings(
 	const view = signal<View>({ kind: "loading" });
 	let generation = 0;
 
-	const changed = (): void => void callbacks.onPluginChanged();
+	const changed = (): void => {
+		try {
+			void Promise.resolve(callbacks.onPluginChanged()).catch(error => {
+				logger.warn("Plugin change notification failed", { error: String(error) });
+			});
+		} catch (error) {
+			logger.warn("Plugin change notification failed", { error: String(error) });
+		}
+	};
 
 	const showList = async (): Promise<void> => {
 		const run = ++generation;
@@ -626,7 +635,12 @@ export function createPluginSettings(
 			const plugin = npmPlugin;
 			if (item.id === "__enabled__") {
 				npmPlugin = { ...plugin, enabled: on };
-				void host.manager.setEnabled(plugin.name, on).then(changed);
+				void host.manager
+					.setEnabled(plugin.name, on)
+					.then(changed)
+					.catch(error => {
+						logger.warn("Failed to toggle plugin", { plugin: plugin.name, error: String(error) });
+					});
 			} else if (item.id.startsWith("feature:")) {
 				const feature = item.id.slice(8);
 				const next = new Set(plugin.enabledFeatures ?? []);
@@ -639,8 +653,26 @@ export function createPluginSettings(
 					else current.delete(feature);
 					await host.manager.setEnabledFeatures(plugin.name, [...current]);
 					await callbacks.onPluginChanged();
-				})();
-			} else if (item.key) void host.manager.setPluginSetting(plugin.name, item.key, on).then(changed);
+				})().catch(error => {
+					logger.warn("Failed to toggle plugin feature", {
+						plugin: plugin.name,
+						feature,
+						error: String(error),
+					});
+				});
+			} else if (item.key) {
+				const key = item.key;
+				void host.manager
+					.setPluginSetting(plugin.name, key, on)
+					.then(changed)
+					.catch(error => {
+						logger.warn("Failed to update plugin setting", {
+							plugin: plugin.name,
+							key,
+							error: String(error),
+						});
+					});
+			}
 			return;
 		}
 		if (detail.kind === "mkt" && marketplacePlugin) {
@@ -651,9 +683,23 @@ export function createPluginSettings(
 					.createMarketplaceManager()
 					.then(manager => manager.setPluginEnabled(summary.id, on, summary.scope))
 					.then(changed)
-					.catch(() => {});
-			} else if (item.key && runtimePlugin)
-				void host.manager.setPluginSetting(runtimePlugin.name, item.key, on).then(changed);
+					.catch(error => {
+						logger.warn("Failed to toggle marketplace plugin", { plugin: summary.id, error: String(error) });
+					});
+			} else if (item.key && runtimePlugin) {
+				const plugin = runtimePlugin;
+				const key = item.key;
+				void host.manager
+					.setPluginSetting(plugin.name, key, on)
+					.then(changed)
+					.catch(error => {
+						logger.warn("Failed to update plugin setting", {
+							plugin: plugin.name,
+							key,
+							error: String(error),
+						});
+					});
+			}
 		}
 	};
 
@@ -664,7 +710,18 @@ export function createPluginSettings(
 		setDetail({ items, editor: null, selected: item.id });
 		const parsed = schema.type === "number" ? Number(value) : value;
 		const name = detail.kind === "npm" ? npmPlugin?.name : runtimePlugin?.name;
-		if (name) void host.manager.setPluginSetting(name, item.key!, parsed).then(changed);
+		if (name) {
+			void host.manager
+				.setPluginSetting(name, item.key!, parsed)
+				.then(changed)
+				.catch(error => {
+					logger.warn("Failed to save plugin setting", {
+						plugin: name,
+						key: item.key!,
+						error: String(error),
+					});
+				});
+		}
 	};
 
 	/** ⏎/␣ (or a native activate) on a detail row: toggles flip, other rows open their editor. */

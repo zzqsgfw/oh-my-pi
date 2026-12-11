@@ -1872,7 +1872,8 @@ export class InteractiveMode implements InteractiveModeContext {
 				const view = this.viewSession;
 				return isLocalAgentSession(view) ? view.obfuscator : undefined;
 			},
-			openSpotlight: (spotlight, reduced) => void this.#showSpotlightSheet(spotlight, reduced),
+			openSpotlight: (spotlight, reduced) =>
+				this.#runGuarded("spotlight sheet", () => this.#showSpotlightSheet(spotlight, reduced)),
 			onAssistantAction: (act, message, copyText) => this.#onTranscriptAction(act, message, copyText),
 			messages: this.#messageEnv,
 		});
@@ -2086,7 +2087,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#eventBusUnsubscribers.push(cfgComposerTokenRate.listen(settings, on => showRate.set(on)));
 		const showProviderIcon = signal(cfgComposerProviderIcon.get(settings));
 		this.#eventBusUnsubscribers.push(cfgComposerProviderIcon.listen(settings, on => showProviderIcon.set(on)));
-		const showUsage = () => void this.handleUsageCommand();
+		const showUsage = () => this.#runGuarded("status usage", () => this.handleUsageCommand());
 		let choices: { session: AgentViewSession; model?: Model; levels: readonly string[] } | undefined;
 		this.#frame.setStatusLine(this.statusLine, {
 			effortLevels: () => {
@@ -2101,17 +2102,17 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			actions: {
 				"status.model": () => this.showModelSelector({ temporaryOnly: true }),
-				"status.context": () => void this.handleContextCommand(),
+				"status.context": () => this.#runGuarded("status context", () => this.handleContextCommand()),
 				"status.git": () => this.showGitUi(),
 				"status.cost": showUsage,
 				"status.usage": showUsage,
-				"status.cache": () => void this.handleSessionCommand(),
+				"status.cache": () => this.#runGuarded("status session", () => this.handleSessionCommand()),
 				"status.path": () => openPath(this.sessionManager.getCwd()),
-				"status.tree": () => void this.showTreeSelector(),
+				"status.tree": () => this.#runGuarded("status tree", () => this.showTreeSelector()),
 				"thinking.cycle": () => this.#inputController.cycleThinkingFromComposer(),
 				"thinking.set": value => this.#inputController.setThinkingFromComposer(value),
 				"session.move": dir => void this.handleMoveCommand(dir),
-				"dictation.toggle": () => void this.#toggleComposerDictation(),
+				"dictation.toggle": () => this.#runGuarded("dictation toggle", () => this.#toggleComposerDictation()),
 			},
 			rate: () => (showRate() ? this.statusLine.composerRate() : undefined),
 			providerIcon: showProviderIcon,
@@ -2229,7 +2230,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.shell.transcript.onSelect = href => this.#onTranscriptSelect(href);
 		// Fleet buttons (an unfolded agent's, a job thread's, a receipt's, a wait tile) act on their item.
 		this.shell.transcript.onAction = (act, value) => {
-			if (act.startsWith(SUBAGENT_FOCUS_ACT)) void this.focusAgentSession(act.slice(SUBAGENT_FOCUS_ACT.length));
+			if (act.startsWith(SUBAGENT_FOCUS_ACT))
+				this.#runGuarded("focus agent session", () => this.focusAgentSession(act.slice(SUBAGENT_FOCUS_ACT.length)));
 			else this.#onFleetAction(act, value);
 		};
 		const host = this.shell.host;
@@ -2251,7 +2253,9 @@ export class InteractiveMode implements InteractiveModeContext {
 				currentTheme().symbols.preset !== "unicode"
 			)
 				return;
-			void setSymbolPreset("nerd");
+			void setSymbolPreset("nerd").catch(error =>
+				logger.warn("Failed to apply terminal symbol preset", { error: errorMessage(error) }),
+			);
 		};
 		upgradeGlyphs();
 		this.#eventBusUnsubscribers.push(
@@ -2317,10 +2321,27 @@ export class InteractiveMode implements InteractiveModeContext {
 		driver.writeRaw("\x1b]7501;?\x1b\\");
 	}
 
+	/**
+	 * Run a detached async action (status-bar tap, transcript action, a wrapper that
+	 * `void`s internally): a sync throw or rejection is logged and surfaced instead of escaping.
+	 */
+	#runGuarded(action: string, run: () => Promise<unknown> | undefined): void {
+		const fail = (error: unknown): void => {
+			logger.warn("Detached action failed", { action, error: errorMessage(error) });
+			this.showError(errorMessage(error));
+		};
+		try {
+			const pending = run();
+			if (pending) void pending.catch(fail);
+		} catch (error) {
+			fail(error);
+		}
+	}
+
 	#onTranscriptAction(act: string, message: AssistantMessage | undefined, copyText?: string): void {
 		switch (act) {
 			case "retry":
-				void this.#inputController.handleRetry();
+				this.#runGuarded("retry", () => this.#inputController.handleRetry());
 				return;
 			case "switch-model":
 				this.showModelSelector({ temporaryOnly: true });
@@ -2341,10 +2362,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			case "rewind-turn":
 			case "fork-turn":
 				if (!message) return;
-				void this.#selectorController.runTurnAction(act.slice(0, -"-turn".length) as TurnAct, {
-					role: "assistant",
-					at: message.timestamp,
-				});
+				this.#runGuarded("turn action", () =>
+					this.#selectorController.runTurnAction(act.slice(0, -"-turn".length) as TurnAct, {
+						role: "assistant",
+						at: message.timestamp,
+					}),
+				);
 				return;
 		}
 	}
@@ -2361,10 +2384,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			case "retry-turn":
 			case "rewind-turn":
 			case "fork-turn":
-				void this.#selectorController.runTurnAction(
-					act.slice(0, -"-turn".length) as TurnAct,
-					{ role: "user", at: prompt.timestamp },
-					this.#pendingSubmittedInput,
+				this.#runGuarded("turn action", () =>
+					this.#selectorController.runTurnAction(
+						act.slice(0, -"-turn".length) as TurnAct,
+						{ role: "user", at: prompt.timestamp },
+						this.#pendingSubmittedInput,
+					),
 				);
 		}
 	}
@@ -2574,7 +2599,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		setSessionTerminalTitle(this.sessionManager.getSessionName(), this.sessionManager.getCwd());
 		this.#applyVimModeSetting();
 		this.#syncVimStatus();
-		void this.#syncSessionPinned();
+		void this.#syncSessionPinned().catch(error =>
+			logger.warn("Failed to sync pinned session state", { error: errorMessage(error) }),
+		);
 		// Single side-effect point for title changes; registered before the init steps that can rename.
 		this.#eventBusUnsubscribers.push(
 			this.sessionManager.onPersistenceError(error => {
@@ -2594,7 +2621,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			// Fork and branch adopt a new session file without retitling.
 			this.session.registerSessionChangeCallback(() => {
 				reportTernSession();
-				void this.#syncSessionPinned();
+				void this.#syncSessionPinned().catch(error =>
+					logger.warn("Failed to sync pinned session state", { error: errorMessage(error) }),
+				);
 			}),
 		);
 		this.#syncEditorMaxHeight();
@@ -2713,7 +2742,9 @@ export class InteractiveMode implements InteractiveModeContext {
 						this.#scheduleLoopAutoSubmit();
 					}
 				}
-				void this.#handleGoalSessionEvent(event);
+				void this.#handleGoalSessionEvent(event).catch(error => {
+					logger.warn("Failed to handle goal session event", { event: event.type, error: errorMessage(error) });
+				});
 			}),
 			cfgLiveUiSettings.listen(this.settings, (next, previous) => this.#applyUiSettingChanges(next, previous)),
 			cfgModelRoles.listen(this.settings, () => this.#reapplyPlanModeModelOnRoleChange()),
@@ -2738,7 +2769,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		// These toggles rebuild the system prompt without an event: repaint the context figure behind the rebuild.
 		const repaintAfterPromptRebuild = (): void =>
 			queueMicrotask(() => {
-				void this.session.runToolRegistryMutation(async () => {}).then(() => this.statusLine.refresh());
+				void this.session
+					.runToolRegistryMutation(async () => {})
+					.then(() => this.statusLine.refresh())
+					.catch(error => logger.warn("Tool registry mutation repaint failed", { error: errorMessage(error) }));
 			});
 		for (const cfg of [cfgComputerEnabled, cfgRatchetEnabled, cfgArchiveEnabled, cfgCommitEnabled]) {
 			this.#eventBusUnsubscribers.push(cfg.listen(this.settings, repaintAfterPromptRebuild));
@@ -2987,7 +3021,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!this.loopModeEnabled || !this.loopPrompt || this.#isShuttingDown) return;
 		const prompt = this.loopPrompt;
 		const loopAction = cfgLoopMode.get(settings);
-		this.#deferLoopAutoSubmit(() => void this.#runLoopIteration(loopAction, prompt));
+		this.#deferLoopAutoSubmit(() => this.#startLoopIteration(loopAction, prompt));
 	}
 
 	#deferLoopAutoSubmit(callback: () => void): void {
@@ -3111,9 +3145,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
+	/** Detached loop iteration: a rejection is logged instead of left unhandled. */
+	#startLoopIteration(action: "prompt" | "compact" | "reset", prompt: string): void {
+		void this.#runLoopIteration(action, prompt).catch(error => {
+			logger.warn("Loop iteration failed", { error: errorMessage(error) });
+		});
+	}
+
 	async #loopIteration(action: "prompt" | "compact" | "reset", prompt: string): Promise<void> {
 		if (!this.loopModeEnabled || this.loopPrompt !== prompt || !this.onInputCallback) return;
-		const defer = (): void => this.#deferLoopAutoSubmit(() => void this.#runLoopIteration(action, prompt));
+		const defer = (): void => this.#deferLoopAutoSubmit(() => this.#startLoopIteration(action, prompt));
 		// A reset must not run alongside vibe mode, including its in-flight entry.
 		const vibeBlocksReset = (): boolean =>
 			action === "reset" && (this.vibeModeEnabled || this.#vibeModeEntry !== undefined);
@@ -3307,10 +3348,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.session.isSessionTransitioning) {
 			if (this.#modeChangeAwaitsSessionTransition) return;
 			this.#modeChangeAwaitsSessionTransition = true;
-			void this.session.waitForSessionTransition().then(() => {
-				this.#modeChangeAwaitsSessionTransition = false;
-				this.#notifyModeChanged();
-			});
+			void this.session
+				.waitForSessionTransition()
+				.then(() => {
+					this.#modeChangeAwaitsSessionTransition = false;
+					this.#notifyModeChanged();
+				})
+				.catch(error => {
+					// A rejected transition must not latch the hold: later mode changes still need reporting.
+					this.#modeChangeAwaitsSessionTransition = false;
+					logger.warn("Session transition wait failed", { error: errorMessage(error) });
+				});
 			return;
 		}
 		const state = this.#getSessionModeState();
@@ -6357,7 +6405,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				onExternalEditor: () => void this.#openPlanInExternalEditor(planFilePath),
 				onPlanEdited: content => {
 					editedContent = content;
-					editWrite = Bun.write(this.#resolvePlanFilePath(planFilePath), content);
+					editWrite = Bun.write(this.#resolvePlanFilePath(planFilePath), content).catch(error => {
+						this.showError(`Failed to write plan: ${errorMessage(error)}`);
+						return 0;
+					});
 				},
 				onFeedbackChange: value => {
 					feedback = value;
@@ -6581,7 +6632,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#dialogLifetime.abort();
 		this.#streamPublisher?.dispose();
 		this.#streamPublisher = undefined;
-		void this.#recorder?.stop();
+		void this.#recorder
+			?.stop()
+			.catch(error => logger.warn("Failed to stop session recorder", { error: errorMessage(error) }));
 		this.#recorder = undefined;
 		this.#working.clear();
 		this.setTerminalProgress(false);
@@ -6663,7 +6716,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#abandonClose();
 			this.showStatus("Session close cancelled", feedback.state);
 			// The refusal covers only this quit, not a pending `ctx.shutdown()`.
-			if (this.shutdownRequested) void this.checkShutdownRequested();
+			if (this.shutdownRequested)
+				void this.checkShutdownRequested().catch(error =>
+					this.showError(`Shutdown failed: ${errorMessage(error)}`),
+				);
 			return;
 		}
 		// A signal teardown or stop() took over while extensions were asked.
@@ -7676,8 +7732,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	dictationSpaceHold(target: DictationTarget): SpaceHoldHandler {
 		return {
 			enabled: () => cfgSttEnabled.get(settings),
-			onStart: () => void this.#readySTTController()?.start(target, this.#dictationCallbacks(target)),
-			onEnd: () => void this.#sttController?.stop(),
+			onStart: () =>
+				this.#runGuarded("dictation start", () =>
+					this.#readySTTController()?.start(target, this.#dictationCallbacks(target)),
+				),
+			onEnd: () => this.#runGuarded("dictation stop", () => this.#sttController?.stop()),
 		};
 	}
 
@@ -7866,15 +7925,15 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showExtensionsDashboard(): void {
-		void this.#selectorController.showExtensionsDashboard();
+		this.#runGuarded("extensions dashboard", () => this.#selectorController.showExtensionsDashboard());
 	}
 
 	showAgentsDashboard(): void {
-		void this.#selectorController.showAgentsDashboard();
+		this.#runGuarded("agents dashboard", () => this.#selectorController.showAgentsDashboard());
 	}
 
 	showGitUi(revision?: string): void {
-		void this.#selectorController.showGitTui(revision);
+		this.#runGuarded("git UI", () => this.#selectorController.showGitTui(revision));
 	}
 
 	showModelSelector(options?: { temporaryOnly?: boolean }): void {
@@ -7906,7 +7965,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showSessionSelector(source?: ForeignSessionSource): void {
-		void this.#selectorController.showSessionSelector(source);
+		this.#runGuarded("session selector", () => this.#selectorController.showSessionSelector(source));
 	}
 
 	async handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<void> {

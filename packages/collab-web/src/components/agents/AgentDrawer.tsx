@@ -95,6 +95,15 @@ export function AgentDrawer(props: {
 						return;
 					}
 				}
+			} catch (error) {
+				// Malformed frames or a closing socket can reject the fetch; log, stop, and surface it
+				// instead of leaking an unhandled rejection from the interval.
+				console.warn("omp drawer: transcript poll failed", error);
+				if (!disposed) {
+					failed = true;
+					stopPolling();
+					setFetchError(error instanceof Error ? error.message : String(error));
+				}
 			} finally {
 				inFlight = false;
 			}

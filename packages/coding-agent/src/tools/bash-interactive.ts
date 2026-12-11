@@ -1,6 +1,7 @@
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type PtyRunResult, PtySession } from "@oh-my-pi/pi-natives";
+import { logger } from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
 import { buildNonInteractiveEnv } from "../exec/non-interactive-env";
 import { cfgPtyNotify } from "../modes/settings";
@@ -164,20 +165,71 @@ export async function runInteractiveBashPty(
 					inputWatch.stop();
 					model.complete({ exitCode, cancelled, timedOut });
 					void (async () => {
-						await model.flush();
-						const tail = graphics.finish();
-						if (tail) sink.push(tail);
-						const [summary, images] = await Promise.all([sink.dump(), graphics.images()]);
-						const output = await appendImageLinks(summary.output, images);
-						done({
-							exitCode,
-							cancelled,
-							timedOut,
-							...summary,
-							output,
-							...(images.length > 0 ? { images } : {}),
-						});
-					})();
+						let result: BashInteractiveResult;
+						try {
+							await model.flush();
+							const tail = graphics.finish();
+							if (tail) sink.push(tail);
+							const [summary, images] = await Promise.all([sink.dump(), graphics.images()]);
+							const output = await appendImageLinks(summary.output, images);
+							result = {
+								exitCode,
+								cancelled,
+								timedOut,
+								...summary,
+								output,
+								...(images.length > 0 ? { images } : {}),
+							};
+						} catch (error) {
+							// A failed flush/dump must still settle the interaction, or the tool call hangs.
+							logger.warn("Interactive bash output finalize failed", { command: options.command, error });
+							const text = `Failed to finalize interactive output: ${
+								error instanceof Error ? error.message : String(error)
+							}\n`;
+							try {
+								sink.push(text);
+							} catch {
+								// The sink is already unusable; the fallback result still reports the failure.
+							}
+							result = {
+								exitCode,
+								cancelled,
+								timedOut,
+								output: text,
+								truncated: false,
+								totalLines: 1,
+								totalBytes: Buffer.byteLength(text),
+								outputLines: 1,
+								outputBytes: Buffer.byteLength(text),
+							};
+						}
+						done(result);
+					})().catch(error => {
+						// `done` itself failed. Try one last-resort completion so the caller
+						// cannot hang; if that fails too there is nothing left but the log.
+						logger.warn("Interactive bash finalize callback failed", { command: options.command, error });
+						const text = `Failed to complete interactive output: ${
+							error instanceof Error ? error.message : String(error)
+						}\n`;
+						try {
+							done({
+								exitCode,
+								cancelled,
+								timedOut,
+								output: text,
+								truncated: false,
+								totalLines: 1,
+								totalBytes: Buffer.byteLength(text),
+								outputLines: 1,
+								outputBytes: Buffer.byteLength(text),
+							});
+						} catch (doneError) {
+							logger.warn("Interactive bash fallback completion failed", {
+								command: options.command,
+								error: doneError,
+							});
+						}
+					});
 				};
 				void session
 					.startArgv(

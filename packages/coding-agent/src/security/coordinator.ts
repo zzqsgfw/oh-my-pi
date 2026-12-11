@@ -641,7 +641,9 @@ export class SecurityCoordinator {
 			});
 			record.snapshot.sessionFile = session.sessionFile;
 			const abortSession = (): void => {
-				void session?.abort({ reason: "Security scan cancelled" });
+				void session?.abort({ reason: "Security scan cancelled" }).catch(error => {
+					logger.warn("Security scan abort failed", { scanId: record.snapshot.scanId, error });
+				});
 			};
 			signal.addEventListener("abort", abortSession, { once: true });
 			try {

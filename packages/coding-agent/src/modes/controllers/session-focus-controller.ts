@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { logger } from "@oh-my-pi/pi-utils";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import {
 	type AgentRef,
@@ -211,9 +212,13 @@ export class SessionFocusController {
 		// revive must not rebuild the dead agent over the view we move to. A handed-over
 		// (`done`) agent still honors a pending explicit focus.
 		if (state !== "done") this.#cancelledFocusIds.add(ref.id);
-		void this.#leave(ref).then(to => {
-			if (to) this.ctx.showStatus(`Agent ${ref.id} is ${state}; returned to ${to}`);
-		});
+		void this.#leave(ref)
+			.then(to => {
+				if (to) this.ctx.showStatus(`Agent ${ref.id} is ${state}; returned to ${to}`);
+			})
+			.catch(error => {
+				logger.warn("Failed to return to the main session", { agentId: ref.id, error: String(error) });
+			});
 	}
 
 	/**

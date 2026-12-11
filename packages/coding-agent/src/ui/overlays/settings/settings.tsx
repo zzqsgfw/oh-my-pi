@@ -29,7 +29,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { PREFS_MENU_FOOTER_ROLE, PREFS_SEARCH_ROLE } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import type { PrefsTerm } from "@oh-my-pi/pi-tui/term/painters/prefs-model";
-import { slugify } from "@oh-my-pi/pi-utils";
+import { logger, slugify } from "@oh-my-pi/pi-utils";
 import type { TspPrefsControl, TspPrefsProps, TspPrefsRow, TspPrefsSection, TspSpan } from "@oh-my-pi/pi-wire";
 import {
 	getSettingDef,
@@ -807,7 +807,15 @@ export function SettingsWindow(props: {
 				pluginsPage.set(
 					props.pluginsPage(context.plugins, {
 						onClose: () => callbacks.onCancel(),
-						onChanged: () => void callbacks.onPluginsChanged?.(),
+						onChanged: () => {
+							try {
+								void Promise.resolve(callbacks.onPluginsChanged?.()).catch(error => {
+									logger.warn("Plugin change notification failed", { error: String(error) });
+								});
+							} catch (error) {
+								logger.warn("Plugin change notification failed", { error: String(error) });
+							}
+						},
 					}),
 				);
 			}

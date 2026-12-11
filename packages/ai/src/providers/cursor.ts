@@ -884,6 +884,14 @@ function streamCursorWithWireMode(
 		let runTransport: CursorRunTransport | null = null;
 		let heartbeatTimer: NodeJS.Timeout | null = null;
 		let debugResponseLogPromise: Promise<RequestDebugResponseLog | undefined> | undefined;
+		// Debug capture is best-effort: an open/write/close failure must not fail the stream or skip cleanup.
+		const closeDebugLog = async (): Promise<void> => {
+			try {
+				await (await debugResponseLogPromise)?.close();
+			} catch (error) {
+				logger.warn("cursor: failed to close debug response log", { error: String(error) });
+			}
+		};
 		const h2Completion = Promise.withResolvers<void>();
 		let h2Settled = false;
 		let sawTurnEnded = false;
@@ -1305,10 +1313,6 @@ function streamCursorWithWireMode(
 				if (interactionCase === "turnEnded") sawTurnEnded = true;
 			};
 
-			const closeDebugLog = async (): Promise<void> => {
-				await (await debugResponseLogPromise)?.close();
-			};
-
 			runTransport.listen({
 				response: headers => {
 					const protocol = transportMode === "http2" ? "HTTP/2" : "HTTP/1.1";
@@ -1316,9 +1320,17 @@ function streamCursorWithWireMode(
 						`${protocol} ${headers[":status"] ?? ""}`.trim(),
 						headers,
 					);
+					// Observe a failed open now; waiting for the first chunk or close would leave it unhandled.
+					void debugResponseLogPromise?.catch(error => {
+						logger.warn("cursor: failed to open debug response log", { error: String(error) });
+					});
 				},
 				data: chunk => {
-					void debugResponseLogPromise?.then(log => log?.write(chunk));
+					void debugResponseLogPromise
+						?.then(log => log?.write(chunk))
+						.catch(error => {
+							logger.warn("cursor: failed to write debug response log", { error: String(error) });
+						});
 					for (const { flags, payload } of frameDecoder.decode(chunk)) {
 						if (flags & CONNECT_END_STREAM_FLAG) {
 							// The end frame is the server's last message.
@@ -1356,7 +1368,11 @@ function streamCursorWithWireMode(
 				},
 				error: error => {
 					const mapped = transportMode === "http2" ? mapH2TransportError(error, baseUrl) : error;
-					void closeDebugLog().finally(() => settleH2(mapped));
+					void closeDebugLog()
+						.finally(() => settleH2(mapped))
+						.catch(error => {
+							logger.warn("cursor: failed to close debug response log", { error: String(error) });
+						});
 				},
 			});
 
@@ -1371,7 +1387,11 @@ function streamCursorWithWireMode(
 
 			const abortTransport = () => {
 				runTransport?.close();
-				void closeDebugLog().finally(() => settleH2(new AIError.AbortError()));
+				void closeDebugLog()
+					.finally(() => settleH2(new AIError.AbortError()))
+					.catch(error => {
+						logger.warn("cursor: failed to close debug response log", { error: String(error) });
+					});
 			};
 			onTransportAbort = abortTransport;
 			options?.signal?.addEventListener("abort", abortTransport, { once: true });
@@ -1786,7 +1806,7 @@ function streamCursorWithWireMode(
 			stream.push({ type: "error", reason: result.stopReason, error: output });
 			stream.end();
 		} finally {
-			await (await debugResponseLogPromise)?.close();
+			await closeDebugLog();
 			stopTransport();
 			if (onTransportAbort) options?.signal?.removeEventListener("abort", onTransportAbort);
 			if (ephemeralConversation && baseConversationId !== undefined) {
@@ -1800,7 +1820,13 @@ function streamCursorWithWireMode(
 				rotatedConversationIds.delete(baseConversationId);
 			}
 		}
-	})();
+	})().catch(error => {
+		logger.warn("cursor: stream pump failed", { error: String(error) });
+		// The pump is detached: a throw outside its own handling must fail the owning stream, not strand consumers.
+		try {
+			stream.fail(error);
+		} catch {}
+	});
 
 	return stream;
 }
@@ -3830,7 +3856,12 @@ export function flushOpenToolCalls(
 		if (SERVER_OWNED_KINDS[kind] && !(kind === "cursor-edit" && state.pairedEditToolCallIds?.has(block.id))) {
 			const text = "The connection to Cursor closed before this call completed.";
 			const result = textToolResult(block.id, block.name, text, true);
-			state.onToolResult?.(result);
+			const maybe = state.onToolResult?.(result);
+			if (maybe) {
+				void Promise.resolve(maybe).catch(error =>
+					logger.warn("cursor: onToolResult transform failed", { error: String(error) }),
+				);
+			}
 			// The edit's materializing read surfaced no call, so nothing else ends its live card.
 			if (kind === "cursor-edit") settleEdit(state, result);
 		}
@@ -4357,8 +4388,14 @@ function settleStreamedCall(
 	state: BlockState,
 ): void {
 	const kind = settled[kStreamingBlockKind];
-	const pair = (toolName: string, { text, isError }: { text: string; isError: boolean }) =>
-		state.onToolResult?.(textToolResult(settled.id, toolName, text, isError));
+	const pair = (toolName: string, { text, isError }: { text: string; isError: boolean }): void => {
+		const maybe = state.onToolResult?.(textToolResult(settled.id, toolName, text, isError));
+		if (maybe) {
+			void Promise.resolve(maybe).catch(error =>
+				logger.warn("cursor: onToolResult transform failed", { error: String(error) }),
+			);
+		}
+	};
 	if (kind === "mcp") {
 		// Cursor settled a kept-back call without asking for its result: it goes out as it streamed.
 		if (state.unheldExternalCalls?.has(settled.id)) streamUnheldExternalCall(output, stream, state, settled);
@@ -4398,7 +4435,12 @@ function settleStreamedCall(
 			hostError = errorMessage(callbackError);
 			log("error", "onTodoSnapshot", { error: hostError });
 		}
-		state.onToolResult?.(persisted ?? buildTodoToolResult(settled.id, snapshot, hostError ?? error));
+		const maybe = state.onToolResult?.(persisted ?? buildTodoToolResult(settled.id, snapshot, hostError ?? error));
+		if (maybe) {
+			void Promise.resolve(maybe).catch(error =>
+				logger.warn("cursor: onToolResult transform failed", { error: String(error) }),
+			);
+		}
 	} else if (kind === "cursor-edit") {
 		const edit = selectToolVariant<CursorEditToolCall>(toolCall, "editToolCall");
 		if (edit?.args) {
@@ -4412,7 +4454,12 @@ function settleStreamedCall(
 		if (!state.pairedEditToolCallIds?.has(settled.id)) {
 			const { text, isError } = describeEditResult(edit);
 			const result = textToolResult(settled.id, "edit", text, isError);
-			state.onToolResult?.(result);
+			const maybe = state.onToolResult?.(result);
+			if (maybe) {
+				void Promise.resolve(maybe).catch(error =>
+					logger.warn("cursor: onToolResult transform failed", { error: String(error) }),
+				);
+			}
 			settleEdit(state, result);
 		}
 	}

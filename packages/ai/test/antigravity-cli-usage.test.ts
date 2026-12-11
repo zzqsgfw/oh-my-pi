@@ -71,15 +71,21 @@ test.skipIf(process.platform === "win32" || !Bun.which("setsid"))(
 		const fake = path.join(root, "agy");
 		const report = {
 			status: "SUCCESS",
-			command: { name: "usage", data: { groups: [{ name: "G", buckets: [{ id: "w", name: "W", remaining_fraction: 0.5 }] }] } },
+			command: {
+				name: "usage",
+				data: { groups: [{ name: "G", buckets: [{ id: "w", name: "W", remaining_fraction: 0.5 }] }] },
+			},
 		};
-		await Bun.write(fake, `#!/bin/sh
+		await Bun.write(
+			fake,
+			`#!/bin/sh
 { [ -t 0 ] && echo stdin-tty; } > "${marker}"
 if (exec 3</dev/tty) 2>/dev/null; then echo dev-tty >> "${marker}"; fi
 cat <<'JSON'
 ${JSON.stringify(report)}
 JSON
-`);
+`,
+		);
 		await fs.chmod(fake, 0o755);
 		const old = process.env.PI_AGY_PATH;
 		process.env.PI_AGY_PATH = fake;

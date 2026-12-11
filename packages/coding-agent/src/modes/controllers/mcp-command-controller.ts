@@ -1,7 +1,7 @@
 /** Handles /mcp subcommands for managing MCP servers. */
 import { signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { errorMessage, getMCPConfigPath, getProjectDir } from "@oh-my-pi/pi-utils";
+import { errorMessage, getMCPConfigPath, getProjectDir, logger } from "@oh-my-pi/pi-utils";
 import { sanitizeMcpStatusText } from "../../mcp/startup-events";
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
@@ -902,7 +902,11 @@ export class MCPCommandController {
 				escapeHandlers.delete(handleEscape);
 			}
 			// Best-effort: don't block UI on cleanup.
-			if (connection) void disconnectServer(connection);
+			if (connection) {
+				void disconnectServer(connection).catch(error =>
+					logger.debug("MCP test cleanup disconnect failed", { error: errorMessage(error) }),
+				);
+			}
 		}
 	}
 

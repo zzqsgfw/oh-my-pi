@@ -20,7 +20,7 @@ import {
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
-import { getHistoryDbPath, TempDir } from "@oh-my-pi/pi-utils";
+import { getHistoryDbPath, postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { Composer } from "../src/ui/composer/composer";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
@@ -273,6 +273,7 @@ describe("ComposerPredictionController", () => {
 
 		expect(signal.reason).toBeInstanceOf(DOMException);
 		expect((signal.reason as DOMException).name).toBe("TimeoutError");
+		expect(postmortem.isExpectedCleanupError(signal.reason)).toBe(true);
 	});
 
 	it("bounds the prediction request with composer.predictionTimeoutMs instead of the built-in deadline (#22244)", async () => {

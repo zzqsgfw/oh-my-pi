@@ -1140,7 +1140,15 @@ function streamSimpleRequest<TApi extends Api>(
 				failure = next;
 			}
 			emitFailure(reportedFailure);
-		})();
+		})().catch(error => {
+			// This auth-retry pump runs detached. A throw outside its handled
+			// failure paths — for example the credential-slot wait rejecting
+			// with the caller's abort reason — must fail the outer stream
+			// instead of escaping to the process-level rejection handler.
+			try {
+				outer.fail(error);
+			} catch {}
+		});
 		return outer;
 	}
 

@@ -2503,22 +2503,55 @@ async function streamAssistantResponse(
 	const userCursorOnToolResult = config.cursorOnToolResult;
 	const collectCursorToolResult: AgentLoopConfig["cursorOnToolResult"] = userCursorOnToolResult
 		? async rawResult => {
-				const result = transformToolResultMessage(rawResult, config.transformToolResult, config.sanitizeToolText);
-				const superseded = cursorToolResults.findIndex(entry => entry.result.toolCallId === result.toolCallId);
-				if (superseded >= 0) cursorToolResults.splice(superseded, 1);
-				// Read before the transform, which may return a message without it.
-				const additionalContext = (result as ToolResultWithAdditionalContext)[TOOL_RESULT_ADDITIONAL_CONTEXT];
 				const { promise: pending, resolve: settle } = Promise.withResolvers<void>();
-				const entry = { result, additionalContext, pending };
-				cursorToolResults.push(entry);
 				try {
-					const settled = await userCursorOnToolResult(result);
-					entry.result = transformToolResultMessage(
-						settled ?? result,
+					const result = transformToolResultMessage(
+						rawResult,
 						config.transformToolResult,
 						config.sanitizeToolText,
 					);
-					return settled ? entry.result : settled;
+					const superseded = cursorToolResults.findIndex(entry => entry.result.toolCallId === result.toolCallId);
+					if (superseded >= 0) cursorToolResults.splice(superseded, 1);
+					// Read before the transform, which may return a message without it.
+					const additionalContext = (result as ToolResultWithAdditionalContext)[TOOL_RESULT_ADDITIONAL_CONTEXT];
+					const entry = { result, additionalContext, pending };
+					cursorToolResults.push(entry);
+					try {
+						const settled = await userCursorOnToolResult(result);
+						entry.result = transformToolResultMessage(
+							settled ?? result,
+							config.transformToolResult,
+							config.sanitizeToolText,
+						);
+						return settled ? entry.result : settled;
+					} catch (error) {
+						// The provider calls this handler unawaited; a throwing host
+						// transform must not leak a rejection or starve `pending`.
+						logger.warn("Cursor tool result handler failed", {
+							toolCallId: result.toolCallId,
+							toolName: result.toolName,
+							error,
+						});
+						return entry.result;
+					}
+				} catch (error) {
+					logger.warn("Cursor tool result transform failed", {
+						toolCallId: rawResult.toolCallId,
+						toolName: rawResult.toolName,
+						error,
+					});
+					// The server already ran this call; keep the raw result paired in the
+					// next context even when the output-boundary transform failed.
+					const superseded = cursorToolResults.findIndex(
+						entry => entry.result.toolCallId === rawResult.toolCallId,
+					);
+					if (superseded >= 0) cursorToolResults.splice(superseded, 1);
+					cursorToolResults.push({
+						result: rawResult,
+						additionalContext: (rawResult as ToolResultWithAdditionalContext)[TOOL_RESULT_ADDITIONAL_CONTEXT],
+						pending,
+					});
+					return rawResult;
 				} finally {
 					settle();
 				}
@@ -4230,7 +4263,11 @@ async function executeToolCalls(
 						return;
 					if (!(await Promise.race([steeringQueued, watchAbortedFalse]))) return;
 				}
-			})()
+			})().catch(error => {
+				// The batch teardown awaits this promise, but a host hook can throw
+				// before that catch is attached.
+				logger.warn("Steering watch failed", { error });
+			})
 		: undefined;
 	// The host detaching tools ahead of an abort raises the cooperative signal
 	// in either interruptMode; tools see it before the abort that follows.
@@ -4243,10 +4280,12 @@ async function executeToolCalls(
 	// present; system steering uses the event-driven path above and does not poll.
 	const steeringWatchTimer =
 		watchSteeringWhileRunning && (!eventDrivenSteeringWatch || hasAsidePeek)
-			? setInterval(
-					() => void (eventDrivenSteeringWatch ? checkAsideInterrupts() : checkSteering()),
-					STEERING_INTERRUPT_POLL_MS,
-				)
+			? setInterval(() => {
+					const check = eventDrivenSteeringWatch ? checkAsideInterrupts() : checkSteering();
+					void check.catch(error => {
+						logger.warn("Steering poll failed", { error });
+					});
+				}, STEERING_INTERRUPT_POLL_MS)
 			: undefined;
 	for (let index = 0; index < records.length; index++) {
 		tasks.push(

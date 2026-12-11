@@ -609,7 +609,14 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				// make an agent homed on another thread stream its whole event feed and view here.
 				unsubscribers.push(
 					session.subscribeRunState(state => {
-						if (state === "idle") void session.waitForIrcReplies().then(checkReplies);
+						if (state === "idle") {
+							void session.waitForIrcReplies().then(checkReplies, error => {
+								// A remote/peer RPC can fail; fall back to the local queue view so
+								// the wait still settles when no reply is left pending.
+								logger.warn("Waiting for IRC replies failed", { agentId: id, error });
+								checkReplies();
+							});
+						}
 					}),
 				);
 			}

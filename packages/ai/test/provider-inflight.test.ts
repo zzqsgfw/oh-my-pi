@@ -696,6 +696,56 @@ describe("provider in-flight request limits", () => {
 });
 
 describe("credential in-flight request limits", () => {
+	test.each([
+		["user interrupt", (): unknown => "Interrupted by user"],
+		["prediction deadline", (): unknown => new DOMException("The operation timed out.", "TimeoutError")],
+	] as const)(
+		"aborting while waiting for a credential slot (%s) fails the stream without leaking a rejection",
+		async (_label, makeReason) => {
+			registerMockApi();
+			configureCredentialMaxInFlightRequests(1);
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const mock = createMockModel({
+				provider: "tests",
+				handler: async () => {
+					started.resolve();
+					await release.promise;
+					return { content: ["first"] };
+				},
+			});
+			const resolver = { apiKey: async () => ({ apiKey: "key-a", credentialId: 101 }) };
+			const unhandled: unknown[] = [];
+			const onUnhandled = (reason: unknown) => unhandled.push(reason);
+			process.on("unhandledRejection", onUnhandled);
+			try {
+				const first = streamSimple(mock.model, context(), resolver).result();
+				await started.promise;
+
+				const abort = new AbortController();
+				const waiting = streamSimple(mock.model, context(), { ...resolver, signal: abort.signal }).result();
+				await Bun.sleep(50);
+				const reason = makeReason();
+				abort.abort(reason);
+
+				let rejection: unknown;
+				try {
+					await waiting;
+				} catch (error) {
+					rejection = error;
+				}
+				expect(rejection).toBe(reason);
+				expect(unhandled).toEqual([]);
+
+				release.resolve();
+				expect((await first).content).toEqual([{ type: "text", text: "first" }]);
+			} finally {
+				process.off("unhandledRejection", onUnhandled);
+				release.resolve();
+			}
+		},
+	);
+
 	test("one credential cannot take every provider slot", async () => {
 		registerMockApi();
 		configureCredentialMaxInFlightRequests(1);

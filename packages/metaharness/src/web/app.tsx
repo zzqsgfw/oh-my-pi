@@ -1712,12 +1712,22 @@ function RunsPage({ selected }: { selected: string | null }) {
 		if (el) el.scrollTop = el.scrollHeight;
 	}, [traceData]);
 	const cancel = useCallback(async (name: string) => {
-		if (confirm(`stop ${name}?`)) await fetch(`/api/runs/${encodeURIComponent(name)}/cancel`, { method: "POST" });
+		if (!confirm(`stop ${name}?`)) return;
+		try {
+			const res = await fetch(`/api/runs/${encodeURIComponent(name)}/cancel`, { method: "POST" });
+			if (!res.ok) console.error(`cancel ${name} failed (${res.status})`);
+		} catch (error) {
+			console.error(`cancel ${name} failed`, error);
+		}
 	}, []);
 	const resume = useCallback(async (name: string) => {
 		if (!confirm(`resume ${name}? completed trials are kept; interrupted, pending, and errored ones re-run`)) return;
-		const res = await fetch(`/api/runs/${encodeURIComponent(name)}/resume`, { method: "POST" });
-		if (!res.ok) alert((await res.json().catch(() => null))?.error ?? `resume failed (${res.status})`);
+		try {
+			const res = await fetch(`/api/runs/${encodeURIComponent(name)}/resume`, { method: "POST" });
+			if (!res.ok) alert((await res.json().catch(() => null))?.error ?? `resume failed (${res.status})`);
+		} catch (error) {
+			alert(`resume failed: ${error instanceof Error ? error.message : String(error)}`);
+		}
 	}, []);
 
 	if (!runs) return <div className="p-10 text-zinc-500">loading…</div>;

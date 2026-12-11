@@ -11,6 +11,7 @@
  */
 import { type JSXNode, type KeyEvent, nativeRendering, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
+import { errorMessage, logger } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { ActionButton } from "./common";
 import { consoleStateLabel, type PtyConsoleTerm } from "../../styles/panels/pty-console";
@@ -150,14 +151,19 @@ export class PtyConsoleModel {
 	async #drain(): Promise<void> {
 		if (this.#writing) return;
 		this.#writing = true;
-		while (this.#queue.length > 0) {
-			await this.#replay.write(this.#queue.shift()!);
-			this.screen.set(this.#replay.screen());
+		try {
+			while (this.#queue.length > 0) {
+				await this.#replay.write(this.#queue.shift()!);
+				this.screen.set(this.#replay.screen());
+			}
+		} catch (error) {
+			logger.warn("PTY console replay failed", { error: errorMessage(error) });
+		} finally {
+			this.#writing = false;
+			const waiters = this.#flushed;
+			this.#flushed = [];
+			for (const resolve of waiters) resolve();
 		}
-		this.#writing = false;
-		const waiters = this.#flushed;
-		this.#flushed = [];
-		for (const resolve of waiters) resolve();
 	}
 
 	/** Resolves once the screen has applied every queued chunk. */

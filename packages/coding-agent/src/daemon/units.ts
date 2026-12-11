@@ -1895,10 +1895,14 @@ export class UnitTable {
 	}
 
 	#watchPtyRun(entry: UnitEntry, launch: number, run: Promise<PtyRunResult>): void {
-		void run.then(
-			result => this.#settleProc(entry, launch, result.exitCode, result.timedOut ? "timed out" : undefined),
-			error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
-		);
+		void run
+			.then(
+				result => this.#settleProc(entry, launch, result.exitCode, result.timedOut ? "timed out" : undefined),
+				error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
+			)
+			.catch(error => {
+				logger.warn("Failed to settle PTY unit", { id: entry.snapshot.id, error: errorMessage(error) });
+			});
 	}
 
 	async #launchPty(entry: UnitEntry, launch: number): Promise<void> {
@@ -1947,15 +1951,19 @@ export class UnitTable {
 		};
 		child.onStdout(forward(stdoutDecoder));
 		child.onStderr(forward(stderrDecoder));
-		void child.exited.then(
-			exit => {
-				const tail = stdoutDecoder.decode() + stderrDecoder.decode();
-				if (tail) this.#onOutput(entry, launch, tail);
-				const code = exit.exitCode ?? (exit.signal === undefined ? undefined : 128 + exit.signal);
-				return this.#settleProc(entry, launch, code);
-			},
-			error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
-		);
+		void child.exited
+			.then(
+				exit => {
+					const tail = stdoutDecoder.decode() + stderrDecoder.decode();
+					if (tail) this.#onOutput(entry, launch, tail);
+					const code = exit.exitCode ?? (exit.signal === undefined ? undefined : 128 + exit.signal);
+					return this.#settleProc(entry, launch, code);
+				},
+				error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
+			)
+			.catch(error => {
+				logger.warn("Failed to settle managed child unit", { id: entry.snapshot.id, error: errorMessage(error) });
+			});
 	}
 
 	#launchPipe(entry: UnitEntry, launch: number): void {
@@ -1989,13 +1997,17 @@ export class UnitTable {
 			const state = { exited: false };
 			runtime.detached = state;
 			this.#setPid(entry, child.pid);
-			void child.exited.then(
-				exitCode => {
-					state.exited = true;
-					return this.#settleProc(entry, launch, exitCode);
-				},
-				error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
-			);
+			void child.exited
+				.then(
+					exitCode => {
+						state.exited = true;
+						return this.#settleProc(entry, launch, exitCode);
+					},
+					error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
+				)
+				.catch(error => {
+					logger.warn("Failed to settle detached unit", { id: entry.snapshot.id, error: errorMessage(error) });
+				});
 		} finally {
 			await output.close();
 		}

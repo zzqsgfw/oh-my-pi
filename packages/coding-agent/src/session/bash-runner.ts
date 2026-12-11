@@ -173,7 +173,12 @@ export class BashRunner {
 			try {
 				this.#appendMessage(target.destination, message);
 			} finally {
-				void this.#releaseSessionTarget(target);
+				void this.#releaseSessionTarget(target).catch(error => {
+					logger.error("Failed to release bash session target", {
+						sessionId: target.sessionId,
+						error: String(error),
+					});
+				});
 			}
 			return;
 		}

@@ -83,7 +83,9 @@ export async function serveAuthGatewayStdio(opts: AuthGatewayStdioOptions): Prom
 				},
 			);
 		inFlight.add(answered);
-		void answered.finally(() => inFlight.delete(answered));
+		void answered
+			.finally(() => inFlight.delete(answered))
+			.catch(error => logger.warn("auth-gateway stdio response write failed", { error: String(error) }));
 	}
 	await Promise.all(inFlight);
 }

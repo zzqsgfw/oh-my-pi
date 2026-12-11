@@ -9,6 +9,7 @@
  * a run that advanced before adoption is not rendered as pending.
  */
 import type { AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import { logger } from "@oh-my-pi/pi-utils";
 import type { TaskToolDetails } from "./task-details";
 import { TextTap } from "../job-widgets/text-tap";
 import { TOOLS_SOURCE_ID } from "../job-widgets/types";
@@ -91,7 +92,13 @@ export class SpawnRun {
 					},
 					onArtifactsRetained: cleanup => {
 						if (this.#onArtifactsRetained) this.#onArtifactsRetained(cleanup);
-						else if (this.#discarded) void cleanup();
+						else if (this.#discarded)
+							void cleanup().catch(error => {
+								logger.warn("Failed to clean up discarded spawn artifacts", {
+									agentId: this.identity.agentId,
+									error: String(error),
+								});
+							});
 						else this.#retainedCleanup = cleanup;
 					},
 					tools: this.tools,
@@ -126,7 +133,13 @@ export class SpawnRun {
 		this.#retainedCleanup = undefined;
 		if (retained) {
 			if (owner.onArtifactsRetained) owner.onArtifactsRetained(retained);
-			else void retained();
+			else
+				void retained().catch(error => {
+					logger.warn("Failed to clean up retained spawn artifacts", {
+						agentId: this.identity.agentId,
+						error: String(error),
+					});
+				});
 		}
 	}
 
@@ -141,7 +154,13 @@ export class SpawnRun {
 		this.#controller.abort(new Error(reason));
 		const retained = this.#retainedCleanup;
 		this.#retainedCleanup = undefined;
-		if (retained) void retained();
+		if (retained)
+			void retained().catch(error => {
+				logger.warn("Failed to clean up discarded spawn artifacts", {
+					agentId: this.identity.agentId,
+					error: String(error),
+				});
+			});
 		const retire = this.#retire;
 		if (retire) void this.result.then(retire, retire);
 	}

@@ -654,9 +654,11 @@ export class RpcInputDispatcher {
 			);
 			this.#tail = task.catch(() => {});
 			this.#tasks.add(task);
-			void task.finally(() => {
-				this.#tasks.delete(task);
-			});
+			void task
+				.finally(() => {
+					this.#tasks.delete(task);
+				})
+				.catch(error => logger.warn("RPC serial command task rejected", { error: String(error) }));
 		} catch (err: unknown) {
 			const message = err instanceof Error ? err.message : String(err);
 			this.#deps.output(this.#deps.errorResponse(undefined, "parse", `Failed to parse command: ${message}`));
@@ -714,13 +716,17 @@ export class RpcShutdownCoordinator {
 	 */
 	track(task: Promise<void>): void {
 		this.#tasks.add(task);
-		void task.finally(() => {
-			this.#tasks.delete(task);
-			// Fire-and-forget: performShutdown ends the process. Rejections are
-			// not expected — hook errors are caught inside extensionRunner.emit,
-			// and background tasks catch their own dispatch errors.
-			void this.checkShutdownRequested();
-		});
+		void task
+			.finally(() => {
+				this.#tasks.delete(task);
+				// Fire-and-forget: performShutdown ends the process. Rejections are
+				// not expected — hook errors are caught inside extensionRunner.emit,
+				// and background tasks catch their own dispatch errors.
+				void this.checkShutdownRequested().catch(error => {
+					logger.warn("RPC shutdown check failed", { error: String(error) });
+				});
+			})
+			.catch(error => logger.warn("RPC background task rejected", { error: String(error) }));
 	}
 
 	/** Await every tracked task, including tasks tracked while draining. */
@@ -2231,7 +2237,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		output({ type: "available_commands_update", commands: await getAvailableCommands() });
 	};
 	session.subscribeCommandMetadataChanged(() => {
-		void emitAvailableCommandsUpdate();
+		void emitAvailableCommandsUpdate().catch(error =>
+			logger.warn("Failed to emit available commands update", { error: String(error) }),
+		);
 	});
 	await emitAvailableCommandsUpdate();
 

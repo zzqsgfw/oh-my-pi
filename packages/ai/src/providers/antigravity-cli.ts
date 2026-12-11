@@ -6,6 +6,7 @@
  */
 import * as path from "node:path";
 import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
+import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { Context, Model, ProviderSessionState, StreamFunction, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -58,16 +59,32 @@ export const streamAntigravityCli: StreamFunction<"antigravity-acp"> = (
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
 	const writer = new StepWriter(model, stream);
-	void runStep(model, context, options, writer).catch(async error => {
-		writer.fail(
-			await AIError.finalize(error, {
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-				signal: options.signal,
-			}),
-		);
-	});
+	void runStep(model, context, options, writer)
+		.catch(async error => {
+			let result: AIError.FinalizeResult;
+			try {
+				result = await AIError.finalize(error, {
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					signal: options.signal,
+				});
+			} catch (finalizeError) {
+				// Reporting is terminal even when classification itself fails.
+				logger.warn("antigravity-cli: failed to finalize stream error", { error: String(finalizeError) });
+				result = {
+					id: AIError.create(),
+					status: undefined,
+					stopReason: options.signal?.aborted ? "aborted" : "error",
+					message: "Antigravity CLI request failed",
+					modelScoped: false,
+				};
+			}
+			writer.fail(result);
+		})
+		.catch(error => {
+			logger.warn("antigravity-cli: failed to report stream error", { error: String(error) });
+		});
 	return stream;
 };
 

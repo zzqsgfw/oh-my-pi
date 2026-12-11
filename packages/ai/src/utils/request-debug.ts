@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
 import * as fs from "node:fs/promises";
+import { logger } from "@oh-my-pi/pi-utils";
 import { redactHeaders } from "./http-inspector";
 import { decodeRequestBodyBytes } from "./request-body";
 
@@ -165,6 +166,8 @@ class FileRequestDebugResponseLog implements RequestDebugResponseLog {
 	#handle: fs.FileHandle | undefined;
 	#pending: Promise<void> = Promise.resolve();
 	#closed: Promise<void> | undefined;
+	/** A failed write ends the capture: debug logging is best-effort, never a stream failure. */
+	#degraded = false;
 
 	constructor(handle: fs.FileHandle) {
 		this.#handle = handle;
@@ -172,10 +175,16 @@ class FileRequestDebugResponseLog implements RequestDebugResponseLog {
 
 	write(chunk: Uint8Array | string): void {
 		const handle = this.#handle;
-		if (!handle) return;
+		if (!handle || this.#degraded) return;
 		const bytes = typeof chunk === "string" ? textEncoder.encode(chunk) : chunk.slice();
 		this.#pending = this.#pending.then(async () => {
-			await handle.write(bytes);
+			if (this.#degraded) return;
+			try {
+				await handle.write(bytes);
+			} catch (error) {
+				this.#degraded = true;
+				logger.warn("request debug response log write failed; capture stopped", { error: String(error) });
+			}
 		});
 	}
 
@@ -187,8 +196,14 @@ class FileRequestDebugResponseLog implements RequestDebugResponseLog {
 		this.#closed = (async () => {
 			try {
 				await this.#pending;
-			} finally {
+			} catch (error) {
+				// Writes log and swallow their failures; keep close from surfacing one to callers.
+				logger.debug("request debug response log pending write failed", { error: String(error) });
+			}
+			try {
 				await handle.close();
+			} catch (error) {
+				logger.warn("request debug response log close failed", { error: String(error) });
 			}
 		})();
 		return this.#closed;
