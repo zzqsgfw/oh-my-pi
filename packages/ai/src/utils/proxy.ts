@@ -323,7 +323,9 @@ export function withProxyInit(
 	proxyUrl: string | undefined,
 ): RequestInit | undefined {
 	if (!proxyUrl) return init;
-	if (init && (("unix" in init && init.unix) || ("proxy" in init && init.proxy))) return init;
+	// An explicit `proxy` property is the caller's decision, including `""`
+	// (Bun's direct-connect switch). Do not override it with the ambient proxy.
+	if (init && (("unix" in init && init.unix) || ("proxy" in init && init.proxy !== undefined))) return init;
 	let urlObj: URL;
 	try {
 		urlObj = input instanceof URL ? input : new URL(input instanceof Request ? input.url : input);

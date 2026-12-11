@@ -314,6 +314,13 @@ describe("installGlobalProxyFetch", () => {
 		expect(calls[0].proxy).toBe("http://127.0.0.1:24561");
 	});
 
+	it("honors an explicit direct-connect proxy option (empty string)", async () => {
+		Bun.env.PI_PROXY = PROXY;
+		installGlobalProxyFetch();
+		await fetch("https://api.anthropic.com/v1/messages", { proxy: "" } as RequestInit & { proxy: string });
+		expect(calls[0].proxy).toBe("");
+	});
+
 	it("bypasses loopback targets so local model servers stay direct", async () => {
 		Bun.env.PI_PROXY = PROXY;
 		installGlobalProxyFetch();
