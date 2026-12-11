@@ -296,34 +296,33 @@ export function proxyEnvForSubprocess(
 	};
 }
 
-function getStandardProxyForUrl(url: URL): string | undefined {
-	const protocolProxy =
-		url.protocol === "https:" || url.protocol === "wss:"
-			? Bun.env.HTTPS_PROXY || Bun.env.https_proxy
-			: Bun.env.HTTP_PROXY || Bun.env.http_proxy;
-	return protocolProxy || Bun.env.ALL_PROXY || Bun.env.all_proxy || undefined;
-}
-
-/** Resolves provider-specific and standard proxy variables for a target URL, honoring NO_PROXY. */
+/**
+ * Resolves a provider proxy for a target URL, honoring NO_PROXY.
+ *
+ * Provider traffic is an OMP-specific contract: only `PI_PROXY` /
+ * `PI_PROXY_<PROVIDER>` are consulted. Standard `HTTP(S)_PROXY`/`ALL_PROXY`
+ * variables are deliberately ignored here; they belong to general tools and
+ * must never silently route provider traffic around the gate.
+ */
 export function getProxyForUrl(provider: string, url: URL): string | undefined {
 	if (shouldBypassProxy(url)) return undefined;
-	return getProxyForProvider(provider) || getStandardProxyForUrl(url);
+	return getProxyForProvider(provider);
 }
 
 /**
- * Set `init.proxy` for a configured proxy, optionally falling back to standard
- * proxy environment variables for the request URL.
+ * Set `init.proxy` for a configured provider proxy.
+ *
  * A caller-supplied `init.proxy` always wins (the innermost, most specific
  * decision); Unix sockets, local/metadata hosts, NO_PROXY matches, and
- * unparseable URLs pass through unchanged.
+ * unparseable URLs pass through unchanged. Standard proxy variables are never
+ * used as a fallback for provider traffic.
  */
 export function withProxyInit(
 	input: string | URL | Request,
 	init: RequestInit | undefined,
 	proxyUrl: string | undefined,
-	fallback?: "standard",
 ): RequestInit | undefined {
-	if (!proxyUrl && !fallback) return init;
+	if (!proxyUrl) return init;
 	if (init && (("unix" in init && init.unix) || ("proxy" in init && init.proxy))) return init;
 	let urlObj: URL;
 	try {
@@ -331,7 +330,7 @@ export function withProxyInit(
 	} catch {
 		return init;
 	}
-	const proxy = proxyUrl || getStandardProxyForUrl(urlObj);
+	const proxy = proxyUrl;
 	if (!proxy) return init;
 
 	if (shouldBypassProxy(urlObj)) {

@@ -124,22 +124,19 @@ describe("getProxyForProvider", () => {
 });
 
 describe("getProxyForUrl", () => {
-	it("uses protocol-specific standard proxy variables", () => {
+	it("does not consult standard proxy variables for provider URLs", () => {
 		Bun.env.HTTPS_PROXY = "http://secure-proxy:8080";
 		Bun.env.HTTP_PROXY = "http://plain-proxy:8080";
-
-		expect(getProxyForUrl("standard-secure-proxy", new URL("wss://api.openai.com/v1/live"))).toBe(
-			"http://secure-proxy:8080",
-		);
-		expect(getProxyForUrl("standard-plain-proxy", new URL("ws://api.openai.com/v1/live"))).toBe(
-			"http://plain-proxy:8080",
-		);
-	});
-
-	it("falls back to ALL_PROXY", () => {
 		Bun.env.ALL_PROXY = PROXY;
 
-		expect(getProxyForUrl("standard-all-proxy", new URL("wss://api.openai.com/v1/live"))).toBe(PROXY);
+		expect(getProxyForUrl("standard-secure-proxy", new URL("wss://api.openai.com/v1/live"))).toBeUndefined();
+		expect(getProxyForUrl("standard-plain-proxy", new URL("ws://api.openai.com/v1/live"))).toBeUndefined();
+	});
+
+	it("uses PI_PROXY for provider URLs", () => {
+		Bun.env.PI_PROXY = PROXY;
+
+		expect(getProxyForUrl("pi-proxy-test", new URL("wss://api.openai.com/v1/live"))).toBe(PROXY);
 	});
 
 	it("bypasses configured proxies for NO_PROXY targets", () => {
@@ -151,7 +148,7 @@ describe("getProxyForUrl", () => {
 });
 
 describe("Anthropic inference proxy", () => {
-	it.each(["HTTPS_PROXY", "https_proxy", "ALL_PROXY"])("sends CONNECT to %s for the dispatched URL", async key => {
+	it("sends CONNECT through PI_PROXY for the dispatched URL", async () => {
 		const model = buildModel({
 			id: "proxy-test",
 			name: "Proxy test",
@@ -177,7 +174,7 @@ describe("Anthropic inference proxy", () => {
 			},
 		});
 		try {
-			Bun.env[key] = `http://127.0.0.1:${proxy.port}`;
+			Bun.env.PI_PROXY = `http://127.0.0.1:${proxy.port}`;
 			const response = transportFetch(model, undefined)("https://anthropic-proxy.invalid/v1/messages", {
 				method: "POST",
 				headers: { "content-type": "application/json" },
@@ -189,6 +186,29 @@ describe("Anthropic inference proxy", () => {
 		} finally {
 			proxy.stop(true);
 		}
+	});
+
+	it("ignores standard proxy variables for inference", async () => {
+		const model = buildModel({
+			id: "proxy-ignore-standard",
+			name: "Proxy ignore standard",
+			provider: "anthropic",
+			api: "anthropic-messages",
+			baseUrl: "http://configured.invalid",
+			input: ["text"],
+			contextWindow: 4096,
+			maxTokens: 256,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
+		Bun.env.HTTPS_PROXY = "http://secure-proxy:8080";
+		Bun.env.ALL_PROXY = "http://all-proxy:8080";
+		const calls: FetchCall[] = [];
+		await transportFetch(model, captureFetch(calls))("https://anthropic-proxy.invalid/v1/messages", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: "{}",
+		});
+		expect(calls[0]?.proxy).toBeUndefined();
 	});
 });
 

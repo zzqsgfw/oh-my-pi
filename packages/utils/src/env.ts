@@ -109,6 +109,44 @@ export function stripGitRepoLocationEnv(
 	}
 }
 
+/**
+ * Standard HTTP proxy variables. OMP's provider transports deliberately do not
+ * consult these: they use `PI_PROXY`/`PI_PROXY_<PROVIDER>` only. Child shells
+ * and tools must not silently inherit a global proxy either.
+ */
+const STANDARD_PROXY_ENV_NAMES = [
+	"HTTP_PROXY",
+	"HTTPS_PROXY",
+	"ALL_PROXY",
+	"http_proxy",
+	"https_proxy",
+	"all_proxy",
+] as const;
+
+/** Remove standard HTTP proxy variables in place. `NO_PROXY` is preserved. */
+export function stripStandardProxyEnv(env: Record<string, string | undefined>): void {
+	for (const key of Object.keys(env)) {
+		if ((STANDARD_PROXY_ENV_NAMES as readonly string[]).includes(key)) {
+			delete env[key];
+		}
+	}
+}
+
+/**
+ * Remove both standard proxy variables and OMP's provider/gate proxy contract
+ * from a child-tool environment. Provider traffic belongs to the OMP process,
+ * which keeps `PI_PROXY`; tools should go direct unless a command/service
+ * explicitly supplies its own proxy.
+ */
+export function stripChildProxyEnv(env: Record<string, string | undefined>): void {
+	stripStandardProxyEnv(env);
+	for (const key of Object.keys(env)) {
+		if (key === "PI_PROXY" || key.startsWith("PI_PROXY_") || key === "OMP_GATE_URL" || key === "OMP_GATE_PROVIDERS") {
+			delete env[key];
+		}
+	}
+}
+
 // Bun autoloads the project's dotenv files into `process.env` before user code
 // runs — including inside `bun build --compile` binaries — so a snapshot of
 // `Bun.env` is only pre-dotenv when autoloading was explicitly disabled. Linux
@@ -236,8 +274,10 @@ function filterChildShellEnvInternal(
 		}
 	}
 	// Last, after dotenv merging: no source (inherited, launcher, or dotenv) may
-	// pin the child shell to the agent's own repository.
+	// pin the child shell to the agent's own repository or route its general
+	// traffic through OMP's provider/gate proxy.
 	stripGitRepoLocationEnv(result);
+	stripChildProxyEnv(result);
 	return result;
 }
 

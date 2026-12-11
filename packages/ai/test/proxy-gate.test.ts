@@ -186,9 +186,9 @@ describe("agyChildEnv", () => {
 		expect(env.HTTP_PROXY).toBe(gate);
 	});
 
-	it("keeps inherited standard proxies when no provider/gate proxy is set", () => {
+	it("strips inherited standard proxies when no provider/gate proxy is set", () => {
 		const env = agyChildEnv({ HTTP_PROXY: "http://corp:8080", OMP_GATE_URL: " " });
-		expect(env.HTTP_PROXY).toBe("http://corp:8080");
+		expect(env.HTTP_PROXY).toBeUndefined();
 		expect(env.ALL_PROXY).toBeUndefined();
 	});
 

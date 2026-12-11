@@ -15,6 +15,11 @@
 # preload shim alongside this file.
 set -e
 
+# OMP provider traffic is PI_PROXY-only. Standard proxy variables would leak
+# into tools, services, and Bun's native fetch; drop them for the whole OMP
+# process. A command/service that needs a proxy can still set one explicitly.
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+
 # Resolve this script's real location even when invoked through a symlink
 # (`$HOME/.bun/bin/omp` -> this file).
 self=$0

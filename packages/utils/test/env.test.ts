@@ -8,6 +8,7 @@ import {
 	claimOmpOtelEnvFileEntry,
 	filterChildShellEnv,
 	filterProcessEnv,
+	stripStandardProxyEnv,
 	getDbBusyTimeoutMs,
 	parseEnvFile,
 	setInteractiveHost,
@@ -184,6 +185,29 @@ describe("filterChildShellEnv", () => {
 		expect(result).toEqual(["synthetic-mode-local-value", null, "production"]);
 	});
 
+	it("strips standard and provider proxy variables from child shells", () => {
+		const cwd = tempProject("");
+		const filtered = filterChildShellEnv(
+			{
+				HTTP_PROXY: "http://legacy:3128",
+				HTTPS_PROXY: "http://legacy:3128",
+				ALL_PROXY: "http://legacy:3128",
+				http_proxy: "http://legacy:3128",
+				PI_PROXY: "http://gate:3128",
+				PI_PROXY_OPENAI: "http://gate:3128",
+				OMP_GATE_URL: "http://gate:3128",
+				OMP_GATE_PROVIDERS: "openai",
+				NO_PROXY: "127.0.0.1,localhost",
+				KUBECONFIG: "/home/test/.kube/config",
+			},
+			cwd,
+		);
+		expect(filtered).toEqual({
+			NO_PROXY: "127.0.0.1,localhost",
+			KUBECONFIG: "/home/test/.kube/config",
+		});
+	});
+
 	it.skipIf(onWindows)("keeps filtering after the process working directory is deleted", async () => {
 		const child = await runFresh(
 			evalArgs(
@@ -198,6 +222,19 @@ describe("filterChildShellEnv", () => {
 		);
 		expect(child).toEqual({ UNCHANGED: "parent-value" });
 	});
+});
+
+it("stripStandardProxyEnv removes only standard proxy variables in place", () => {
+	const env: Record<string, string | undefined> = {
+		HTTP_PROXY: "http://a",
+		https_proxy: "http://b",
+		ALL_PROXY: "http://c",
+		NO_PROXY: "localhost",
+		PI_PROXY: "http://gate",
+		KEEP: "value",
+	};
+	stripStandardProxyEnv(env);
+	expect(env).toEqual({ NO_PROXY: "localhost", PI_PROXY: "http://gate", KEEP: "value" });
 });
 
 it("stripGitRepoLocationEnv matches case-insensitively on win32 and exactly on POSIX", () => {

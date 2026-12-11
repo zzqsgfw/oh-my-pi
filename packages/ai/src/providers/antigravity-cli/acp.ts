@@ -3,6 +3,7 @@
  * ({@link ./host}) and Antigravity image generation (`images/antigravity-cli`).
  */
 import * as path from "node:path";
+import { stripStandardProxyEnv } from "@oh-my-pi/pi-utils";
 import { ClientSideConnection, ndJsonStream, type SessionNotification } from "@oh-my-pi/pi-utils/acp";
 import { ProviderHttpError } from "../../error/classes";
 import { proxyEnvForSubprocess } from "../../utils/proxy";
@@ -38,7 +39,11 @@ export function rateLimitError(detail: string): ProviderHttpError {
 export function agyChildEnv(
 	env: Readonly<Record<string, string | undefined>> = Bun.env,
 ): Record<string, string | undefined> {
-	return { ...env, ...proxyEnvForSubprocess(env), ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" };
+	const inherited: Record<string, string | undefined> = { ...env };
+	// An external provider CLI must use the PI_PROXY-derived gate proxy, never
+	// a stale global HTTP(S)_PROXY inherited from the shell/daemon.
+	stripStandardProxyEnv(inherited);
+	return { ...inherited, ...proxyEnvForSubprocess(env), ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" };
 }
 
 /** One `agy acp` launch in an omp-owned `--gemini-dir`. */
