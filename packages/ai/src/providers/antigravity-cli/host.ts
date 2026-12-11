@@ -26,12 +26,15 @@ import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
 import {
 	type AgyAcpProcess,
+	agyChildEnv,
 	FINAL_NOTICE,
 	quotaNotice,
 	rateLimitError,
 	spawnAgyAcp,
 	writeAgentDefinition,
 } from "./acp";
+
+export { agyChildEnv };
 import agentDefinition from "./agent.md" with { type: "text" };
 import { resolveAgyBinary } from "./binary";
 import {

@@ -5,6 +5,7 @@
 import * as path from "node:path";
 import { ClientSideConnection, ndJsonStream, type SessionNotification } from "@oh-my-pi/pi-utils/acp";
 import { ProviderHttpError } from "../../error/classes";
+import { proxyEnvForSubprocess } from "../../utils/proxy";
 import { agyCredentialEnv } from "./credentials";
 
 /** agy ≥1.5.14 retries silently and ends a turn whose retries all failed with one "⚠ <error>" line. */
@@ -24,6 +25,20 @@ export function quotaNotice(notice: RegExp, text: string): string | undefined {
 /** The 429 that lets omp rotate credentials or fall back on an exhausted agy account. */
 export function rateLimitError(detail: string): ProviderHttpError {
 	return new ProviderHttpError(`Antigravity CLI rate limited: ${detail}`, 429, { code: "RESOURCE_EXHAUSTED" });
+}
+
+/**
+ * Environment for an `agy` child. The provider/gate proxy is written as
+ * standard proxy variables after the inherited env so a stale inherited
+ * `HTTP(S)_PROXY` cannot outrank the gate; `proxyEnvForSubprocess` also pins
+ * loopback `NO_PROXY` so agy's local MCP bridge and `nc` stay direct. The
+ * credential env and auto-update switch keep their existing precedence.
+ * Exported so tests can assert the composition without spawning agy.
+ */
+export function agyChildEnv(
+	env: Readonly<Record<string, string | undefined>> = Bun.env,
+): Record<string, string | undefined> {
+	return { ...env, ...proxyEnvForSubprocess(env), ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" };
 }
 
 /** One `agy acp` launch in an omp-owned `--gemini-dir`. */
@@ -67,7 +82,7 @@ export function spawnAgyAcp(launch: AgyAcpLaunch): AgyAcpProcess {
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "ignore",
-			env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+			env: agyChildEnv(),
 		},
 	);
 	let closed = false;

@@ -119,6 +119,101 @@ export function shouldBypassProxy(urlObj: URL): boolean {
 	return false;
 }
 
+/** Problems found by {@link verifyProviderProxyTargets}. */
+export interface ProviderProxyCheck {
+	ok: boolean;
+	problems: string[];
+}
+
+function isLoopbackHost(hostname: string): boolean {
+	const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+	if (host === "localhost" || host.endsWith(".localhost") || host === "::1") return true;
+	return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+}
+
+/**
+ * Startup invariant for a gate-routed OMP process.
+ *
+ * When the repo launcher exports `OMP_GATE_URL`, every provider has to resolve
+ * to that exact URL: `PI_PROXY` itself and every `PI_PROXY_<PROVIDER>`
+ * override (whether pinned by the launcher or inherited from `.env`). An
+ * override that still points at another proxy would let that provider's
+ * streams bypass the gate, which is exactly the state the gate exists to
+ * prevent. Standard HTTP(S)/ALL proxy variables are not checked here; OMP's
+ * provider transports prefer `PI_PROXY*` and the global fetch wrapper pins
+ * `PI_PROXY`. `NO_PROXY=*` is rejected because `shouldBypassProxy` would let
+ * every provider skip the gate; loopback and specific domain exclusions stay
+ * valid.
+ */
+export function verifyProviderProxyTargets(
+	env: Readonly<Record<string, string | undefined>>,
+	expectedUrl: string,
+	providers: readonly string[] = [],
+): ProviderProxyCheck {
+	const problems: string[] = [];
+	let expected: URL | undefined;
+	try {
+		expected = new URL(expectedUrl.trim());
+	} catch {
+		problems.push(`gate URL is not a valid URL: ${expectedUrl}`);
+	}
+	if (expected) {
+		if (expected.protocol !== "http:" && expected.protocol !== "https:") {
+			problems.push(`gate URL must be http(s), got ${expected.protocol}`);
+		}
+		if (!isLoopbackHost(expected.hostname)) {
+			problems.push(`gate URL must be loopback, got ${expected.hostname}`);
+		}
+	}
+	const normalize = (value: string): string => {
+		try {
+			return new URL(value.trim()).href;
+		} catch {
+			return value.trim();
+		}
+	};
+	const target = expected?.href ?? expectedUrl.trim();
+	const piProxy = env.PI_PROXY?.trim();
+	if (!piProxy) {
+		problems.push("PI_PROXY is not set; provider traffic would bypass the gate");
+	} else if (normalize(piProxy) !== target) {
+		problems.push(`PI_PROXY points at ${piProxy}, not the gate (${expectedUrl})`);
+	}
+	// A `*` token in NO_PROXY makes `shouldBypassProxy` skip the gate for every
+	// provider. The launcher's shell-level NO_PROXY cannot see a `.env` file
+	// loaded later, so a stray wildcard has to fail the startup check here.
+	// Domain/IP exclusions are legitimate; only the unambiguous wildcard is
+	// rejected.
+	for (const key of ["NO_PROXY", "no_proxy"] as const) {
+		const value = env[key]?.trim();
+		if (!value) continue;
+		if (value.split(/[,\s]+/).includes("*")) {
+			problems.push(`${key} contains a * wildcard rule, which would bypass the gate`);
+		}
+	}
+	// Every `PI_PROXY_<PROVIDER>` override is consulted by
+	// `getProxyForProvider` (it falls back to `PI_PROXY` only when the override
+	// is unset), so *any* override pointing elsewhere is a bypass — including
+	// providers outside `providers.gated` that arrive via a `.env` file loaded
+	// after the launcher's shell-level scan (design §9/§11.3).
+	const checked = new Set<string>();
+	for (const provider of providers) {
+		checked.add(`PI_PROXY_${provider.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`);
+	}
+	for (const key of Object.keys(env).sort()) {
+		if (key === "PI_PROXY" || !key.startsWith("PI_PROXY_")) continue;
+		checked.add(key);
+	}
+	for (const key of checked) {
+		const value = env[key]?.trim();
+		if (!value) continue;
+		if (normalize(value) !== target) {
+			problems.push(`${key} points at ${value}, not the gate (${expectedUrl})`);
+		}
+	}
+	return { ok: problems.length === 0, problems };
+}
+
 const proxyCache = new Map<string, string | undefined>();
 
 /** Test seam: clears the provider proxy cache. */
@@ -149,6 +244,56 @@ export function getProxyForProvider(provider: string): string | undefined {
 		proxy: value ? proxyLogTarget(value) : undefined,
 	});
 	return value;
+}
+
+/** An explicit URL scheme (`http://`, `socks5://`, …). Scheme-less values are host:port. */
+const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
+
+/** Loopback targets a child process must never send to the proxy (e.g. its MCP bridge). */
+const LOOPBACK_NO_PROXY = ["127.0.0.1", "localhost", "::1"] as const;
+
+/**
+ * Standard proxy variables for an external child process (e.g. the `agy acp`
+ * provider CLI), derived from the provider/gate proxy contract.
+ *
+ * Provider transports inside OMP resolve `PI_PROXY` / `PI_PROXY_<PROVIDER>`,
+ * which an external binary knows nothing about. The gate launcher sets
+ * `PI_PROXY` and `OMP_GATE_URL` but deliberately withholds `HTTP(S)_PROXY`
+ * from the whole OMP process, so a child that only honors the standard
+ * variables would send provider traffic around the gate. `PI_PROXY` wins;
+ * `OMP_GATE_URL` is only a fallback. A scheme-less value gains `http://`.
+ *
+ * `NO_PROXY`/`no_proxy` merge inherited exclusions with the loopback targets
+ * above, so a manually set `PI_PROXY` can never push a child's local bridge
+ * connection through the proxy. A `*` inherited rule is preserved as-is.
+ *
+ * Returns `{}` when neither proxy is set, leaving any inherited standard proxy
+ * environment exactly as it was. This only builds a child env; `Bun.env` is
+ * never mutated.
+ */
+export function proxyEnvForSubprocess(
+	env: Readonly<Record<string, string | undefined>> = Bun.env,
+): Record<string, string> {
+	const proxy = env.PI_PROXY?.trim() || env.OMP_GATE_URL?.trim();
+	if (!proxy) return {};
+	const url = URL_SCHEME.test(proxy) ? proxy : `http://${proxy}`;
+	const rules = [env.NO_PROXY, env.no_proxy]
+		.flatMap(value => (value ?? "").split(/[,\s]+/))
+		.map(rule => rule.trim())
+		.filter(Boolean);
+	// Exact dedupe keeps the mandatory loopback literals present even when an
+	// inherited rule names them in another case.
+	const noProxy = [...new Set([...rules, ...LOOPBACK_NO_PROXY])].join(",");
+	return {
+		HTTP_PROXY: url,
+		HTTPS_PROXY: url,
+		ALL_PROXY: url,
+		http_proxy: url,
+		https_proxy: url,
+		all_proxy: url,
+		NO_PROXY: noProxy,
+		no_proxy: noProxy,
+	};
 }
 
 function getStandardProxyForUrl(url: URL): string | undefined {
