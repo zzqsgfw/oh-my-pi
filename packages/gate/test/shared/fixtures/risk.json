@@ -1,0 +1,13 @@
+{
+	"countryCode": "SG",
+	"asn": 64500,
+	"asOrganization": "Example Broadband",
+	"trust_score": 82,
+	"is_datacenter": false,
+	"isResidential": true,
+	"is_vpn": false,
+	"is_proxy": false,
+	"is_tor": false,
+	"is_abuser": false,
+	"is_crawler": false
+}

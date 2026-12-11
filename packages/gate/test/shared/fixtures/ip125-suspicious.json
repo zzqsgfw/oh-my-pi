@@ -1,0 +1,25 @@
+{
+	"radar": { "category": "data center" },
+	"crowd": {
+		"blackbox": {
+			"data": {
+				"classification": "hosting",
+				"suspicious": true,
+				"signals": {
+					"proxy": true,
+					"goodvpn": false,
+					"vpnasn": true,
+					"tor": false,
+					"hosting": true,
+					"cloud": true,
+					"sfs_listed": true,
+					"spamhaus": true
+				}
+			}
+		}
+	},
+	"sources": {
+		"ipapi": { "countryCode": "SG", "isp": "Example Cloud" },
+		"ipinfo": { "countryCode": "SG", "org": "Example Cloud" }
+	}
+}

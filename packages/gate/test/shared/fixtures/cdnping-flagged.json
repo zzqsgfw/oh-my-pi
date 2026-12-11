@@ -1,0 +1,19 @@
+{
+	"intel": {
+		"asn": 64501,
+		"isp": "Example Hosting",
+		"type": "hosting",
+		"risk": 71,
+		"native": "",
+		"geo": { "country": "CN" },
+		"signals": ["ipinfo", "blackbox:proxy"],
+		"flags": {
+			"proxy": true,
+			"vpn": false,
+			"tor": false,
+			"hosting": true,
+			"hostingAsn": true,
+			"hostingName": false
+		}
+	}
+}

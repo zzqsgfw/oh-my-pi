@@ -1,0 +1,26 @@
+{
+	"asn": 64500,
+	"radar": { "category": "broadband" },
+	"crowd": {
+		"blackbox": {
+			"data": {
+				"asn": { "number": 64500 },
+				"classification": "residential",
+				"suspicious": false,
+				"signals": {
+					"proxy": false,
+					"goodvpn": false,
+					"vpnasn": false,
+					"tor": false,
+					"hosting": false,
+					"cloud": false,
+					"sfs_listed": false
+				}
+			}
+		}
+	},
+	"sources": {
+		"ipapi": { "countryCode": "SG", "isp": "Example Broadband" },
+		"ipinfo": { "countryCode": "SG", "org": "Example Broadband" }
+	}
+}

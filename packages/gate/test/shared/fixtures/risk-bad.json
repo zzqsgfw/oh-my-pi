@@ -1,0 +1,13 @@
+{
+	"countryCode": "CN",
+	"asn": 64502,
+	"asOrganization": "Example Proxy",
+	"trust_score": 5,
+	"is_datacenter": true,
+	"isResidential": false,
+	"is_vpn": true,
+	"is_proxy": true,
+	"is_tor": false,
+	"is_abuser": true,
+	"is_crawler": false
+}

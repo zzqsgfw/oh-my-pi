@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1.7
+#
+# Minimal OMP gate image. Build from the repository root:
+#   docker build -f packages/gate/docker/Dockerfile.min -t omp-gate:dev .
+#
+# Pin the base digest for reproducible/releasable builds (required by the
+# launcher in production):
+#   --build-arg BUN_IMAGE=oven/bun:1.4.4-slim@sha256:<digest>
+#
+# Runtime flags (set by packages/gate/src/host/launcher.ts, not here):
+#   --name omp-gate-container --detach --read-only
+#   --cap-drop ALL --security-opt no-new-privileges
+#   --publish 127.0.0.1:3128:3128
+# The gate listens on 0.0.0.0 inside the container so Docker's port publisher
+# can reach it; host exposure is still loopback-only because the publish
+# binding is 127.0.0.1. No host source directory is ever bind-mounted, and this
+# image is not derived from any interactive workspace image.
+#
+# The bundle is self-contained: container code imports only Bun/Node built-ins
+# and relative modules, so the build stage needs no package install and the
+# runtime stage ships a single gate.mjs.
+
+ARG BUN_IMAGE=oven/bun:1.4.4-slim
+
+FROM ${BUN_IMAGE} AS bundle
+WORKDIR /src
+COPY packages/gate ./packages/gate
+RUN bun build ./packages/gate/src/container/main.ts --target bun --minify --outfile /out/gate.mjs
+
+FROM ${BUN_IMAGE}
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=bundle /out/gate.mjs /app/gate.mjs
+# oven/bun images ship a non-root `bun` user (uid 1000).
+USER bun
+EXPOSE 3128
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s \
+	CMD ["bun", "-e", "const r = await fetch('http://127.0.0.1:3128/healthz'); process.exit(r.ok ? 0 : 1)"]
+ENTRYPOINT ["bun", "/app/gate.mjs"]

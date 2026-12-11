@@ -1,0 +1,19 @@
+{
+	"intel": {
+		"asn": 64500,
+		"isp": "Example Broadband",
+		"type": "residential",
+		"risk": 12,
+		"native": "native",
+		"geo": { "country": "SG" },
+		"signals": ["ipinfo"],
+		"flags": {
+			"proxy": false,
+			"vpn": false,
+			"tor": false,
+			"hosting": false,
+			"hostingAsn": false,
+			"hostingName": false
+		}
+	}
+}
