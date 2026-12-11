@@ -7,8 +7,10 @@
  * shares one instance and connection across sessions in a process.
  */
 import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
 import { AuditLog } from "./audit";
 import { bridgeTlsConfigured, type BridgeConfig } from "./config";
+import { sanitizeRelayText } from "./sanitize";
 import { prepareExec, resolvePolicy, type Policy, type PreparedExec } from "./policy";
 import {
 	CLIENT_NAME,
@@ -31,6 +33,8 @@ export interface BridgeLogger {
 
 export interface BridgeStatus {
 	state: BridgeState;
+	/** Manager-level pause: the socket is closed and start/acquire will not reconnect. */
+	paused: boolean;
 	url: string;
 	bridgeId: string;
 	server?: string;
@@ -73,8 +77,8 @@ export class RemoteBridge {
 	#policy: Policy | undefined;
 	#ws: WebSocket | undefined;
 	#state: BridgeState = "stopped";
-	#started = false;
 	#stopped = true;
+	#paused = false;
 	#serverName: string | undefined;
 	#connectedAt: number | undefined;
 	#lastMessageAt = 0;
@@ -102,6 +106,7 @@ export class RemoteBridge {
 	status(): BridgeStatus {
 		return {
 			state: this.#state,
+			paused: this.#paused,
 			url: this.#config.url,
 			bridgeId: this.#bridgeId,
 			server: this.#serverName,
@@ -111,20 +116,58 @@ export class RemoteBridge {
 			jobsCompleted: this.#jobsCompleted,
 			jobsFailed: this.#jobsFailed,
 			reconnectAttempts: this.#reconnectAttempts,
-			tokenSet: Boolean(process.env[this.#config.tokenEnv]),
+			tokenSet: this.#tokenSet(),
 		};
 	}
 
 	start(): void {
-		if (this.#started && this.#state !== "error") return;
-		this.#started = true;
+		// `bridge.enabled: false` opts this remote out entirely; pause/resume
+		// still work, but neither ever dials a disabled bridge.
+		if (!this.#config.enabled) return;
+		this.#begin();
+	}
+
+	/** Explicit shutdown; clears a manager pause and forgets the start intent. */
+	stop(): void {
+		this.#stopped = true;
+		this.#paused = false;
+		this.#disconnect("bridge stopped", "stop");
+	}
+
+	/**
+	 * Manager-level hold: close the socket (blocking new jobs) and refuse to
+	 * reconnect via start/acquire until resume. The start intent is kept so
+	 * resume reconnects, which is what makes session_start a no-op while
+	 * paused.
+	 */
+	pause(): void {
+		if (this.#paused) return;
+		this.#paused = true;
+		this.#stopped = true;
+		this.#disconnect("bridge paused", "stop");
+		void this.#audit.write("bridge_paused", { bridgeId: this.#bridgeId });
+	}
+
+	/** Clear the hold and reconnect when a start was requested. */
+	resume(): void {
+		if (!this.#paused) {
+			this.start();
+			return;
+		}
+		this.#paused = false;
+		void this.#audit.write("bridge_resumed", { bridgeId: this.#bridgeId });
+		this.start();
+	}
+
+	#begin(): void {
+		if (this.#paused) return;
+		if (this.#ws !== undefined || this.#reconnectTimer !== undefined) return;
 		this.#stopped = false;
 		this.#lastError = undefined;
 		if (!this.#policy) {
 			try {
 				this.#policy = resolvePolicy(this.#config);
 			} catch (error) {
-				this.#started = false;
 				this.#setError(error instanceof Error ? error.message : String(error));
 				return;
 			}
@@ -132,54 +175,68 @@ export class RemoteBridge {
 		this.#connect();
 	}
 
-	stop(): void {
-		this.#started = false;
-		this.#stopped = true;
+	#disconnect(reason: string, killReason: KillReason): void {
 		this.#clearTimers();
 		const ws = this.#ws;
 		this.#ws = undefined;
 		if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
 			try {
-				ws.close(1000, "bridge stopped");
+				ws.close(1000, reason);
 			} catch {
 				// Already closing.
 			}
 		}
-		this.#killJobs("stop");
+		this.#killJobs(killReason);
 		if (this.#state !== "error") this.#state = "stopped";
 	}
 
 	statusText(): string {
 		const status = this.status();
-		const lines = [`remote-models bridge: ${status.state}`];
+		const lines = [`remote-models bridge: ${status.state}${status.paused ? " (paused)" : ""}`];
 		lines.push(`  url: ${displayUrl(status.url)}`);
 		lines.push(
 			`  tls: ${bridgeTlsConfigured(this.#config.tls) ? "CA + client certificate configured (mTLS at the edge; bridge.tls or top-level tls)" : "system trust; no client certificate"}`,
 		);
-		lines.push(`  bridge id: ${status.bridgeId}`);
-		if (status.server) lines.push(`  server: ${status.server}`);
+		lines.push(`  bridge id: ${sanitizeRelayText(status.bridgeId, 64)}`);
+		if (status.server) lines.push(`  server: ${sanitizeRelayText(status.server, 128)}`);
 		if (status.connectedAt) lines.push(`  connected: ${new Date(status.connectedAt).toISOString()}`);
+		// Only the token source and presence are shown; the env name, file
+		// path and value never reach a status string.
+		const tokenSource = this.#tokenSource();
 		lines.push(
-			`  token env: ${this.#config.tokenEnv} (${status.tokenSet ? "set" : "missing"}; edge tools token, separate from the model token)`,
+			`  token: ${tokenSource} (${status.tokenSet ? "set" : "missing"}; edge tools token, separate from the model token)`,
 		);
-		if (status.lastError) lines.push(`  last error: ${status.lastError}`);
-		lines.push(`  allowlist: ${this.#config.allowlist.join(", ")}`);
-		lines.push(`  cwd root: ${this.#config.cwdRoot}`);
+		if (status.lastError) lines.push(`  last error: ${sanitizeRelayText(status.lastError, 300)}`);
+		const permissive = this.#config.allowlist.length === 0 && this.#config.cwdRoot === undefined;
+		if (permissive) {
+			lines.push("  policy: permissive (no allowlist, no cwdRoot)");
+		} else {
+			const allowlist =
+				this.#config.allowlist.length > 0
+					? this.#config.allowlist.map(entry => sanitizeRelayText(entry, 80)).join(", ")
+					: "(none)";
+			lines.push(`  allowlist: ${allowlist}`);
+			lines.push(
+				`  cwd root: ${
+					this.#config.cwdRoot === undefined ? "(none - unrestricted)" : sanitizeRelayText(this.#config.cwdRoot, 200)
+				}`,
+			);
+		}
+		lines.push(
+			`  guard: classifier ${this.#config.guard?.classifier.mode ?? "off"} (reserved; no classifier runs in v1)`,
+		);
 		lines.push(`  timeout: ${this.#config.defaultTimeoutMs} ms default, ${this.#config.maxTimeoutMs} ms max`);
 		lines.push(`  output cap: ${this.#config.maxOutputBytes} bytes`);
 		lines.push(`  jobs: ${status.activeJobs} active, ${status.jobsCompleted} completed, ${status.jobsFailed} failed`);
-		if (this.#config.auditLog) lines.push(`  audit: ${this.#config.auditLog}`);
+		if (this.#config.auditLog) lines.push(`  audit: ${sanitizeRelayText(this.#config.auditLog, 200)}`);
 		if (status.reconnectAttempts > 0) lines.push(`  reconnect attempts: ${status.reconnectAttempts}`);
 		return lines.join("\n");
 	}
 
 	#connect(): void {
-		if (this.#stopped) return;
-		const token = process.env[this.#config.tokenEnv];
-		if (!token) {
-			this.#setError(`environment variable ${this.#config.tokenEnv} is not set`);
-			return;
-		}
+		if (this.#stopped || this.#paused) return;
+		const token = this.#resolveToken();
+		if (token === undefined) return;
 
 		this.#state = "connecting";
 		let ws: WebSocket;
@@ -261,7 +318,6 @@ export class RemoteBridge {
 			}
 			if (event.code === 4426 || event.code === 4401 || event.code === 4403 || event.code === 4409) {
 				this.#stopped = true;
-				this.#started = false;
 				const reason =
 					event.code === 4409
 						? "another connection replaced this bridge"
@@ -279,7 +335,6 @@ export class RemoteBridge {
 			case "hello_ack": {
 				if (frame.protocol !== PROTOCOL_VERSION) {
 					this.#stopped = true;
-					this.#started = false;
 					this.#setError(`broker protocol ${frame.protocol} is not supported`);
 					ws.close(4426, "protocol mismatch");
 					return;
@@ -291,7 +346,9 @@ export class RemoteBridge {
 				this.#state = "online";
 				this.#connectedAt = Date.now();
 				this.#lastMessageAt = Date.now();
-				this.#serverName = `${frame.server.name}/${frame.server.version}`;
+				const serverName = sanitizeRelayText(frame.server.name, 64) || "unknown";
+				const serverVersion = sanitizeRelayText(frame.server.version, 64) || "unknown";
+				this.#serverName = `${serverName}/${serverVersion}`;
 				this.#heartbeatMs = clamp(frame.heartbeatMs, 1_000, 5 * 60_000);
 				this.#reconnectAttempts = 0;
 				this.#lastError = undefined;
@@ -310,9 +367,10 @@ export class RemoteBridge {
 				this.#send({ type: "pong", ts: frame.ts });
 				return;
 			case "error": {
-				this.#lastError = `broker error ${frame.code}: ${frame.message}`;
+				const message = sanitizeRelayText(frame.message, 300);
+				this.#lastError = `broker error ${frame.code}: ${message}`;
 				this.#log.error(`[remote-models] ${this.#lastError}`);
-				if (frame.jobId) this.#failJob(frame.jobId, "bridge_protocol_error", frame.message);
+				if (frame.jobId) this.#failJob(frame.jobId, "bridge_protocol_error", message);
 				return;
 			}
 		}
@@ -320,6 +378,10 @@ export class RemoteBridge {
 
 	#handleExec(frame: ExecFrame): void {
 		if (this.#state !== "online") return;
+		if (this.#paused) {
+			this.#sendDenied(frame.jobId, "bridge_disconnected", "bridge is paused");
+			return;
+		}
 		const policy = this.#policy;
 		if (!policy) {
 			this.#sendDenied(frame.jobId, "internal_error", "bridge has no policy loaded");
@@ -606,7 +668,7 @@ export class RemoteBridge {
 	}
 
 	#scheduleReconnect(): void {
-		if (this.#stopped || this.#reconnectTimer) return;
+		if (this.#stopped || this.#paused || this.#reconnectTimer) return;
 		this.#reconnectAttempts++;
 		const exponent = Math.min(this.#reconnectAttempts - 1, 10);
 		const base = Math.min(this.#config.reconnectMaxMs, this.#config.reconnectMinMs * 2 ** exponent);
@@ -638,10 +700,61 @@ export class RemoteBridge {
 	}
 
 	#setError(message: string): void {
+		const clean = sanitizeRelayText(message, 300);
 		this.#state = "error";
-		this.#lastError = message;
-		this.#log.error(`[remote-models] ${message}`);
-		void this.#audit.write("bridge_error", { message });
+		this.#lastError = clean;
+		this.#log.error(`[remote-models] ${clean}`);
+		void this.#audit.write("bridge_error", { message: clean });
+	}
+
+	/** Token provenance for status: env, file, or none. The name/path is not shown. */
+	#tokenSource(): "env" | "file" | "none" {
+		if (this.#config.tokenEnv !== undefined) return "env";
+		if (this.#config.tokenFile !== undefined) return "file";
+		return this.#config.resolvedToken !== undefined ? "env" : "none";
+	}
+
+	/** Edge tools token from the runtime, its env var or private tokenFile; never logged. */
+	#resolveToken(): string | undefined {
+		const { tokenEnv, tokenFile, resolvedToken } = this.#config;
+		if (resolvedToken !== undefined) return resolvedToken;
+		if (tokenEnv !== undefined) {
+			const value = process.env[tokenEnv];
+			if (!value) {
+				this.#setError(`environment variable ${tokenEnv} is not set`);
+				return undefined;
+			}
+			return value;
+		}
+		if (tokenFile !== undefined) {
+			try {
+				const value = fs.readFileSync(tokenFile, "utf8").trim();
+				if (value.length === 0) throw new Error("file is empty");
+				if (/[\x00-\x1f\x7f]/.test(value)) throw new Error("file contains control characters");
+				return value;
+			} catch (error) {
+				this.#setError(
+					`tokenFile cannot be read: ${error instanceof Error ? error.message : String(error)}`,
+				);
+				return undefined;
+			}
+		}
+		this.#setError("bridge has no token source");
+		return undefined;
+	}
+
+	#tokenSet(): boolean {
+		if (this.#config.resolvedToken !== undefined) return this.#config.resolvedToken.length > 0;
+		if (this.#config.tokenEnv !== undefined) return Boolean(process.env[this.#config.tokenEnv]);
+		if (this.#config.tokenFile !== undefined) {
+			try {
+				fs.accessSync(this.#config.tokenFile, fs.constants.R_OK);
+				return true;
+			} catch {
+				return false;
+			}
+		}
+		return false;
 	}
 }
 
@@ -657,7 +770,7 @@ function displayUrl(value: string): string {
 		url.password = "";
 		url.search = "";
 		url.hash = "";
-		return url.toString();
+		return sanitizeRelayText(url.toString(), 512);
 	} catch {
 		return "<invalid-url>";
 	}

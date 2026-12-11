@@ -79,16 +79,16 @@ describe("parseRemoteConfig", () => {
 		expect(() => parseRemoteConfig({ ...minimal, models: [{}] })).toThrow(/non-empty string id/);
 	});
 
-	test("parses a full bridge section with enabled defaulting to false", () => {
+	test("parses a full bridge section with enabled defaulting to true", () => {
 		const withoutEnabled = { ...validBridge } as Record<string, unknown>;
 		delete withoutEnabled.enabled;
 		const config = parseRemoteConfig({ ...minimal, bridge: withoutEnabled });
 		expect(config.bridge.present).toBe(true);
-		expect(config.bridge.enabled).toBe(false);
+		expect(config.bridge.enabled).toBe(true);
 		expect(config.bridge.error).toBeUndefined();
 		expect(config.bridge.config).toBeDefined();
 		const bridge = config.bridge.config!;
-		expect(bridge.enabled).toBe(false);
+		expect(bridge.enabled).toBe(true);
 		expect(bridge.url).toBe(validBridge.url);
 		expect(bridge.allowlist).toEqual(["echo"]);
 		expect(bridge.defaultTimeoutMs).toBe(10_000);

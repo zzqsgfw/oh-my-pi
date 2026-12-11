@@ -1,3 +1,5 @@
+import { sanitizeRelayText } from "./sanitize";
+
 /**
  * Local end of the tool-broker protocol, version 1.
  * Mirrors packages/remote-models/src/tools-broker/protocol.ts; keep both in sync.
@@ -162,8 +164,9 @@ export function parseServerFrame(raw: string): ServerFrame | undefined {
 				protocol: value.protocol,
 				bridgeId: value.bridgeId,
 				server: {
-					name: typeof server.name === "string" ? server.name : "unknown",
-					version: typeof server.version === "string" ? server.version : "unknown",
+					name: sanitizeRelayText(typeof server.name === "string" ? server.name : "unknown", 64) || "unknown",
+					version:
+						sanitizeRelayText(typeof server.version === "string" ? server.version : "unknown", 64) || "unknown",
 				},
 				heartbeatMs: value.heartbeatMs,
 				jobTimeoutMs: value.jobTimeoutMs,
@@ -209,7 +212,7 @@ export function parseServerFrame(raw: string): ServerFrame | undefined {
 			return {
 				type: "cancel",
 				jobId: value.jobId,
-				reason: typeof value.reason === "string" ? value.reason.slice(0, 200) : undefined,
+				reason: typeof value.reason === "string" ? sanitizeRelayText(value.reason, 200) : undefined,
 			};
 		}
 		case "error": {
@@ -217,7 +220,7 @@ export function parseServerFrame(raw: string): ServerFrame | undefined {
 			return {
 				type: "error",
 				code: value.code,
-				message: value.message.slice(0, 1000),
+				message: sanitizeRelayText(value.message, 1000),
 				jobId: typeof value.jobId === "string" ? value.jobId : undefined,
 			};
 		}

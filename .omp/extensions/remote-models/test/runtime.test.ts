@@ -1,0 +1,833 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ProviderConfig } from "@oh-my-pi/pi-coding-agent";
+import { BridgeManager } from "../src/bridge/manager";
+import { ModelDiscovery } from "../src/discovery";
+import { RemoteRuntime, type RemoteRuntimeOptions } from "../src/runtime";
+import { formatRuntimeStatus, formatStartupStatus } from "../src/status";
+import { TlsProxyRegistry } from "../src/tls-proxy";
+
+const homes: string[] = [];
+const runtimes: RemoteRuntime[] = [];
+const registries: TlsProxyRegistry[] = [];
+const originalWebSocket = globalThis.WebSocket;
+const originalBridgeToken = process.env.OMP_RUNTIME_TEST_BRIDGE_TOKEN;
+const originalStatusToken = process.env.OMP_RUNTIME_TEST_STATUS_TOKEN;
+
+afterEach(async () => {
+	for (const runtime of runtimes.splice(0)) await runtime.dispose();
+	for (const registry of registries.splice(0)) registry.closeAll();
+	for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
+	globalThis.WebSocket = originalWebSocket;
+	if (originalBridgeToken === undefined) delete process.env.OMP_RUNTIME_TEST_BRIDGE_TOKEN;
+	else process.env.OMP_RUNTIME_TEST_BRIDGE_TOKEN = originalBridgeToken;
+	if (originalStatusToken === undefined) delete process.env.OMP_RUNTIME_TEST_STATUS_TOKEN;
+	else process.env.OMP_RUNTIME_TEST_STATUS_TOKEN = originalStatusToken;
+});
+
+function tempHome(): string {
+	const home = mkdtempSync(join(tmpdir(), "remote-models-runtime-"));
+	homes.push(home);
+	mkdirSync(join(home, "remotes"), { recursive: true, mode: 0o700 });
+	return home;
+}
+
+function writeRemote(home: string, name: string, value: unknown): string {
+	const file = join(home, "remotes", name);
+	mkdirSync(join(home, "remotes"), { recursive: true, mode: 0o700 });
+	writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value));
+	return file;
+}
+
+function remote(id: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+	return {
+		id,
+		provider: id,
+		baseUrl: "http://127.0.0.1:1/v1",
+		bridge: { enabled: false },
+		...overrides,
+	};
+}
+
+const offlineFetch = (async () => {
+	throw new TypeError("fetch disabled in runtime tests");
+}) as unknown as typeof fetch;
+
+interface RecordedBinding {
+	providers: Map<string, ProviderConfig>;
+	events: string[];
+	api: {
+		register(name: string, config: ProviderConfig): void;
+		unregister(name: string): void;
+	};
+}
+
+function recordingBinding(): RecordedBinding {
+	const providers = new Map<string, ProviderConfig>();
+	const events: string[] = [];
+	return {
+		providers,
+		events,
+		api: {
+			register(name, config) {
+				events.push(`register:${name}`);
+				providers.set(name, config);
+			},
+			unregister(name) {
+				events.push(`unregister:${name}`);
+				providers.delete(name);
+			},
+		},
+	};
+}
+
+function makeRuntime(home: string, options: Partial<RemoteRuntimeOptions> = {}): RemoteRuntime {
+	const registry = new TlsProxyRegistry();
+	registries.push(registry);
+	const runtime = new RemoteRuntime({
+		env: { HOME: home },
+		home,
+		watch: false,
+		proxies: registry,
+		bridgeManager: new BridgeManager(),
+		discovery: new ModelDiscovery({ fetchImpl: offlineFetch }),
+		geminiDiscovery: new ModelDiscovery({ flavor: "gemini", fetchImpl: offlineFetch }),
+		...options,
+	});
+	runtimes.push(runtime);
+	return runtime;
+}
+
+async function waitFor(check: () => boolean, timeoutMs = 3_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (check()) return;
+		await Bun.sleep(10);
+	}
+	throw new Error("condition was not met before the timeout");
+}
+
+describe("RemoteRuntime provider registration", () => {
+	test("registers the OpenAI and native Gemini provider of every remote", async () => {
+		const home = tempHome();
+		writeRemote(home, "alpha.json", remote("alpha"));
+		writeRemote(
+			home,
+			"beta.json",
+			remote("beta", {
+				gemini: {
+					enabled: true,
+					provider: "beta-gemini",
+					baseUrl: "http://127.0.0.1:1/v1beta",
+					models: [{ id: "gemini-static" }],
+				},
+			}),
+		);
+
+		const runtime = makeRuntime(home);
+		await runtime.ensureLoaded();
+		const binding = recordingBinding();
+		runtime.bind(binding.api);
+
+		expect([...binding.providers.keys()]).toEqual(["alpha", "beta", "beta-gemini"]);
+
+		const openai = binding.providers.get("alpha")!;
+		expect(openai.api).toBe("openai-completions");
+		expect(openai.authHeader).toBe(true);
+		expect(openai.baseUrl).toBe("http://127.0.0.1:1/v1");
+		expect(typeof openai.fetchDynamicModels).toBe("function");
+
+		const gemini = binding.providers.get("beta-gemini")!;
+		expect(gemini.api).toBe("google-generative-ai");
+		expect(gemini.authHeader).toBe(false);
+		expect(gemini.models?.map(model => model.id)).toEqual(["gemini-static"]);
+
+		const view = runtime.statusView();
+		expect(view.remotes.map(item => item.provider)).toEqual(["alpha", "beta"]);
+		expect(view.remotes[1]!.gemini?.provider).toBe("beta-gemini");
+	});
+
+	test("keeps the legacy single OMP_REMOTE_CONFIG working as one remote", async () => {
+		const configDir = mkdtempSync(join(tmpdir(), "remote-models-legacy-"));
+		homes.push(configDir);
+		const configPath = join(configDir, "config.json");
+		writeFileSync(
+			configPath,
+			JSON.stringify({
+				baseUrl: "http://127.0.0.1:1/v1",
+				tokenEnv: "LEGACY_TOKEN",
+				discovery: false,
+				models: [{ id: "legacy-static" }],
+				gemini: {
+					enabled: true,
+					baseUrl: "http://127.0.0.1:1/v1beta",
+					tokenEnv: "LEGACY_GEMINI_TOKEN",
+					models: [{ id: "legacy-gemini-static" }],
+				},
+			}),
+		);
+
+		const home = tempHome();
+		const runtime = makeRuntime(home, { env: { HOME: home, OMP_REMOTE_CONFIG: configPath } });
+		await runtime.ensureLoaded();
+		const binding = recordingBinding();
+		runtime.bind(binding.api);
+
+		expect([...binding.providers.keys()]).toEqual(["remote-models", "remote-gemini"]);
+		// discovery:false + static models must behave exactly as before.
+		const openai = binding.providers.get("remote-models")!;
+		expect(openai.models?.map(model => model.id)).toEqual(["legacy-static"]);
+		expect(openai.fetchDynamicModels).toBeUndefined();
+		// Gemini discovery was always installed regardless of the flag.
+		const gemini = binding.providers.get("remote-gemini")!;
+		expect(typeof gemini.fetchDynamicModels).toBe("function");
+		expect(gemini.models?.map(model => model.id)).toEqual(["legacy-gemini-static"]);
+
+		const view = runtime.statusView();
+		expect(view.legacy).toBe(true);
+		expect(view.remotes[0]?.source).toBe("legacy");
+		expect(view.remotes[0]?.models).toMatchObject({ discovery: false, static: 1 });
+	});
+});
+
+describe("RemoteRuntime apply diff", () => {
+	test("registers additions, unregisters removals and re-registers changes", async () => {
+		const home = tempHome();
+		const runtime = makeRuntime(home);
+		await runtime.ensureLoaded();
+		const binding = recordingBinding();
+		runtime.bind(binding.api);
+
+		const alpha = remote("alpha") as never;
+		await runtime.apply([alpha], "test");
+		expect([...binding.providers.keys()]).toEqual(["alpha"]);
+		expect(binding.events).toEqual(["register:alpha"]);
+
+		const changed = remote("alpha", { baseUrl: "http://127.0.0.1:2/v1" }) as never;
+		const beta = remote("beta") as never;
+		const outcome = await runtime.apply([changed, beta], "test");
+		expect(outcome.ok).toBe(true);
+		expect(outcome.added).toEqual(["beta"]);
+		expect(outcome.changed).toEqual(["alpha"]);
+		expect(binding.providers.get("alpha")!.baseUrl).toBe("http://127.0.0.1:2/v1");
+		expect(binding.events.slice(1).sort()).toEqual(["register:alpha", "register:beta", "unregister:alpha"]);
+
+		const removed = await runtime.apply([beta], "test");
+		expect(removed.removed).toEqual(["alpha"]);
+		expect([...binding.providers.keys()]).toEqual(["beta"]);
+		expect(binding.events.at(-1)).toBe("unregister:alpha");
+
+		// A provider/model set change asks the session to reselect its model.
+		const status = formatRuntimeStatus(runtime.statusView());
+		expect(status.lines.join("\n")).toContain('provider "alpha" changed; reselect');
+	});
+
+	test("rejects an invalid batch as a whole and keeps the old state", async () => {
+		const home = tempHome();
+		const runtime = makeRuntime(home);
+		await runtime.ensureLoaded();
+		const binding = recordingBinding();
+		runtime.bind(binding.api);
+
+		await runtime.apply([remote("alpha") as never], "test");
+		const eventsBefore = [...binding.events];
+
+		const duplicate = await runtime.apply(
+			[remote("one", { provider: "alpha" }) as never, remote("two", { provider: "alpha" }) as never],
+			"test",
+		);
+		expect(duplicate.ok).toBe(false);
+		expect(duplicate.rejected).toMatch(/duplicate provider "alpha"/);
+		expect([...binding.providers.keys()]).toEqual(["alpha"]);
+		expect(binding.events).toEqual(eventsBefore);
+		expect(runtime.statusView().lastError).toMatch(/duplicate provider/);
+
+		const invalidUrl = await runtime.apply([remote("bad", { baseUrl: "ftp://gateway.example" }) as never], "test");
+		expect(invalidUrl.ok).toBe(false);
+		expect([...binding.providers.keys()]).toEqual(["alpha"]);
+	});
+
+	test("remove() deletes the inventory file and unregisters its providers", async () => {
+		const home = tempHome();
+		writeRemote(home, "alpha.json", remote("alpha"));
+		writeRemote(home, "beta.json", remote("beta"));
+		const runtime = makeRuntime(home);
+		await runtime.ensureLoaded();
+		const binding = recordingBinding();
+		runtime.bind(binding.api);
+
+		const result = await runtime.remove("alpha");
+		expect(result.ok).toBe(true);
+		expect([...binding.providers.keys()]).toEqual(["beta"]);
+		expect(runtime.statusView().remotes.map(item => item.id)).toEqual(["beta"]);
+	});
+});
+
+describe("RemoteRuntime token files", () => {
+	test("re-reads tokenFile on every apply and keeps the old token on failure", async () => {
+		const home = tempHome();
+		const tokenFile = join(home, "uk", "model.token");
+		mkdirSync(join(home, "uk"), { recursive: true });
+		writeFileSync(tokenFile, "token-one\n");
+
+		const runtime = makeRuntime(home);
+		await runtime.ensureLoaded();
+		const binding = recordingBinding();
+		runtime.bind(binding.api);
+
+		const entry = remote("uk", { tokenFile }) as never;
+		await runtime.apply([entry], "test");
+		expect(binding.providers.get("uk")!.apiKey).toBe("token-one");
+		expect(runtime.statusView().remotes[0]!.token).toMatchObject({ source: "file", set: true });
+
+		writeFileSync(tokenFile, "token-two\n");
+		const changed = await runtime.apply([entry], "test");
+		expect(changed.changed).toEqual(["uk"]);
+		expect(binding.providers.get("uk")!.apiKey).toBe("token-two");
+
+		rmSync(tokenFile);
+		const failed = await runtime.apply([entry], "test");
+		expect(failed.ok).toBe(false);
+		expect(binding.providers.get("uk")!.apiKey).toBe("token-two");
+		expect(runtime.statusView().remotes[0]!.staleError).toMatch(/tokenFile/);
+	});
+});
+
+describe("RemoteRuntime watcher", () => {
+	test("applies file and token changes, rolls back bad batches and stops with the last session", async () => {
+		const home = tempHome();
+		const tokenFile = join(home, "uk", "model.token");
+		mkdirSync(join(home, "uk"), { recursive: true });
+		writeFileSync(tokenFile, "token-one\n");
+
+		const runtime = makeRuntime(home, { watch: true, debounceMs: 20 });
+		await runtime.ensureLoaded();
+		const binding = recordingBinding();
+		runtime.bind(binding.api);
+
+		// Two sessions share one watcher; one shutdown keeps it alive.
+		await runtime.sessionStart();
+		await runtime.sessionStart();
+		expect(runtime.statusView().watcherActive).toBe(true);
+
+		writeRemote(home, "uk.json", remote("uk", { tokenFile }));
+		await waitFor(() => binding.providers.has("uk"));
+		expect(binding.providers.get("uk")!.apiKey).toBe("token-one");
+
+		// A token rotation is picked up without any command.
+		writeFileSync(tokenFile, "token-two\n");
+		await waitFor(() => binding.providers.get("uk")?.apiKey === "token-two");
+
+		// A broken file rejects the whole batch; the working state keeps serving.
+		writeRemote(home, "broken.json", "{ not json");
+		await waitFor(() => runtime.statusView().issues.length > 0);
+		expect(binding.providers.get("uk")!.apiKey).toBe("token-two");
+		expect(runtime.statusView().lastError).toMatch(/keeping previous configuration/);
+
+		await runtime.sessionShutdown();
+		expect(runtime.statusView().watcherActive).toBe(true);
+		await runtime.sessionShutdown();
+		expect(runtime.statusView().watcherActive).toBe(false);
+	});
+});
+
+describe("RemoteRuntime TLS proxies", () => {
+	test("rebuilds the proxy when certificate contents rotate, keeping the old listener", async () => {
+		const home = tempHome();
+		const caFile = join(home, "uk", "ca.pem");
+		mkdirSync(join(home, "uk"), { recursive: true });
+		writeFileSync(caFile, "ca-one");
+
+		const registry = new TlsProxyRegistry();
+		registries.push(registry);
+		const runtime = new RemoteRuntime({
+			env: { HOME: home },
+			home,
+			watch: false,
+			proxies: registry,
+			bridgeManager: new BridgeManager(),
+			discovery: new ModelDiscovery({ fetchImpl: offlineFetch }),
+			geminiDiscovery: new ModelDiscovery({ flavor: "gemini", fetchImpl: offlineFetch }),
+		});
+		runtimes.push(runtime);
+		await runtime.ensureLoaded();
+		const binding = recordingBinding();
+		runtime.bind(binding.api);
+
+		const entry = remote("uk", { baseUrl: "https://gateway.example/v1", tls: { caFile } }) as never;
+		await runtime.apply([entry], "test");
+		const first = binding.providers.get("uk")!.baseUrl!;
+		expect(first.startsWith("http://127.0.0.1:")).toBe(true);
+		expect(registry.count()).toBe(1);
+
+		writeFileSync(caFile, "ca-two");
+		const outcome = await runtime.apply([entry], "test");
+		expect(outcome.changed).toEqual(["uk"]);
+		const second = binding.providers.get("uk")!.baseUrl!;
+		expect(second).not.toBe(first);
+		// The old listener is retired but still open for in-flight streams.
+		expect(registry.count()).toBe(2);
+
+		await runtime.dispose();
+		expect(registry.count()).toBe(0);
+	});
+
+	test("does not register a provider when the TLS proxy cannot start", async () => {
+		const home = tempHome();
+		const runtime = makeRuntime(home);
+		await runtime.ensureLoaded();
+		const binding = recordingBinding();
+		runtime.bind(binding.api);
+
+		const entry = remote("uk", {
+			baseUrl: "https://gateway.example/v1",
+			tls: { caFile: join(home, "uk", "absent.pem") },
+		}) as never;
+		const outcome = await runtime.apply([entry], "test");
+		expect(outcome.ok).toBe(false);
+		expect(binding.providers.size).toBe(0);
+		const view = runtime.statusView().remotes[0]!;
+		expect(view.providerError).toMatch(/TLS proxy unavailable/);
+	});
+});
+
+class FakeWebSocket {
+	static readonly CONNECTING = 0;
+	static readonly OPEN = 1;
+	static readonly CLOSING = 2;
+	static readonly CLOSED = 3;
+
+	static instances: FakeWebSocket[] = [];
+
+	readyState = FakeWebSocket.CONNECTING;
+	onopen: (() => void) | null = null;
+	onmessage: ((event: MessageEvent) => void) | null = null;
+	onerror: ((event: Event) => void) | null = null;
+	onclose: ((event: CloseEvent) => void) | null = null;
+	readonly url: string;
+	readonly options: Bun.WebSocketOptions;
+
+	constructor(url: string, options?: Bun.WebSocketOptions) {
+		this.url = url;
+		this.options = options ?? {};
+		FakeWebSocket.instances.push(this);
+	}
+
+	close(): void {
+		this.readyState = FakeWebSocket.CLOSED;
+	}
+
+	send(): void {}
+}
+
+describe("RemoteRuntime bridge", () => {
+
+
+	test("auto-starts the default-on bridge on session start and pauses/resumes it", async () => {
+		const home = tempHome();
+		process.env.OMP_RUNTIME_TEST_BRIDGE_TOKEN = "test-bridge-token";
+		FakeWebSocket.instances = [];
+		(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+		writeRemote(
+			home,
+			"uk.json",
+			remote("uk", {
+				bridge: {
+					// `enabled` is omitted: inventory defaults it to true.
+					url: "wss://edge.example/v1/tools/bridge",
+					tokenEnv: "OMP_RUNTIME_TEST_BRIDGE_TOKEN",
+					allowlist: [process.execPath],
+					cwdRoot: home,
+					safePath: "/usr/bin:/bin",
+				},
+			}),
+		);
+
+		const manager = new BridgeManager();
+		const runtime = makeRuntime(home, { bridgeManager: manager, watch: false });
+		await runtime.ensureLoaded();
+		const binding = recordingBinding();
+		runtime.bind(binding.api);
+
+		await runtime.sessionStart();
+		expect(manager.count()).toBe(1);
+		expect(FakeWebSocket.instances).toHaveLength(1);
+		expect(FakeWebSocket.instances[0]!.url).toBe("wss://edge.example/v1/tools/bridge");
+		const headers = FakeWebSocket.instances[0]!.options.headers as Record<string, string>;
+		expect(headers.Authorization).toBe("Bearer test-bridge-token");
+		const view = runtime.statusView().remotes[0]!;
+		expect(view.bridge.configured).toBe(true);
+		expect(view.bridge.paused).toBe(false);
+		expect(view.bridge.state).toBe("connecting");
+
+		runtime.pauseBridge("uk");
+		expect(runtime.statusView().remotes[0]!.bridge.paused).toBe(true);
+		expect(runtime.statusView().remotes[0]!.bridge.state).toBe("stopped");
+
+		runtime.resumeBridge("uk");
+		expect(runtime.statusView().remotes[0]!.bridge.paused).toBe(false);
+		expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(2);
+
+		// The second session shares the same process-level bridge.
+		await runtime.sessionStart();
+		expect(manager.count()).toBe(1);
+		await runtime.sessionShutdown();
+		expect(manager.count()).toBe(1);
+		await runtime.sessionShutdown();
+		expect(manager.count()).toBe(0);
+	});
+
+	test("a bridge parse error is reported without blocking the provider", async () => {
+		const home = tempHome();
+		writeRemote(
+			home,
+			"uk.json",
+			remote("uk", {
+				// A relative allowlist path is still rejected under the permissive
+				// policy; the provider must register even though the bridge fails.
+				bridge: {
+					url: "wss://edge.example/v1/tools/bridge",
+					tokenEnv: "OMP_RUNTIME_TEST_BRIDGE_TOKEN",
+					allowlist: ["bin/echo"],
+				},
+			}),
+		);
+
+		const runtime = makeRuntime(home);
+		await runtime.ensureLoaded();
+		const binding = recordingBinding();
+		runtime.bind(binding.api);
+		await runtime.sessionStart();
+
+		expect(binding.providers.has("uk")).toBe(true);
+		const view = runtime.statusView().remotes[0]!;
+		expect(view.bridge.error).toMatch(/allowlist/);
+		expect(view.bridge.statusText).toBeUndefined();
+	});
+});
+
+describe("RemoteRuntime status formatting", () => {
+	test("startup summary lists every remote and never prints token values", async () => {
+		const home = tempHome();
+		const token = "status-secret-value";
+		writeRemote(home, "alpha.json", remote("alpha", { tokenEnv: "OMP_RUNTIME_TEST_STATUS_TOKEN" }));
+		writeRemote(home, "beta.json", remote("beta"));
+		const runtime = makeRuntime(home, {
+			env: { HOME: home, OMP_RUNTIME_TEST_STATUS_TOKEN: token },
+		});
+		await runtime.ensureLoaded();
+
+		const { lines, ok } = formatStartupStatus(runtime.statusView());
+		const text = lines.join("\n");
+		expect(lines[0]).toContain("2 remote(s)");
+		expect(text).toContain("alpha: provider alpha");
+		expect(text).toContain("beta: provider beta");
+		expect(text).toContain("OMP_RUNTIME_TEST_STATUS_TOKEN set");
+		expect(text).not.toContain(token);
+		expect(ok).toBe(true);
+	});
+
+	test("status [remote] expands one remote and reports an unknown id", async () => {
+		const home = tempHome();
+		writeRemote(home, "alpha.json", remote("alpha"));
+		const runtime = makeRuntime(home);
+		await runtime.ensureLoaded();
+
+		const detail = formatRuntimeStatus(runtime.statusView(), { remote: "alpha" }).lines.join("\n");
+		expect(detail).toContain("remote: alpha (inventory)");
+		expect(detail).toContain("endpoint: http://127.0.0.1:1/v1");
+		expect(detail).toContain("models:");
+		expect(detail).toContain("bridge:");
+		expect(detail).toContain("needs bridge.url and a tools token");
+
+		const missing = formatRuntimeStatus(runtime.statusView(), { remote: "nope" });
+		expect(missing.ok).toBe(false);
+		expect(missing.lines.join("\n")).toContain('remote "nope" does not exist');
+	});
+});
+
+describe("RemoteRuntime bridge secrets", () => {
+	test("keeps per-remote tokenFiles apart and never synthesizes process.env names", async () => {
+		const home = tempHome();
+		const tokenA = join(home, "a.tools.token");
+		const tokenB = join(home, "b.tools.token");
+		writeFileSync(tokenA, "tools-token-aaa\n", { mode: 0o600 });
+		writeFileSync(tokenB, "tools-token-bbb\n", { mode: 0o600 });
+		const bridge = (tokenFile: string) => ({
+			url: "wss://edge.example/v1/tools/bridge",
+			tokenFile,
+		});
+		writeRemote(home, "a.json", remote("a", { bridge: bridge(tokenA) }));
+		writeRemote(home, "b.json", remote("b", { bridge: bridge(tokenB) }));
+
+		FakeWebSocket.instances = [];
+		(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+		const manager = new BridgeManager();
+		const runtime = makeRuntime(home, { bridgeManager: manager });
+		await runtime.ensureLoaded();
+		await runtime.sessionStart();
+
+		expect(manager.count()).toBe(2);
+		const headers = FakeWebSocket.instances
+			.map(instance => (instance.options.headers as Record<string, string>).Authorization)
+			.sort();
+		expect(headers).toEqual(["Bearer tools-token-aaa", "Bearer tools-token-bbb"]);
+		expect(Object.keys(process.env).some(key => key.startsWith("OMP_REMOTE_BRIDGE_TOKEN_"))).toBe(false);
+
+		const status = formatRuntimeStatus(runtime.statusView(), { detail: true }).lines.join("\n");
+		expect(status).toMatch(/token: file \(set/);
+		expect(status).not.toContain("tools-token-aaa");
+		expect(status).not.toContain("tools-token-bbb");
+
+		// Deleting one remote releases only its bridge; no env residue remains.
+		const removed = await runtime.remove("a");
+		expect(removed.ok).toBe(true);
+		expect(manager.count()).toBe(1);
+		expect(FakeWebSocket.instances.at(-1)?.options.headers).toMatchObject({
+			Authorization: "Bearer tools-token-bbb",
+		});
+
+		// Rotating the remaining tokenFile creates a fresh bridge with the new
+		// secret, again without touching process.env.
+		writeFileSync(tokenB, "tools-token-bbb2\n", { mode: 0o600 });
+		const outcome = await runtime.reload("test");
+		expect(outcome.ok).toBe(true);
+		expect(manager.count()).toBe(1);
+		expect(FakeWebSocket.instances.at(-1)?.options.headers).toMatchObject({
+			Authorization: "Bearer tools-token-bbb2",
+		});
+		expect(Object.keys(process.env).some(key => key.startsWith("OMP_REMOTE_BRIDGE_TOKEN_"))).toBe(false);
+		expect(status).not.toContain("tools-token-bbb2");
+	});
+
+	test("does not share a bridge between remotes with different policies", async () => {
+		const home = tempHome();
+		const tokenFile = join(home, "tools.token");
+		writeFileSync(tokenFile, "tools-token-policy\n", { mode: 0o600 });
+		const bridge = (extra: Record<string, unknown>) => ({
+			url: "wss://edge.example/v1/tools/bridge",
+			tokenFile,
+			...extra,
+		});
+		writeRemote(
+			home,
+			"permissive.json",
+			remote("permissive", { bridge: bridge({}) }),
+		);
+		writeRemote(
+			home,
+			"restricted.json",
+			remote("restricted", { bridge: bridge({ allowlist: [process.execPath], cwdRoot: home }) }),
+		);
+
+		FakeWebSocket.instances = [];
+		(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+		const manager = new BridgeManager();
+		const runtime = makeRuntime(home, { bridgeManager: manager });
+		await runtime.ensureLoaded();
+		await runtime.sessionStart();
+
+		expect(manager.count()).toBe(2);
+		const view = runtime.statusView();
+		const permissive = view.remotes.find(item => item.id === "permissive")!;
+		const restricted = view.remotes.find(item => item.id === "restricted")!;
+		expect(permissive.bridge.permissive).toBe(true);
+		expect(restricted.bridge.permissive).toBe(false);
+		const text = formatRuntimeStatus(view, { detail: true }).lines.join("\n");
+		expect(text).toContain("policy: permissive (no allowlist, no cwdRoot)");
+	});
+});
+
+describe("RemoteRuntime legacy notices", () => {
+	test("flags the legacy config as ignored while remotes/*.json exists", async () => {
+		const home = tempHome();
+		const legacyPath = join(home, "legacy.json");
+		writeFileSync(
+			legacyPath,
+			JSON.stringify({ provider: "legacy", baseUrl: "https://legacy.example/v1", tokenEnv: "LEGACY" }),
+		);
+		writeRemote(home, "alpha.json", remote("alpha"));
+		const logs: string[] = [];
+		const runtime = makeRuntime(home, {
+			env: { HOME: home, OMP_REMOTE_CONFIG: legacyPath },
+			logger: { info: message => logs.push(message), error: message => logs.push(message) },
+		});
+		await runtime.ensureLoaded();
+
+		const view = runtime.statusView();
+		expect(view.legacy).toBe(false);
+		expect(view.legacyIgnoredPath).toBe(legacyPath);
+		expect(logs.join("\n")).toContain("legacy OMP_REMOTE_CONFIG is ignored");
+		expect(view.remotes.map(item => item.id)).toEqual(["alpha"]);
+		const text = formatRuntimeStatus(view).lines.join("\n");
+		expect(text).toContain("legacy OMP_REMOTE_CONFIG");
+		expect(text).toContain("is ignored because remotes/*.json exists");
+		expect(text).toContain("delete the legacy file");
+	});
+
+	test("warns when removing the last remotes file falls back to the legacy config", async () => {
+		const home = tempHome();
+		const legacyPath = join(home, "legacy.json");
+		writeFileSync(
+			legacyPath,
+			JSON.stringify({ provider: "legacy", baseUrl: "https://legacy.example/v1", tokenEnv: "LEGACY" }),
+		);
+		writeRemote(home, "alpha.json", remote("alpha"));
+		const runtime = makeRuntime(home, {
+			env: { HOME: home, OMP_REMOTE_CONFIG: legacyPath },
+		});
+		await runtime.ensureLoaded();
+		expect(runtime.statusView().legacy).toBe(false);
+
+		const removed = await runtime.remove("alpha");
+		expect(removed.ok).toBe(true);
+		expect(removed.warning).toMatch(/falling back to the legacy OMP_REMOTE_CONFIG/);
+		const view = runtime.statusView();
+		expect(view.legacy).toBe(true);
+		expect(view.remotes.map(item => item.id)).toEqual(["legacy"]);
+		expect(view.legacyFallbackWarning).toMatch(/falling back to the legacy OMP_REMOTE_CONFIG/);
+		const text = formatRuntimeStatus(view).lines.join("\n");
+		expect(text).toContain("WARN");
+		expect(text).toContain("falling back to the legacy OMP_REMOTE_CONFIG");
+		expect(text).toContain("Migrate it to remotes/<id>.json or delete it");
+	});
+
+	test("keeps the main legacy provider when optional gemini/bridge sections are broken", async () => {
+		const home = tempHome();
+		const legacyPath = join(home, "legacy.json");
+		writeFileSync(
+			legacyPath,
+			JSON.stringify({
+				provider: "legacy",
+				baseUrl: "https://legacy.example/v1",
+				tokenEnv: "LEGACY",
+				gemini: { enabled: true },
+				bridge: { enabled: true, url: "ws://broker.example/bridge" },
+			}),
+		);
+		const runtime = makeRuntime(home, {
+			env: { HOME: home, OMP_REMOTE_CONFIG: legacyPath, LEGACY: "legacy-token-value" },
+		});
+		await runtime.ensureLoaded();
+		const binding = recordingBinding();
+		runtime.bind(binding.api);
+
+		expect([...binding.providers.keys()]).toEqual(["legacy"]);
+		const view = runtime.statusView();
+		expect(view.legacy).toBe(true);
+		expect(view.issues).toHaveLength(2);
+		expect(view.issues.every(issue => issue.severity === "warning")).toBe(true);
+		expect(view.remotes[0]!.bridge.error).toBeUndefined();
+		expect(view.remotes[0]!.bridge.configured).toBe(false);
+
+		const report = formatRuntimeStatus(view);
+		const text = report.lines.join("\n");
+		expect(report.ok).toBe(true);
+		expect(text).toContain("WARN inventory");
+		expect(text).toMatch(/WARN inventory .*gemini/);
+		expect(text).toMatch(/WARN inventory .*bridge/);
+		expect(text).not.toContain("FAIL inventory");
+	});
+});
+
+describe("RemoteRuntime failure reporting", () => {
+	test("remove reports that the file is gone but the old runtime state survived a failed reload", async () => {
+		const home = tempHome();
+		writeRemote(home, "alpha.json", remote("alpha"));
+		writeRemote(home, "beta.json", remote("beta"));
+		const runtime = makeRuntime(home);
+		await runtime.ensureLoaded();
+		const binding = recordingBinding();
+		runtime.bind(binding.api);
+
+		// Break the remaining file after the runtime applied the good batch.
+		writeRemote(home, "beta.json", "{ not json");
+		const result = await runtime.remove("alpha");
+		expect(result.ok).toBe(false);
+		expect(result.error).toMatch(/was deleted, but the runtime kept its previous configuration/);
+		expect(result.error).toMatch(/keeping previous configuration|not valid JSON/);
+		expect([...binding.providers.keys()].sort()).toEqual(["alpha", "beta"]);
+	});
+
+	test("warns about insecure token/certificate modes and symlinks without failing", async () => {
+		const home = tempHome();
+		const tokenFile = join(home, "model.token");
+		writeFileSync(tokenFile, "token-value\n", { mode: 0o644 });
+		chmodSync(tokenFile, 0o644);
+		const caTarget = join(home, "ca-real.pem");
+		writeFileSync(caTarget, "ca-pem\n", { mode: 0o600 });
+		const caLink = join(home, "ca.pem");
+		symlinkSync(caTarget, caLink);
+
+		writeRemote(
+			home,
+			"uk.json",
+			remote("uk", {
+				tokenFile,
+				bridge: { enabled: false, tls: { caFile: caLink } },
+			}),
+		);
+		const runtime = makeRuntime(home);
+		await runtime.ensureLoaded();
+
+		const view = runtime.statusView();
+		const warnings = view.remotes[0]!.permissionWarnings ?? [];
+		expect(warnings.join("\n")).toMatch(/tokenFile "model.token" has mode 644/);
+		expect(warnings.join("\n")).toMatch(/tls.caFile "ca.pem" is a symlink/);
+		const report = formatRuntimeStatus(view, { detail: true });
+		expect(report.ok).toBe(true);
+		expect(report.lines.join("\n")).toContain("WARN permissions");
+	});
+});
+
+describe("RemoteRuntime bridge status sanitization", () => {
+	test("strips relay control characters from live bridge status", async () => {
+		const home = tempHome();
+		const tokenFile = join(home, "tools.token");
+		writeFileSync(tokenFile, "tools-token-sanitize\n", { mode: 0o600 });
+		writeRemote(
+			home,
+			"uk.json",
+			remote("uk", {
+				bridge: {
+					url: "wss://edge.example/v1/tools/bridge",
+					tokenFile,
+					allowlist: [process.execPath],
+					cwdRoot: home,
+				},
+			}),
+		);
+		FakeWebSocket.instances = [];
+		(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+		const manager = new BridgeManager();
+		const runtime = makeRuntime(home, { bridgeManager: manager });
+		await runtime.ensureLoaded();
+		await runtime.sessionStart();
+
+		const socket = FakeWebSocket.instances[0]!;
+		socket.readyState = FakeWebSocket.OPEN;
+		socket.onopen?.();
+		const ack = {
+			type: "hello_ack",
+			protocol: 1,
+			bridgeId: "fake",
+			server: { name: "bad\u001b[31mname", version: "1\u0007\u009b" },
+			heartbeatMs: 30_000,
+			jobTimeoutMs: 30_000,
+			maxOutputBytes: 256 * 1024,
+		};
+		socket.onmessage?.({ data: JSON.stringify(ack) } as MessageEvent);
+		socket.onmessage?.({
+			data: JSON.stringify({ type: "error", code: "internal_error", message: "boom\u001b[2J\u0007" }),
+		} as MessageEvent);
+
+		const detail = formatRuntimeStatus(runtime.statusView(), { detail: true }).lines.join("\n");
+		expect(detail).toContain("server: bad");
+		expect(detail).toContain("broker error internal_error: boom");
+		expect(detail).not.toContain("\u001b");
+		expect(detail).not.toContain("\u0007");
+		expect(detail).not.toContain("\u009b");
+	});
+});

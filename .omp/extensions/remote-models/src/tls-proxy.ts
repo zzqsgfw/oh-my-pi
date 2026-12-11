@@ -29,6 +29,14 @@ export interface TlsProxyOptions {
 	certFile?: string;
 	/** Absolute path to the PEM private key for `certFile`. */
 	keyFile?: string;
+	/**
+	 * Opaque identity of the loaded TLS material, normally a digest of the
+	 * file contents. It participates in the registry key, so rotated
+	 * certificates start a fresh listener (new key) while an older listener
+	 * keeps serving in-flight streams until its last reference is released.
+	 * Omitted by callers that only care about the paths.
+	 */
+	keyTag?: string;
 }
 
 /** The TLS file subset shared by proxy options and the fetch option builder. */
@@ -256,12 +264,12 @@ interface ProxyEntry {
 export class TlsProxyRegistry {
 	readonly #entries = new Map<string, ProxyEntry>();
 
-	static key(remoteBaseUrl: string, files: TlsProxyFiles): string {
-		return `${remoteBaseUrl}\n${files.caFile ?? ""}\n${files.certFile ?? ""}\n${files.keyFile ?? ""}`;
+	static key(remoteBaseUrl: string, files: TlsProxyFiles, keyTag?: string): string {
+		return `${remoteBaseUrl}\n${files.caFile ?? ""}\n${files.certFile ?? ""}\n${files.keyFile ?? ""}\n${keyTag ?? ""}`;
 	}
 
 	async acquire(options: TlsProxyOptions): Promise<{ handle: TlsProxyHandle; release: () => void }> {
-		const key = TlsProxyRegistry.key(options.remoteBaseUrl, options);
+		const key = TlsProxyRegistry.key(options.remoteBaseUrl, options, options.keyTag);
 		let entry = this.#entries.get(key);
 		if (!entry) {
 			const created: ProxyEntry = { key, refs: 0, starting: startTlsProxy(options) };

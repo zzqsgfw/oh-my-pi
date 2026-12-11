@@ -3,10 +3,15 @@
  *
  * The bridge dials the edge at `wss://<gateway>/v1/tools/bridge`; the edge
  * terminates mTLS on the same 443 listener as the model API and proxies to a
- * loopback tool broker. `tokenEnv` names the device's edge **tools** token,
- * which is independent from the model token and is only ever sent on this
- * WebSocket. The section is disabled by default (`enabled: false`); the
- * provider works without it.
+ * loopback tool broker. `tokenEnv` names the device's edge **tools** token
+ * (or `tokenFile` points at a local file holding it), which is independent
+ * from the model token and is only ever sent on this WebSocket.
+ *
+ * The bridge is enabled by default (`enabled: true`); a remote opts out with
+ * `bridge.enabled: false`. Execution is permissive by design: `allowlist`,
+ * `cwdRoot` and `safePath` are optional, and an omitted/empty value means
+ * "no restriction" rather than a static allowlist. Timeouts, the output cap,
+ * concurrency, audit and pause/resume remain enforced.
  *
  * TLS: `bridge.tls.caFile/certFile/keyFile` (absolute paths, cert/key paired)
  * carry the device mTLS identity. When the bridge section omits them the
@@ -32,21 +37,69 @@ export interface BridgeTlsFallback {
 	keyFile?: string;
 }
 
+/**
+ * Reserved local-classifier guard. v1 parses and exposes this configuration
+ * but never runs a classifier; `mode` is accepted so a future enforce pass
+ * can tighten execution without a config change. A classifier runs locally,
+ * sees only a summary (argv, relative cwd, job id), and may only tighten the
+ * transport/resource rules — never relax them.
+ */
+export type BridgeGuardMode = "off" | "monitor" | "enforce";
+
+export interface BridgeClassifierGuardConfig {
+	/** `off` in v1; `monitor`/`enforce` are reserved for a future classifier. */
+	mode: BridgeGuardMode;
+	/** Local model endpoint (placeholder; never a relay endpoint). */
+	endpoint?: string;
+	timeoutMs: number;
+	/** A timeout or classifier failure denies the job when true. */
+	failClosed: boolean;
+}
+
+export interface BridgeGuardConfig {
+	classifier: BridgeClassifierGuardConfig;
+}
+
+/** Request a future local classifier would receive. No classifier runs in v1. */
+export interface BridgeGuardRequest {
+	jobId: string;
+	argv: string[];
+	/** Path relative to the cwd root, or the absolute cwd when unrestricted. */
+	cwd: string;
+}
+
+export type BridgeGuardVerdict = "allow" | "ask" | "deny";
+
+/** Reserved hook for a future local classifier; not invoked in v1. */
+export type BridgeGuardCheck = (request: BridgeGuardRequest) => BridgeGuardVerdict | Promise<BridgeGuardVerdict>;
+
 export interface BridgeConfig {
-	/** Auto-connect on session_start. Manual connect works regardless. */
+	/** Auto-connect on session_start. Defaults to true (always-on bridge). */
 	enabled: boolean;
 	/** wss://<gateway>/v1/tools/bridge endpoint (edge, not the broker). */
 	url: string;
 	/** Environment variable that holds the device's edge tools token. */
-	tokenEnv: string;
+	tokenEnv?: string;
+	/** Local file that holds the edge tools token (exclusive with tokenEnv). */
+	tokenFile?: string;
+	/**
+	 * Resolved tools-token value handed in by the runtime (from tokenEnv or
+	 * tokenFile). Internal only: defined non-enumerably so JSON serialization,
+	 * object spreads, logs and status never carry it. `RemoteBridge` reads
+	 * tokenEnv/tokenFile as a fallback for standalone use.
+	 */
+	resolvedToken?: string;
 	/** Stable id; generated per process when omitted. */
 	bridgeId?: string;
-	/** argv[0] values the broker may run: bare names resolved on safePath, or exact program paths. */
+	/**
+	 * Optional argv[0] restrictor. Empty (the default) means permissive: any
+	 * executable reachable from PATH may run.
+	 */
 	allowlist: string[];
-	/** Every requested cwd must resolve inside this directory. */
-	cwdRoot: string;
-	/** Search path used to resolve bare allowlist entries; also the child PATH. */
-	safePath: string;
+	/** Optional cwd root. Omitted means no working-directory restriction. */
+	cwdRoot?: string;
+	/** Search path for bare programs and the child PATH; defaults to process PATH. */
+	safePath?: string;
 	defaultTimeoutMs: number;
 	maxTimeoutMs: number;
 	maxOutputBytes: number;
@@ -55,8 +108,10 @@ export interface BridgeConfig {
 	auditLog?: string;
 	/** Env keys the broker may set per request. Everything else is dropped. */
 	envAllowlist: string[];
-	/** Static environment for every child; PATH is always forced to safePath. */
+	/** Static environment for every child; PATH is always forced to safePath/PATH. */
 	env: Record<string, string>;
+	/** Reserved local-classifier guard; parsed but not enforced in v1. */
+	guard?: BridgeGuardConfig;
 	tls?: BridgeTlsConfig;
 	reconnectMinMs: number;
 	reconnectMaxMs: number;
@@ -73,34 +128,41 @@ export interface ParsedBridgeSection {
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const BRIDGE_ID = /^[A-Za-z0-9._-]{1,64}$/;
-const CORE_FIELDS = ["url", "tokenEnv", "allowlist", "cwdRoot", "safePath"] as const;
+/** Fields that make a legacy section an actual bridge definition. */
+const CONFIG_FIELDS = ["url", "tokenEnv", "tokenFile"] as const;
 
 /**
- * Parse the optional `bridge` object. A missing section or a bare
+ * Parse the optional legacy `bridge` object. A missing section or a bare
  * `{ "enabled": false }` marker is a clean "disabled" state; malformed
  * sections report an error without failing the provider registration.
+ * A configured section defaults to enabled, matching inventory entries.
  */
 export function parseBridgeSection(section: unknown, fallbackTls?: BridgeTlsFallback): ParsedBridgeSection {
 	if (section === undefined) return { present: false, enabled: false };
 	if (!isRecord(section)) return { present: true, enabled: false, error: "bridge must be a JSON object" };
 
-	let enabled = false;
-	if (section.enabled !== undefined) {
-		if (typeof section.enabled !== "boolean") {
-			return { present: true, enabled: false, error: "bridge.enabled must be a boolean" };
-		}
-		enabled = section.enabled;
+	const enabledExplicit = section.enabled !== undefined;
+	let enabled: boolean;
+	try {
+		enabled = optionalBool(section, "enabled", true);
+	} catch (error) {
+		return {
+			present: true,
+			enabled: false,
+			error: error instanceof Error ? error.message : String(error),
+		};
 	}
 
-	if (!CORE_FIELDS.some(field => section[field] !== undefined)) {
-		if (enabled) {
+	if (!CONFIG_FIELDS.some(field => section[field] !== undefined)) {
+		if (enabledExplicit && enabled) {
 			return {
 				present: true,
 				enabled,
-				error: "bridge.enabled is true but url/tokenEnv/allowlist/cwdRoot/safePath are missing",
+				error: "bridge.enabled is true but url and a token source are missing",
 			};
 		}
-		return { present: true, enabled, config: undefined };
+		// Nothing to connect: a bare marker (or an empty object) is inert.
+		return { present: true, enabled: false, config: undefined };
 	}
 
 	try {
@@ -114,6 +176,11 @@ export function parseBridgeSection(section: unknown, fallbackTls?: BridgeTlsFall
 	}
 }
 
+/**
+ * Parse the per-remote bridge definition. `url` and one token source are
+ * required; policy fields (`allowlist`, `cwdRoot`, `safePath`) are optional
+ * and omitted values mean "no restriction".
+ */
 export function parseBridgeConfig(
 	section: Record<string, unknown>,
 	fallbackTls?: BridgeTlsFallback,
@@ -135,15 +202,29 @@ export function parseBridgeConfig(
 	const tls = parseBridgeTls(section.tls, fallbackTls);
 	assertBridgeTransport(parsedUrl, tls, allowInsecureWs);
 
-	const tokenEnv = requireString(section, "tokenEnv");
-	if (!ENV_NAME.test(tokenEnv)) throw new Error("tokenEnv must be an environment variable name");
+	// Tools token: independent from the model token; exactly one source.
+	const tokenEnv = optionalString(section, "tokenEnv");
+	if (tokenEnv !== undefined && !ENV_NAME.test(tokenEnv)) {
+		throw new Error("tokenEnv must be an environment variable name");
+	}
+	const tokenFile = optionalString(section, "tokenFile");
+	if (tokenFile !== undefined && !path.isAbsolute(tokenFile)) {
+		throw new Error("tokenFile must be an absolute path");
+	}
+	if (tokenEnv !== undefined && tokenFile !== undefined) {
+		throw new Error("tokenEnv and tokenFile are mutually exclusive");
+	}
+	if (tokenEnv === undefined && tokenFile === undefined) {
+		throw new Error("tokenEnv or tokenFile is required (the edge tools token is separate from the model token)");
+	}
 
 	const bridgeId = optionalString(section, "bridgeId");
 	if (bridgeId !== undefined && !BRIDGE_ID.test(bridgeId)) {
 		throw new Error("bridgeId must match [A-Za-z0-9._-]{1,64}");
 	}
 
-	const allowlist = requireStringArray(section, "allowlist", 128);
+	// Optional static allowlist; empty means permissive execution.
+	const allowlist = optionalStringArray(section, "allowlist", 128);
 	for (const entry of allowlist) {
 		if (entry.includes("\0")) throw new Error("allowlist entries must not contain NUL");
 		if (entry.includes("/") && !path.isAbsolute(entry)) {
@@ -151,11 +232,11 @@ export function parseBridgeConfig(
 		}
 	}
 
-	const cwdRoot = requireString(section, "cwdRoot");
-	if (!path.isAbsolute(cwdRoot)) throw new Error("cwdRoot must be an absolute path");
+	const cwdRoot = optionalString(section, "cwdRoot");
+	if (cwdRoot !== undefined && !path.isAbsolute(cwdRoot)) throw new Error("cwdRoot must be an absolute path");
 
-	const safePath = requireString(section, "safePath");
-	if (safePath.includes("\0")) throw new Error("safePath must not contain NUL");
+	const safePath = optionalString(section, "safePath");
+	if (safePath !== undefined && safePath.includes("\0")) throw new Error("safePath must not contain NUL");
 
 	const defaultTimeoutMs = optionalInt(section, "defaultTimeoutMs", 10_000, 1, 10 * 60_000);
 	const maxTimeoutMs = optionalInt(section, "maxTimeoutMs", 30_000, 1, 10 * 60_000);
@@ -183,15 +264,17 @@ export function parseBridgeConfig(
 		}
 	}
 
+	const guard = parseBridgeGuard(section.guard);
 
 	const reconnectMinMs = optionalInt(section, "reconnectMinMs", 1_000, 100, 5 * 60_000);
 	const reconnectMaxMs = optionalInt(section, "reconnectMaxMs", 30_000, 100, 30 * 60_000);
 	if (reconnectMaxMs < reconnectMinMs) throw new Error("reconnectMaxMs must be at least reconnectMinMs");
 
 	return {
-		enabled: optionalBool(section, "enabled", false),
+		enabled: optionalBool(section, "enabled", true),
 		url,
 		tokenEnv,
+		tokenFile,
 		bridgeId,
 		allowlist,
 		cwdRoot,
@@ -203,11 +286,42 @@ export function parseBridgeConfig(
 		auditLog,
 		envAllowlist,
 		env,
+		guard,
 		tls,
 		reconnectMinMs,
 		reconnectMaxMs,
 		allowInsecureWs,
 	};
+}
+
+/**
+ * Parse the reserved `bridge.guard` object. Only the shape is validated; no
+ * classifier runs in v1 and the parsed mode has no effect yet.
+ */
+export function parseBridgeGuard(raw: unknown): BridgeGuardConfig | undefined {
+	if (raw === undefined) return undefined;
+	if (!isRecord(raw)) throw new Error("guard must be a JSON object");
+	const classifierRaw = raw.classifier;
+	if (classifierRaw === undefined) {
+		return { classifier: { mode: "off", timeoutMs: 2_000, failClosed: true } };
+	}
+	if (!isRecord(classifierRaw)) throw new Error("guard.classifier must be a JSON object");
+
+	const modeRaw = classifierRaw.mode;
+	let mode: BridgeGuardMode = "off";
+	if (modeRaw !== undefined) {
+		if (modeRaw !== "off" && modeRaw !== "monitor" && modeRaw !== "enforce") {
+			throw new Error('guard.classifier.mode must be "off", "monitor" or "enforce"');
+		}
+		mode = modeRaw;
+	}
+	const endpoint = optionalString(classifierRaw, "endpoint");
+	const timeoutMs = optionalInt(classifierRaw, "timeoutMs", 2_000, 100, 60_000);
+	const failClosed = optionalBool(classifierRaw, "failClosed", true);
+
+	const classifier: BridgeClassifierGuardConfig = { mode, timeoutMs, failClosed };
+	if (endpoint !== undefined) classifier.endpoint = endpoint;
+	return { classifier };
 }
 
 /** True when the bridge presents any TLS material (CA or client identity). */
@@ -292,17 +406,6 @@ function optionalString(record: Record<string, unknown>, key: string): string | 
 	if (value === undefined) return undefined;
 	if (typeof value !== "string" || value.length === 0) throw new Error(`${key} must be a non-empty string`);
 	return value;
-}
-
-function requireStringArray(record: Record<string, unknown>, key: string, max: number): string[] {
-	const value = record[key];
-	if (!Array.isArray(value) || value.length === 0 || value.length > max) {
-		throw new Error(`${key} must be an array of 1..${max} strings`);
-	}
-	if (!value.every(item => typeof item === "string" && item.length > 0)) {
-		throw new Error(`${key} must contain non-empty strings`);
-	}
-	return value as string[];
 }
 
 function optionalStringArray(record: Record<string, unknown>, key: string, max: number): string[] {
