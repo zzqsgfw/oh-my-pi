@@ -218,6 +218,17 @@
         "@types/bun": "catalog:",
       },
     },
+    "packages/remote-models": {
+      "name": "@oh-my-pi/omp-remote-models",
+      "version": "0.1.0",
+      "dependencies": {
+        "@oh-my-pi/omp-gate": "catalog:",
+        "yaml": "catalog:",
+      },
+      "devDependencies": {
+        "@types/bun": "catalog:",
+      },
+    },
     "packages/snapcompact": {
       "name": "@oh-my-pi/snapcompact",
       "version": "19.5.1",
@@ -623,6 +634,8 @@
     "@oh-my-pi/collab-web": ["@oh-my-pi/collab-web@workspace:packages/collab-web"],
 
     "@oh-my-pi/omp-gate": ["@oh-my-pi/omp-gate@workspace:packages/gate"],
+
+    "@oh-my-pi/omp-remote-models": ["@oh-my-pi/omp-remote-models@workspace:packages/remote-models"],
 
     "@oh-my-pi/omp-stats": ["@oh-my-pi/omp-stats@workspace:packages/stats"],
 
