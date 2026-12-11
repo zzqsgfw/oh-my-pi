@@ -27,8 +27,11 @@ export function installSidePanel(isOpen: (windowId: number) => boolean): void {
 			return;
 		}
 		// No tab came with the command (a devtools window); the gesture may not survive this lookup.
-		void chrome.windows.getLastFocused().then(window => {
-			if (window.id !== undefined) toggle(window.id, isOpen);
-		});
+		void chrome.windows
+			.getLastFocused()
+			.then((window) => {
+				if (window.id !== undefined) toggle(window.id, isOpen);
+			})
+			.catch((error) => console.debug("omp side panel: no focused window", error));
 	});
 }

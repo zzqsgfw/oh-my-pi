@@ -63,7 +63,10 @@ export async function groupRelayTabs(
 ): Promise<{ grouped: Record<string, number> }> {
 	if (!isGroupColor(color)) throw new Error(`unknown tab group color: ${color}`);
 	relayGroupTitle = title;
-	void chrome.storage.session.set({ ompGroupTitle: title });
+	void chrome.storage.session.set({ ompGroupTitle: title }).catch((error) => {
+		// Session storage can be unavailable (quota, invalidated context); the title only aids restarts.
+		console.debug("omp groups: could not persist relay group title", error);
+	});
 	const grouped: Record<string, number> = {};
 	for (const [windowId, ids] of await groupableByWindow(tabIds)) {
 		const existing = await chrome.tabGroups.query({ title, windowId });

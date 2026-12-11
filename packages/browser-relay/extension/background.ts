@@ -32,7 +32,9 @@ import { installTeach } from "./worker/teach";
 
 const hub = new PanelHub((port, windowId) => {
 	hub.emitTo(port, { event: "relay", status: relayStatus() });
-	void activeTabContext(windowId).then(tab => hub.emitTo(port, { event: "activeTab", windowId, tab }));
+	void activeTabContext(windowId)
+		.then((tab) => hub.emitTo(port, { event: "activeTab", windowId, tab }))
+		.catch((error) => console.warn("omp panel: active tab lookup failed", error));
 });
 
 const rpcSessions = new RpcSessions(

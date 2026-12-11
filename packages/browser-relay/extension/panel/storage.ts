@@ -83,9 +83,12 @@ export function useStored<T>(key: string, normalize: (raw: unknown) => T): Store
 
 	useEffect(() => {
 		let alive = true;
-		void chrome.storage.local.get(key).then(stored => {
-			if (alive) setState({ value: normalize(stored[key]), ready: true });
-		});
+		void chrome.storage.local
+			.get(key)
+			.then((stored) => {
+				if (alive) setState({ value: normalize(stored[key]), ready: true });
+			})
+			.catch((error) => console.warn(`omp panel: storage read failed for ${key}`, error));
 		const onChanged = (changes: Record<string, chrome.storage.StorageChange>, area: string): void => {
 			if (area !== "local" || !(key in changes)) return;
 			setState({ value: normalize(changes[key].newValue), ready: true });
@@ -103,7 +106,9 @@ export function useStored<T>(key: string, normalize: (raw: unknown) => T): Store
 			const value = typeof next === "function" ? (next as (prev: T) => T)(latest.current) : next;
 			latest.current = value;
 			setState({ value, ready: true });
-			void chrome.storage.local.set({ [key]: value });
+			void chrome.storage.local
+				.set({ [key]: value })
+				.catch((error) => console.warn(`omp panel: storage write failed for ${key}`, error));
 		},
 		[key],
 	);

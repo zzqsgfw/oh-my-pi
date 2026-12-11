@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { hasFsCode, isEnoent, isRecord, toError, untilAborted } from "@oh-my-pi/pi-utils";
+import { hasFsCode, isEnoent, isRecord, logger, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Browser, CDPSession, Connection, HTTPResponse, Page } from "puppeteer-core";
 import { ToolError } from "../tool-errors";
 import { replaceFileAcrossDevices, replaceFileAtomically } from "../../utils/atomic-file";
@@ -424,7 +424,12 @@ export class DownloadManager {
 			return;
 		}
 		// Settle downloads in the order they ended: a later one must not take the waiter of one still being placed.
-		this.#settling = this.#settling.then(() => this.#endRelay(item));
+		this.#settling = this.#settling
+			.then(() => this.#endRelay(item))
+			.catch(error => {
+				// Keep the serialized chain alive: one failed settle must not block later downloads.
+				logger.warn("Browser relay download settle failed", { downloadId: item.id, error });
+			});
 	};
 
 	async #endRelay(item: RelayDownloadItem): Promise<void> {
@@ -469,28 +474,33 @@ export class DownloadManager {
 		this.#pending.delete(event.guid);
 		// Settle downloads in the order they ended: a later cancellation must not take the waiter of a completion
 		// still being moved.
-		this.#settling = this.#settling.then(async () => {
-			if (event.state === "canceled") {
-				const name = path.basename(pending.suggestedFilename);
-				const download: BrowserDownload = {
-					path: "",
-					suggestedFilename: pending.suggestedFilename,
-					filename: name,
-					url: pending.url,
-					finalUrl: pending.url,
-					mimeType: "",
-					bytes: pending.receivedBytes,
-					state: "interrupted",
-					error: "canceled",
-				};
-				this.#completed.push(download);
-				this.#settle(download);
-				return;
-			}
-			await this.#complete(pending, event.filePath).catch(error => {
-				this.#settle(new ToolError(`Download failed: ${pending.url}: ${toError(error).message}`));
+		this.#settling = this.#settling
+			.then(async () => {
+				if (event.state === "canceled") {
+					const name = path.basename(pending.suggestedFilename);
+					const download: BrowserDownload = {
+						path: "",
+						suggestedFilename: pending.suggestedFilename,
+						filename: name,
+						url: pending.url,
+						finalUrl: pending.url,
+						mimeType: "",
+						bytes: pending.receivedBytes,
+						state: "interrupted",
+						error: "canceled",
+					};
+					this.#completed.push(download);
+					this.#settle(download);
+					return;
+				}
+				await this.#complete(pending, event.filePath).catch(error => {
+					this.#settle(new ToolError(`Download failed: ${pending.url}: ${toError(error).message}`));
+				});
+			})
+			.catch(error => {
+				// Keep the serialized chain alive: one failed settle must not block later downloads.
+				logger.warn("Browser download settle failed", { guid: event.guid, error });
 			});
-		});
 	};
 
 	async #complete(pending: PendingDownload, filePath: string | undefined): Promise<void> {

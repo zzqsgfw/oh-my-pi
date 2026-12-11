@@ -119,9 +119,26 @@ export async function serveRelayLink(port: RelayLinkPort): Promise<void> {
 			else port.log(`ignoring ${message.t} on a relay link`);
 		}
 		gone = true;
-		upstream?.close();
-		left.resolve();
-	})();
+		try {
+			upstream?.close();
+		} finally {
+			left.resolve();
+		}
+	})().catch(error => {
+		// A failed port or relay send is the link going away: stop the relink loop
+		// from waiting on `left` forever.
+		logger.warn("browser relay: link pump failed", { error });
+		gone = true;
+		try {
+			upstream?.close();
+		} catch (closeError) {
+			// The pump already failed; a close failure must not leave `left` pending
+			// or leak another rejection.
+			logger.debug("browser relay: upstream close failed after a pump failure", { error: closeError });
+		} finally {
+			left.resolve();
+		}
+	});
 
 	let pause = RELINK_MIN_MS;
 	while (!gone && !restarting) {

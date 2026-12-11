@@ -273,11 +273,18 @@ function linked(): void {
 	const epoch = new Link();
 	link = epoch;
 	void setBadge(true);
-	void buildHello(epoch).then((hello) => {
-		if (link !== epoch || !post(hello)) return;
-		// A new link starts idle; tell the relay right away when it isn't.
-		if (busyReasons.size > 0) post({ t: "busy", busy: true });
-	});
+	void buildHello(epoch)
+		.then((hello) => {
+			if (link !== epoch || !post(hello)) return;
+			// A new link starts idle; tell the relay right away when it isn't.
+			if (busyReasons.size > 0) post({ t: "busy", busy: true });
+		})
+		.catch((error) => {
+			console.warn("omp relay: hello failed", error);
+			if (link !== epoch) return;
+			unlinked("hello failed");
+			hostPort?.disconnect();
+		});
 	handlers?.status(relayStatus());
 }
 

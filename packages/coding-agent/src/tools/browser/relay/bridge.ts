@@ -21,7 +21,7 @@
  * - real child session ids (OOPIFs, workers) — created by Chrome under the
  *   shared root session and passed through verbatim
  */
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { type CollabHostSnapshot, listCollabHosts, resolveCollabHostLink } from "../../../collab/registry";
 import { BROWSER_PAGE_PROTOCOL_TIMEOUT_MS } from "../launch";
@@ -878,7 +878,9 @@ export class RelayBridge {
 				this.#onDownload(inst, msg.download, msg.tabId);
 				return;
 			case "call":
-				void this.#answerCall(socket, msg.id, msg.call);
+				void this.#answerCall(socket, msg.id, msg.call).catch(error => {
+					logger.warn("Browser relay side-panel call failed", { id: msg.id, error });
+				});
 				return;
 			case "busy": {
 				const wasBusy = inst.busy;
@@ -908,7 +910,11 @@ export class RelayBridge {
 				error: err instanceof Error ? err.message : String(err),
 			};
 		}
-		socket.send(JSON.stringify(reply));
+		try {
+			socket.send(JSON.stringify(reply));
+		} catch (error) {
+			logger.warn("Browser relay side-panel answer send failed", { id, error });
+		}
 	}
 
 	async #runCall(call: PanelCall): Promise<PanelCollabHost[] | { url: string } | PanelInstall[] | PanelPastSession[]> {

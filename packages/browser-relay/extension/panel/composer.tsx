@@ -322,7 +322,9 @@ export function Composer(props: ComposerProps): ReactNode {
 				if (event.key !== "Escape") return;
 				event.preventDefault();
 				event.stopPropagation();
-				void worker.request("cancelCapture", { tabId });
+				void worker.request("cancelCapture", { tabId }).catch((error) => {
+					console.warn("omp panel: cancelCapture failed", error);
+				});
 			};
 			if (mode !== "viewport") window.addEventListener("keydown", cancelOnEscape, true);
 			worker

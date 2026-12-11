@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { formatBytes, isRecord, postmortem, Snowflake, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
+import { formatBytes, isRecord, logger, postmortem, Snowflake, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import type { HTMLElement } from "@oh-my-pi/pi-utils/dom";
 import type {
 	Browser,
@@ -2155,7 +2155,10 @@ export class WorkerCore {
 		this.#transport = transport;
 		this.#isolated = isolated;
 		this.#unsub = this.#transport.onMessage(msg => {
-			void this.#handleMessage(msg as WorkerInbound);
+			void this.#handleMessage(msg as WorkerInbound).catch(error => {
+				// A failed message must not take the worker down before it answers.
+				logger.warn("Browser worker message handler failed", { type: (msg as WorkerInbound).type, error });
+			});
 		});
 		this.#uninstallRejectionGuard = this.#installRejectionGuard();
 	}
