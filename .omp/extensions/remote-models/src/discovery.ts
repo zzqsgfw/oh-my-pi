@@ -44,6 +44,21 @@ export function modelsUrlFor(baseUrl: string): string {
 	return url.toString();
 }
 
+/** pi-native `GET /v1/pi/models` URL, adding `/v1` once when missing. */
+export function piNativeModelsUrlFor(baseUrl: string): string {
+	let url: URL;
+	try {
+		url = new URL(baseUrl);
+	} catch {
+		throw new Error("baseUrl is not an absolute URL");
+	}
+	const pathname = url.pathname.replace(/\/+$/, "");
+	url.pathname = pathname.endsWith("/v1") ? `${pathname}/pi/models` : `${pathname}/v1/pi/models`;
+	url.search = "";
+	url.hash = "";
+	return url.toString();
+}
+
 /** Gemini `/v1beta/models` URL, adding the version segment once when missing. */
 export function geminiModelsUrlFor(baseUrl: string): string {
 	let url: URL;
@@ -193,6 +208,56 @@ export function parseGeminiModelList(payload: unknown): ProviderModelConfig[] | 
 }
 
 /**
+ * Parse a pi-native `{ models: [...] }` body. Gateway specs carry provider and
+ * id separately; the exposed/local id is provider-qualified. Raw thinking,
+ * api, kind and service-tier metadata are preserved for the local provider.
+ */
+export function parsePiNativeModelList(payload: unknown): ProviderModelConfig[] | undefined {
+	if (!isRecord(payload)) return undefined;
+	const data = payload.models;
+	if (!Array.isArray(data)) return undefined;
+	const models: ProviderModelConfig[] = [];
+	const seen = new Set<string>();
+	for (const entry of data) {
+		if (!isRecord(entry)) continue;
+		const nativeId = firstString(entry.id);
+		if (!nativeId) continue;
+		const provider = firstString(entry.provider);
+		const id = provider && !nativeId.startsWith(`${provider}/`) ? `${provider}/${nativeId}` : nativeId;
+		if (seen.has(id)) continue;
+		seen.add(id);
+		const omp = isRecord(entry.omp) ? entry.omp : undefined;
+		const name = firstString(omp?.name) ?? firstString(entry.name) ?? id;
+		const contextWindow =
+			firstPositiveInt([
+				omp?.contextWindow,
+				omp?.context_window,
+				entry.contextWindow,
+				entry.context_window,
+				entry.context_length,
+			]) ?? DEFAULT_CONTEXT_WINDOW;
+		const maxTokens =
+			firstPositiveInt([
+				omp?.maxTokens,
+				omp?.max_tokens,
+				omp?.max_output_tokens,
+				entry.maxTokens,
+				entry.max_tokens,
+				entry.max_output_tokens,
+			]) ?? Math.min(contextWindow, DEFAULT_MAX_TOKENS);
+		const reasoning = firstBool([omp?.reasoning, entry.reasoning]);
+		const input = normalizeInput(omp?.input ?? entry.input ?? entry.input_modalities);
+		const cost = normalizeCost(isRecord(omp?.cost) ? omp.cost : isRecord(entry.cost) ? entry.cost : undefined);
+		const model: ProviderModelConfig = { id, name, input, cost, contextWindow, maxTokens };
+		if (reasoning !== undefined) model.reasoning = reasoning;
+		if (isRecord(entry.thinking)) model.thinking = entry.thinking as unknown as ProviderModelConfig["thinking"];
+		if (typeof entry.kind === "string") model.kind = entry.kind as ProviderModelConfig["kind"];
+		models.push(model);
+	}
+	return models;
+}
+
+/**
  * Resolve the discovery token. OMP can pass an unset `tokenEnv` name through
  * as the resolved API key; treat that sentinel as missing rather than sending
  * the variable name to the gateway.
@@ -207,7 +272,7 @@ export function resolveDiscoveryKey(
 	return env[tokenEnv]?.trim() || undefined;
 }
 
-export type DiscoveryFlavor = "openai" | "gemini";
+export type DiscoveryFlavor = "openai" | "gemini" | "pi-native";
 
 export interface DiscoveryOptions {
 	fetchImpl?: typeof fetch;
@@ -308,7 +373,12 @@ export class ModelDiscovery {
 		try {
 			const token = request.apiKey?.trim();
 			const gemini = this.#flavor === "gemini";
-			const url = gemini ? geminiModelsUrlFor(request.baseUrl) : modelsUrlFor(request.baseUrl);
+			const piNative = this.#flavor === "pi-native";
+			const url = gemini
+				? geminiModelsUrlFor(request.baseUrl)
+				: piNative
+					? piNativeModelsUrlFor(request.baseUrl)
+					: modelsUrlFor(request.baseUrl);
 			const response = await this.#fetch(url, {
 				method: "GET",
 				headers: gemini ? geminiRequestHeaders(token) : openaiRequestHeaders(token),
@@ -329,7 +399,11 @@ export class ModelDiscovery {
 			} catch {
 				return fallback("response is not JSON");
 			}
-			const models = gemini ? parseGeminiModelList(payload) : parseModelList(payload);
+			const models = gemini
+				? parseGeminiModelList(payload)
+				: piNative
+					? parsePiNativeModelList(payload)
+					: parseModelList(payload);
 			if (!models) return fallback("response has no model list");
 			const fetchedAt = this.#now();
 			this.#cache.set(cacheKey, { models, fetchedAt });

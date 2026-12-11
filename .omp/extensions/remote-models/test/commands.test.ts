@@ -272,7 +272,7 @@ describe("/remote-models connect", () => {
 		const serverConfig = join(home, "fake-server.yaml");
 
 		await handler(
-			`connect https://relay.example --provider=uk --token-file ${token} --ca ${ca} --cert ${cert} --key ${key} --server-config ${serverConfig} --force-provider`,
+			`connect https://relay.example --provider=uk --token-file ${token} --ca ${ca} --cert ${cert} --key ${key} --server-config ${serverConfig} --force-provider --egress monitor`,
 			fakeContext(capture, false),
 		);
 
@@ -283,6 +283,46 @@ describe("/remote-models connect", () => {
 		expect(calls[0]!.certFiles).toEqual({ caFile: ca, certFile: cert, keyFile: key });
 		expect(calls[0]!.serverConfigFile).toBe(serverConfig);
 		expect(calls[0]!.forceProvider).toBe(true);
+		expect(calls[0]!.egress).toBe("monitor");
+		expect(calls[0]!.dryRun).toBeUndefined();
+	});
+
+	test("parses --egress pin and --dry-run, then reports the plan without applying it", async () => {
+		const calls: ConnectOptions[] = [];
+		const fakeConnect: ConnectRemoteFn = async options => {
+			calls.push(options);
+			return {
+				ok: true,
+				mode: "install",
+				remoteId: "relay.example",
+				provider: "relay.example",
+				baseUrl: "https://relay.example",
+				stages: [{ stage: "ssh", status: "done", message: "plan ready" }],
+				dryRun: true,
+				plan: [
+					"mode: first install (dry-run: nothing is uploaded, installed, started, or written)",
+					"config: would generate /etc/omp-remote/config.yaml (managed forward/pi-native; egress enforce + failClosed)",
+				],
+				warnings: [],
+			};
+		};
+		const handler = await install({ connect: fakeConnect });
+
+		await handler("connect --dry-run relay.example --egress pin", fakeContext(capture, false));
+
+		expect(calls).toHaveLength(1);
+		expect(calls[0]!.target).toBe("relay.example");
+		expect(calls[0]!.egress).toBe("pin");
+		expect(calls[0]!.dryRun).toBe(true);
+		const text = transcript(capture);
+		expect(text).toContain("remote-models connect: DRY RUN (install)");
+		expect(text).toContain("config: would generate /etc/omp-remote/config.yaml");
+		expect(text).toContain("egress enforce + failClosed");
+		expect(text).not.toContain("APPLIED");
+		expect(text).not.toContain("models:");
+		// No inventory file was written, so nothing was registered.
+		expect(capture.providers.size).toBe(0);
+		expect(existsSync(join(home, "remotes", "relay.example.json"))).toBe(false);
 	});
 
 	test("validates options and usage without calling the seam", async () => {
@@ -305,11 +345,15 @@ describe("/remote-models connect", () => {
 		await handler("connect", fakeContext(capture, false));
 		await handler("connect relay.example --provider", fakeContext(capture, false));
 		await handler("connect relay.example --bogus x", fakeContext(capture, false));
+		await handler("connect relay.example --egress strict", fakeContext(capture, false));
+		await handler("connect relay.example --dry-run=true", fakeContext(capture, false));
 		expect(calls).toHaveLength(0);
 		const text = transcript(capture);
 		expect(text).toContain("Usage: /remote-models connect");
 		expect(text).toContain("--provider needs a value");
 		expect(text).toContain("unknown option --bogus");
+		expect(text).toContain("--egress must be pin or monitor");
+		expect(text).toContain("--dry-run does not take a value");
 	});
 });
 

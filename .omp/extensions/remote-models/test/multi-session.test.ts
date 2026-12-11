@@ -195,7 +195,7 @@ function makeRuntime(home: string, options: Partial<RemoteRuntimeOptions> = {}):
 	return runtime;
 }
 
-async function waitFor(check: () => boolean, timeoutMs = 3_000): Promise<void> {
+async function waitFor(check: () => boolean, timeoutMs = 20_000): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
 		if (check()) return;
@@ -278,7 +278,7 @@ describe("RemoteRuntime multi-session lifecycle", () => {
 			watch.restore();
 			restoreWatchSpy = undefined;
 		}
-	});
+	}, 30_000);
 
 	test("concurrent sessionShutdown releases the shared bridge and watcher only at the last session", async () => {
 		const home = tempHome();

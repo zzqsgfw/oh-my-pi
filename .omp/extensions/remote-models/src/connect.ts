@@ -17,8 +17,10 @@
  *
  * The install pipeline mirrors docs/custom/uk-relay.md §5:
  *
- *   ssh (OS/arch/sudo checks) → upload (rsync binary + profile templates,
- *   sha256) → certs (local offline CA, remote server CSR, client cert,
+ *   ssh (OS/arch/sudo checks) → upload (compressed rsync of the binaries +
+ *   profile templates, sha256; an installed binary whose hash already
+ *   matches is reused instead of uploaded) → certs (local offline CA,
+ *   remote server CSR, client cert,
  *   bearer token) → install (sudo/systemd, drop-in env file) → health
  *   (`/healthz` + mTLS `/v1/models`) → local (inventory write).
  *
@@ -44,7 +46,7 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
-import { isIP } from "node:net";
+import { createConnection, isIP } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { inspectSecretFile } from "./file-permissions";
@@ -84,6 +86,18 @@ export const DEFAULT_REMOTE_DROPIN = "/etc/systemd/system/omp-remote.service.d/o
 export const DEFAULT_REMOTE_TLS_DIR = "/etc/omp-remote/tls";
 /** systemd service name shared by install/rollback. */
 export const REMOTE_SERVICE = "omp-remote";
+/** Optional loopback auth sidecars installed on a first connect. */
+export const SIDECAR_BROKER_SERVICE = "omp-sidecar-broker";
+export const SIDECAR_GATEWAY_SERVICE = "omp-sidecar-gateway";
+export const SIDECAR_BINARY = "/usr/local/bin/omp-remote-sidecar";
+export const SIDECAR_BROKER_UNIT = `/etc/systemd/system/${SIDECAR_BROKER_SERVICE}.service`;
+export const SIDECAR_GATEWAY_UNIT = `/etc/systemd/system/${SIDECAR_GATEWAY_SERVICE}.service`;
+export const SIDECAR_ENV = "/etc/omp-remote/sidecar.env";
+export const TOOLS_SERVICE = "omp-remote-tools";
+export const TOOLS_BINARY = "/usr/local/bin/omp-remote-tools";
+export const TOOLS_UNIT = `/etc/systemd/system/${TOOLS_SERVICE}.service`;
+export const TOOLS_CONFIG = "/etc/omp-remote/tools.json";
+export const TOOLS_ENV = "/etc/omp-remote/tools.env";
 
 /** Mode for local secret files (token, private keys). */
 const SECRET_MODE = 0o600;
@@ -91,8 +105,26 @@ const SECRET_MODE = 0o600;
 const PUBLIC_MODE = 0o600;
 /** Default per-command timeout. */
 const DEFAULT_EXEC_TIMEOUT_MS = 180_000;
+/**
+ * Default per-file upload timeout. Compiled ~100 MB binaries over a slow
+ * uplink need far more than the generic 180 s command timeout; rsync also
+ * runs with SSH keepalives so a dead link fails long before this deadline.
+ */
+const DEFAULT_UPLOAD_TIMEOUT_MS = 20 * 60_000;
 /** Default HTTP probe timeout. */
 const DEFAULT_HEALTH_TIMEOUT_MS = 15_000;
+/**
+ * Documented fallback egress probe, used only when the relay has no gate
+ * config with its own `egress.probeUrls`. Mirrors packages/gate's
+ * `BOOTSTRAP_TRACE_URLS`: both endpoints answer with a Cloudflare
+ * `cdn-cgi/trace` body, requested directly from the relay over the required
+ * openssl client. A third-party URL is never invented per install; the
+ * generated config records the endpoint that actually answered.
+ */
+export const DEFAULT_EGRESS_PROBE_URLS = [
+	"https://chatgpt.com/cdn-cgi/trace",
+	"https://1.1.1.1/cdn-cgi/trace",
+] as const;
 /** Cap for a probe response body (health/model list JSON). */
 const MAX_PROBE_BYTES = 1_048_576;
 /** Cap for stderr text embedded in an error message. */
@@ -121,6 +153,7 @@ export type ConnectErrorCode =
 	| "cert"
 	| "install"
 	| "health"
+	| "ingress"
 	| "rollback"
 	| "cancelled";
 
@@ -188,6 +221,10 @@ export interface ConnectResult {
 	remoteFile?: string;
 	/** Full progress history, including the failing stage event. */
 	stages: ConnectProgress[];
+	/** True when this run produced a plan and changed nothing. */
+	dryRun?: boolean;
+	/** Human-readable plan for a dry run (empty otherwise). */
+	plan?: string[];
 	health?: ConnectHealth;
 	/** A failure after mutation restored the previous local/remote state. */
 	rolledBack?: boolean;
@@ -230,6 +267,14 @@ export interface ConnectTlsFetchOptions {
 
 export type ConnectFetch = (input: string, init?: RequestInit & { tls?: ConnectTlsFetchOptions }) => Promise<Response>;
 
+/** Local TCP reachability probe used by the public-ingress preflight. */
+export type ConnectTcpProbe = (input: {
+	hostname: string;
+	port: number;
+	timeoutMs: number;
+	signal?: AbortSignal;
+}) => Promise<void>;
+
 // ---------------------------------------------------------------------------
 // Public options
 // ---------------------------------------------------------------------------
@@ -262,8 +307,18 @@ export interface ConnectOptions {
 	scriptPath?: string;
 	runner?: ConnectRunner;
 	fetchImpl?: ConnectFetch;
+	/** TCP probe seam; tests inject success/failure without opening sockets. */
+	probeTcp?: ConnectTcpProbe;
+	/** Skip the public TCP preflight (tests/embedders only). */
+	skipIngressProbe?: boolean;
 	timeoutMs?: number;
 	healthTimeoutMs?: number;
+	/**
+	 * Per-file upload timeout for the rsync calls that ship the ~100 MB
+	 * binaries. Defaults to 20 minutes and is deliberately separate from
+	 * `timeoutMs`, which stays short for interactive ssh probes.
+	 */
+	uploadTimeoutMs?: number;
 	/** Health poll attempts after a restart; defaults to 12. */
 	healthRetries?: number;
 	/** Delay between health attempts; defaults to 1000 ms. */
@@ -286,6 +341,29 @@ export interface ConnectOptions {
 	publicHost?: string;
 	/** Remote binary path; defaults to /usr/local/bin/omp-remote. */
 	remoteBinary?: string;
+	/** Install loopback auth-broker/auth-gateway sidecars on a first install. */
+	installSidecar?: boolean;
+	/** Local OMP executable used as the sidecar; defaults to process.execPath. */
+	sidecarBinary?: string;
+	/** Install the loopback tools broker and enable the bridge on a first install. */
+	installTools?: boolean;
+	/** Local omp-remote-tools binary; defaults beside distBinary. */
+	toolsBinary?: string;
+
+	// -- Egress / plan-only ---------------------------------------------------
+	/**
+	 * Egress gate for a generated first-install config. `monitor` (the
+	 * default) reports drift without blocking; `pin` probes the relay's
+	 * public egress IP and generates an enforce + failClosed allow-list,
+	 * falling back to monitor with a warning when discovery fails.
+	 */
+	egress?: "pin" | "monitor";
+	/**
+	 * Plan-only connect: run the SSH/443 preflight, egress discovery and
+	 * certificate/config planning, then stop before any upload, install,
+	 * service change, PKI/token generation or local inventory write.
+	 */
+	dryRun?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -360,7 +438,7 @@ export function parseConnectTarget(rawTarget: string): ConnectTarget {
 			hostname: url.hostname.toLowerCase(),
 			port,
 			origin: url.origin,
-			baseUrl: `${url.origin}/v1`,
+			baseUrl: url.origin,
 		};
 	}
 
@@ -541,6 +619,18 @@ async function hashFile(file: string): Promise<string> {
 }
 
 /** Repository-relative default binary and template locations. */
+function defaultSidecarBinary(): string | undefined {
+	const exec = process.execPath;
+	const base = path.basename(exec).toLowerCase();
+	if (base === "bun" || base === "bun.exe") {
+		// Running from source: process.execPath is Bun, not the OMP CLI. Use the
+		// installed `omp` when available; otherwise skip the sidecar install
+		// and reuse an existing relay gateway/token.
+		return Bun.which("omp") ?? undefined;
+	}
+	return exec;
+}
+
 function defaultDistBinary(): string {
 	return path.resolve(import.meta.dir, "../../../../packages/remote-models/dist/omp-remote");
 }
@@ -654,7 +744,112 @@ function defaultRunner(config: RunnerConfig): ConnectRunner {
 }
 
 function defaultFetch(input: string, init?: RequestInit & { tls?: ConnectTlsFetchOptions }): Promise<Response> {
-	return fetch(input, init as RequestInit);
+	// Connect talks directly to the user's relay. OMP may install a global
+	// PI_PROXY wrapper for provider traffic; an explicit empty `proxy` is
+	// Bun's "direct" switch and must not be overridden by that wrapper.
+	return fetch(input, { ...init, proxy: "" } as RequestInit & { proxy: string });
+}
+
+function defaultTcpProbe(input: {
+	hostname: string;
+	port: number;
+	timeoutMs: number;
+	signal?: AbortSignal;
+}): Promise<void> {
+	return new Promise((resolve, reject) => {
+		const socket = createConnection({ host: input.hostname, port: input.port });
+		let settled = false;
+		const finish = (error?: Error): void => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			input.signal?.removeEventListener("abort", onAbort);
+			socket.destroy();
+			if (error === undefined) resolve();
+			else reject(error);
+		};
+		const timer = setTimeout(() => finish(new Error("TCP probe timed out")), input.timeoutMs);
+		const onAbort = () => finish(new Error("TCP probe aborted"));
+		input.signal?.addEventListener("abort", onAbort, { once: true });
+		socket.once("connect", () => finish());
+		socket.once("error", error => finish(error));
+	});
+}
+
+/** Bind 443 briefly on the relay and dial it from this machine. */
+async function probePublicIngress(input: {
+	context: ConnectContext;
+	conn: SshConnection;
+	publicHost: string;
+}): Promise<void> {
+	if (input.context.options.skipIngressProbe === true) return;
+	const target = new URL(`https://${input.publicHost}`);
+	const port = target.port === "" ? 443 : Number(target.port);
+	const logFile = `/tmp/omp-ingress-probe-${randomBytes(6).toString("hex")}.log`;
+	const script = `setsid openssl s_server -accept 443 -nocert -quiet >${quoteShellWord(logFile)} 2>&1 </dev/null & echo $!`;
+	const started = await input.conn.sudoExec(
+		`sh -c ${quoteShellWord(script)}`,
+		"cannot start the public-ingress probe listener",
+		"ingress",
+	);
+	const pid = started.stdout.trim().split(/\s+/)[0] ?? "";
+	if (!/^[0-9]+$/.test(pid)) {
+		await input.conn.exec(`${input.conn.sudo}rm -f ${quoteShellWord(logFile)}`);
+		throw new ConnectError("public-ingress probe did not return a listener pid", "ingress");
+	}
+	try {
+		const wait = await input.conn.exec(
+			`i=0; while [ $i -lt 100 ]; do if ss -ltn 2>/dev/null | grep -Eq '[.:]443[[:space:]]'; then exit 0; fi; i=$((i+1)); sleep 0.1; done; exit 1`,
+		);
+		if (wait.exitCode !== 0) throw new ConnectError("public-ingress probe listener did not bind 443", "ingress");
+		const probe = input.context.options.probeTcp ?? defaultTcpProbe;
+		try {
+			await probe({
+				hostname: target.hostname,
+				port,
+				timeoutMs: input.context.options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS,
+				signal: input.context.options.signal,
+			});
+		} catch (error) {
+			throw new ConnectError(
+				`public TCP ${target.hostname}:${port} did not reach the relay: ${errorText(error)}; check host firewall, cloud security group, NAT and DNS`,
+				"ingress",
+				{ cause: error },
+			);
+		}
+	} finally {
+		await input.conn
+			.exec(`${input.conn.sudo}kill ${quoteShellWord(pid)} >/dev/null 2>&1 || true; ${input.conn.sudo}rm -f ${quoteShellWord(logFile)}`)
+			.catch(() => undefined);
+	}
+}
+
+/**
+ * Read-only public 443 probe for an existing relay listener. Unlike a first
+ * install this starts nothing on the relay; it only dials the already-bound
+ * public endpoint. Used by `--dry-run` upgrades, where the temporary
+ * listener of {@link probePublicIngress} would be a mutation.
+ */
+async function probeExistingPublicIngress(input: { context: ConnectContext; publicHost: string }): Promise<void> {
+	if (input.context.options.skipIngressProbe === true) return;
+	const target = new URL(`https://${input.publicHost}`);
+	const port = target.port === "" ? 443 : Number(target.port);
+	const probe = input.context.options.probeTcp ?? defaultTcpProbe;
+	try {
+		await probe({
+			hostname: target.hostname,
+			port,
+			timeoutMs: input.context.options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS,
+			signal: input.context.options.signal,
+		});
+	} catch (error) {
+		throw new ConnectError(
+			`public TCP ${target.hostname}:${port} did not reach the relay: ${errorText(error)}; ` +
+				"check host firewall, cloud security group, NAT and DNS",
+			"ingress",
+			{ cause: error },
+		);
+	}
 }
 
 function buildTlsFetchOptions(files: { caFile: string; certFile: string; keyFile: string }): ConnectTlsFetchOptions {
@@ -776,7 +971,7 @@ async function probeRelay(input: {
 
 	let modelsResponse: Response;
 	try {
-		modelsResponse = await input.fetchImpl(`${origin}/v1/models`, {
+		modelsResponse = await input.fetchImpl(`${origin}/v1/pi/models`, {
 			method: "GET",
 			redirect: "error",
 			tls,
@@ -784,16 +979,16 @@ async function probeRelay(input: {
 			...(signal === undefined ? {} : { signal }),
 		});
 	} catch (error) {
-		throw new ConnectError(`mTLS /v1/models failed: ${errorText(error)}`, "health", { cause: error });
+		throw new ConnectError(`mTLS /v1/pi/models failed: ${errorText(error)}`, "health", { cause: error });
 	}
 	if (!modelsResponse.ok) {
 		const hint =
 			modelsResponse.status === 401 || modelsResponse.status === 403 ? " (mTLS or bearer token rejected)" : "";
-		throw new ConnectError(`relay /v1/models answered ${modelsResponse.status}${hint}`, "health");
+		throw new ConnectError(`relay /v1/pi/models answered ${modelsResponse.status}${hint}`, "health");
 	}
 	const models = parseJsonObject(await readBodyLimited(modelsResponse));
-	const data = models?.data;
-	if (!Array.isArray(data)) throw new ConnectError("relay /v1/models did not return a data array", "health");
+	const data = models?.models;
+	if (!Array.isArray(data)) throw new ConnectError("relay /v1/pi/models did not return a models array", "health");
 
 	return {
 		healthz: true,
@@ -1046,6 +1241,7 @@ function buildRemoteEntry(input: {
 	tokenFile: string;
 	tls: { caFile: string; certFile: string; keyFile: string };
 	ssh: RemoteSshEntry | undefined;
+	bridge?: RemoteEntry["bridge"];
 }): RemoteEntry {
 	const entry: RemoteEntry = {
 		id: input.context.id,
@@ -1057,7 +1253,7 @@ function buildRemoteEntry(input: {
 			certFile: input.tls.certFile,
 			keyFile: input.tls.keyFile,
 		},
-		bridge: input.existing?.bridge ?? { enabled: false },
+		bridge: input.bridge ?? input.existing?.bridge ?? { enabled: false },
 	};
 	if (input.ssh !== undefined) entry.ssh = input.ssh;
 	if (input.existing?.gemini !== undefined) entry.gemini = input.existing.gemini;
@@ -1071,6 +1267,11 @@ function buildRemoteEntry(input: {
 async function attachRemote(context: ConnectContext): Promise<ConnectOutcome> {
 	const target = context.target as AttachTarget;
 	context.baseUrl = target.baseUrl;
+	if (context.options.egress === "pin") {
+		context.warnings.push(
+			"--egress pin applies only when connect generates a first-install config; attach leaves the existing relay config unchanged",
+		);
+	}
 	if (context.options.tokenFile === undefined) {
 		throw invalidTarget("attach requires tokenFile pointing at the local bearer-token file");
 	}
@@ -1105,7 +1306,7 @@ async function attachRemote(context: ConnectContext): Promise<ConnectOutcome> {
 	validateCandidateEntry(context, entry);
 
 	throwIfAborted(context.options.signal);
-	context.reporter.start("health", `checking https://${target.hostLabel}/healthz and mTLS /v1/models`);
+	context.reporter.start("health", `checking https://${target.hostLabel}/healthz and mTLS /v1/pi/models`);
 	let probe: ProbeResult;
 	try {
 		probe = await probeRelay({
@@ -1122,6 +1323,25 @@ async function attachRemote(context: ConnectContext): Promise<ConnectOutcome> {
 	}
 	if (!probe.ready) context.warnings.push("relay healthz reports one or more upstreams not ready");
 	context.reporter.done("health", `healthz ok; mTLS verified; ${probe.models} model${probe.models === 1 ? "" : "s"}`);
+
+	if (context.options.dryRun === true) {
+		return {
+			dryRun: true,
+			health: {
+				healthz: true,
+				ready: probe.ready,
+				models: probe.models,
+				...(probe.serverVersion === undefined ? {} : { serverVersion: probe.serverVersion }),
+			},
+			plan: [
+				`attach: ${target.baseUrl} over https (no SSH; the relay is not changed)`,
+				`health: healthz ok; mTLS verified; ${probe.models} model${probe.models === 1 ? "" : "s"}`,
+				`local: would write remotes/${context.id}.json (provider ${context.provider}) pointing at ${target.baseUrl}`,
+				`local: would reuse tokenFile ${token.file} and the supplied CA/client certificate/key`,
+				"skipped in dry-run: local inventory write and runtime reload",
+			],
+		};
+	}
 
 	throwIfAborted(context.options.signal);
 	context.reporter.start("local", `writing remotes/${context.id}.json`);
@@ -1192,6 +1412,7 @@ class SshConnection {
 	readonly #rsyncPath: string;
 	#auth: "none" | "key" | "password" = "none";
 	#socket: string | undefined;
+	#controlPath: string;
 	#sudoPrefix = "sudo -n ";
 
 	constructor(context: ConnectContext, target: SshTarget) {
@@ -1199,6 +1420,7 @@ class SshConnection {
 		this.#target = target;
 		this.#sshPath = context.options.sshPath ?? DEFAULT_SSH_PATH;
 		this.#rsyncPath = context.options.rsyncPath ?? DEFAULT_RSYNC_PATH;
+		this.#controlPath = path.join(context.tempDir, "cm-key.sock");
 	}
 
 	get destination(): string {
@@ -1328,6 +1550,19 @@ class SshConnection {
 			"-o",
 			"ConnectTimeout=15",
 		);
+		if (socket === undefined) {
+			// Key auth has no explicit ControlMaster socket. Let ssh create one
+			// and reuse it for every probe/exec, so a connect does not pay a
+			// full handshake per stage.
+			args.push(
+				"-o",
+				"ControlMaster=auto",
+				"-o",
+				`ControlPath=${this.#controlPath}`,
+				"-o",
+				"ControlPersist=120",
+			);
+		}
 		args.push(this.#target.destination, remoteScript(script));
 		return args;
 	}
@@ -1372,39 +1607,84 @@ class SshConnection {
 		return this.must(`${this.#sudoPrefix}${script}`, description, code, stdin);
 	}
 
-	/** rsync through the same ssh identity; `-a` preserves modes locally set. */
-	async rsync(source: string, remoteDest: string): Promise<void> {
+	/** sha256 of a remote file, or undefined when it is absent/unreadable. */
+	async remoteHash(remotePath: string): Promise<string | undefined> {
+		const result = await this.exec(`sha256sum ${quoteShellWord(remotePath)} 2>/dev/null || true`);
+		const hash = result.stdout.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+		return /^[0-9a-f]{64}$/.test(hash) ? hash : undefined;
+	}
+
+	/**
+	 * rsync through the same ssh identity; `-a` preserves modes locally set
+	 * and `-z` compresses the ~100 MB binaries on a slow uplink. The caller
+	 * passes a per-file upload timeout; SSH keepalives abort a dead transfer
+	 * early instead of waiting for that (long) deadline.
+	 */
+	async rsync(
+		source: string,
+		remoteDest: string,
+		options: { label: string; timeoutMs: number },
+	): Promise<void> {
 		const sshCommand = this.#rsyncSshCommand();
 		const result = await this.#context.runner.exec(
 			this.#rsyncPath,
-			["-a", "-e", sshCommand, source, `${this.#target.destination}:${remoteDest}`],
-			{ timeoutMs: this.#context.options.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS },
+			["-a", "-z", "-e", sshCommand, source, `${this.#target.destination}:${remoteDest}`],
+			{ timeoutMs: options.timeoutMs },
 		);
 		if (result.exitCode !== 0) {
 			const detail = detailOf(this.#context.redactor.redact(combinedOutput(result)));
-			throw new ConnectError(`rsync failed${detail.length > 0 ? `: ${detail}` : ""}`, "upload");
+			throw new ConnectError(
+				`upload of ${options.label} failed${detail.length > 0 ? `: ${detail}` : ""}`,
+				"upload",
+			);
 		}
 	}
 
 	#rsyncSshCommand(): string {
 		const parts = [quoteShellWord(this.#sshPath)];
 		if (this.#socket !== undefined) parts.push("-S", quoteShellWord(this.#socket));
-		parts.push("-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes");
+		parts.push(
+			"-o",
+			"BatchMode=yes",
+			"-o",
+			"StrictHostKeyChecking=yes",
+			// A stalled uplink should fail the transfer instead of hanging
+			// until the (long) per-file upload timeout.
+			"-o",
+			"ServerAliveInterval=30",
+			"-o",
+			"ServerAliveCountMax=4",
+		);
 		return parts.join(" ");
 	}
 
 	async close(): Promise<void> {
-		const socket = this.#socket;
+		const sockets = [this.#socket, this.#auth === "key" ? this.#controlPath : undefined].filter(
+			(value): value is string => value !== undefined,
+		);
 		this.#socket = undefined;
-		if (socket === undefined) return;
-		try {
-			await this.#context.runner.exec(this.#sshPath, ["-S", socket, "-O", "exit", this.#target.destination], {
-				timeoutMs: 10_000,
-			});
-		} catch {
-			// Best effort.
+		for (const socket of sockets) {
+			try {
+				await this.#context.runner.exec(
+					this.#sshPath,
+					[
+						"-S",
+						socket,
+						"-o",
+						"BatchMode=yes",
+						"-o",
+						"StrictHostKeyChecking=yes",
+						"-O",
+						"exit",
+						this.#target.destination,
+					],
+					{ timeoutMs: 10_000 },
+				);
+			} catch {
+				// Best effort.
+			}
+			await fs.rm(socket, { force: true }).catch(() => {});
 		}
-		await fs.rm(socket, { force: true }).catch(() => {});
 	}
 }
 
@@ -1415,11 +1695,33 @@ class SshConnection {
 interface ConnectOutcome {
 	health?: ConnectHealth;
 	remoteFile?: string;
+	dryRun?: boolean;
+	plan?: string[];
 }
 
 interface ServiceState {
 	active: boolean;
 	enabled: boolean;
+}
+
+function normalizeGatewayBaseUrl(value: string): string {
+	const raw = value.trim();
+	if (raw.length === 0 || CONTROL_CHARS.test(raw) || /\s/.test(raw)) {
+		throw new ConnectError("gateway URL must not contain whitespace or control characters", "install");
+	}
+	let url: URL;
+	try {
+		url = new URL(raw);
+	} catch {
+		throw new ConnectError("gateway URL is not a valid URL", "install");
+	}
+	if (url.protocol !== "http:" && url.protocol !== "https:") {
+		throw new ConnectError("gateway URL must use http or https", "install");
+	}
+	if (url.username.length > 0 || url.password.length > 0 || url.search.length > 0 || url.hash.length > 0) {
+		throw new ConnectError("gateway URL must not embed credentials, a query, or a fragment", "install");
+	}
+	return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
 }
 
 function normalizePublicHost(value: string): string {
@@ -1506,18 +1808,20 @@ async function checkSudo(conn: SshConnection, system: RemoteSystem): Promise<voi
 	conn.sudoPrefix = "sudo -n ";
 }
 
+async function detectExistingGatewayUser(conn: SshConnection): Promise<string | undefined> {
+	const result = await conn.exec(
+		"systemctl cat omp-auth-gateway.service 2>/dev/null | sed -n 's/^User=//p' | head -n 1",
+	);
+	const user = result.stdout.trim();
+	return result.exitCode === 0 && SSH_WORD.test(user) ? user : undefined;
+}
+
 async function resolveServiceUser(
 	conn: SshConnection,
 	system: RemoteSystem,
 	requested: string | undefined,
 ): Promise<{ user: string; home: string }> {
-	const user = requested ?? system.user;
-	if (user === "root" && requested === undefined) {
-		throw new ConnectError(
-			"refusing to run the relay service as root by default; pass serviceUser explicitly to override",
-			"install",
-		);
-	}
+	const user = requested ?? (system.user === "root" ? await detectExistingGatewayUser(conn) : undefined) ?? system.user;
 	if (!SSH_WORD.test(user)) {
 		throw new ConnectError(`invalid serviceUser ${JSON.stringify(user)}`, "install");
 	}
@@ -1548,6 +1852,29 @@ async function remoteConfigExists(conn: SshConnection): Promise<boolean> {
 	return result.exitCode === 0;
 }
 
+/** Read the managed client env file (root/sudo) and return its KEY=VALUE pairs. */
+async function readRemoteEnvValues(conn: SshConnection, file: string): Promise<Record<string, string>> {
+	const result = await conn.exec(`${conn.sudo}cat ${quoteShellWord(file)} 2>/dev/null || true`);
+	const values: Record<string, string> = {};
+	for (const rawLine of result.stdout.split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (line.length === 0 || line.startsWith("#")) continue;
+		const equals = line.indexOf("=");
+		if (equals <= 0) continue;
+		const name = line.slice(0, equals).trim();
+		if (!ENV_NAME.test(name)) continue;
+		let value = line.slice(equals + 1).trim();
+		if (
+			value.length >= 2 &&
+			((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
+		) {
+			value = value.slice(1, -1);
+		}
+		values[name] = value;
+	}
+	return values;
+}
+
 async function writeRemoteText(
 	conn: SshConnection,
 	remotePath: string,
@@ -1564,30 +1891,112 @@ function stagePaths(id: string): { stage: string; backup: string } {
 	return { stage, backup: `${stage}/backup` };
 }
 
+interface UploadBinary {
+	/** Name used in progress and error messages. */
+	label: string;
+	local: string;
+	/** Installed path on the relay; compared to skip unchanged uploads. */
+	installed: string;
+	/** Basename under the staging directory. */
+	staged: string;
+}
+
+function formatUploadSize(bytes: number): string {
+	if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
+	if (bytes >= 1_000) return `${(bytes / 1_000).toFixed(1)} kB`;
+	return `${bytes} B`;
+}
+
+/** Upload one binary, or stage the installed copy when the sha256 matches. */
+async function stageBinary(input: {
+	context: ConnectContext;
+	conn: SshConnection;
+	stage: string;
+	binary: UploadBinary;
+	uploadTimeoutMs: number;
+}): Promise<void> {
+	const { context, conn, stage, binary } = input;
+	const reporter = context.reporter;
+	const localHash = await hashFile(binary.local);
+	const size = formatUploadSize((await fs.stat(binary.local)).size);
+	const stagedPath = `${stage}/${binary.staged}`;
+	const installedHash = await conn.remoteHash(binary.installed);
+	if (installedHash === localHash) {
+		reporter.emit(
+			"upload",
+			"start",
+			`${binary.label}: installed copy already matches sha256; copying it on the relay instead of re-uploading ${size}`,
+		);
+		await conn.must(
+			`umask 077; cp ${quoteShellWord(binary.installed)} ${quoteShellWord(stagedPath)}`,
+			`cannot stage the unchanged ${binary.label}`,
+			"upload",
+		);
+	} else {
+		reporter.emit(
+			"upload",
+			"start",
+			`uploading ${binary.label} (${size}) with rsync -z` +
+				(installedHash === undefined ? "" : "; the installed copy has a different sha256"),
+		);
+		const startedAt = Date.now();
+		await conn.rsync(binary.local, stagedPath, {
+			label: binary.label,
+			timeoutMs: input.uploadTimeoutMs,
+		});
+		const seconds = ((Date.now() - startedAt) / 1000).toFixed(1);
+		reporter.emit("upload", "start", `${binary.label}: upload finished in ${seconds}s`);
+	}
+	const stagedHash = await conn.remoteHash(stagedPath);
+	if (stagedHash !== localHash) {
+		throw new ConnectError(`${binary.label} checksum mismatch after transfer; refusing to install it`, "upload");
+	}
+	reporter.emit("upload", "start", `${binary.label}: sha256 verified`);
+}
+
 async function uploadStage(input: {
 	context: ConnectContext;
 	conn: SshConnection;
 	stage: string;
 	distBinary: string;
+	remoteBinary: string;
+	sidecarBinary: string | undefined;
+	toolsBinary: string | undefined;
 	templatesDir: string;
 	serverConfig: string | undefined;
 }): Promise<void> {
 	const { context, conn, stage } = input;
+	const uploadTimeoutMs = context.options.uploadTimeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS;
 	await conn.must(`umask 077; mkdir -p ${quoteShellWord(stage)}`, "cannot create the staging directory", "upload");
-	await conn.rsync(input.distBinary, `${stage}/omp-remote`);
-
-	const localHash = await hashFile(input.distBinary);
-	const remoteHashResult = await conn.must(
-		`sha256sum ${quoteShellWord(`${stage}/omp-remote`)}`,
-		"cannot checksum the uploaded binary",
-		"upload",
-	);
-	const remoteHash = remoteHashResult.stdout.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
-	if (remoteHash !== localHash) {
-		throw new ConnectError("uploaded binary checksum mismatch; refusing to install it", "upload");
+	const binaries: UploadBinary[] = [
+		{ label: "omp-remote", local: input.distBinary, installed: input.remoteBinary, staged: "omp-remote" },
+	];
+	if (input.sidecarBinary !== undefined) {
+		binaries.push({
+			label: "omp-remote-sidecar",
+			local: input.sidecarBinary,
+			installed: SIDECAR_BINARY,
+			staged: "omp-remote-sidecar",
+		});
+	}
+	if (input.toolsBinary !== undefined) {
+		binaries.push({
+			label: "omp-remote-tools",
+			local: input.toolsBinary,
+			installed: TOOLS_BINARY,
+			staged: "omp-remote-tools",
+		});
+	}
+	for (const binary of binaries) {
+		throwIfAborted(context.options.signal);
+		await stageBinary({ context, conn, stage, binary, uploadTimeoutMs });
 	}
 
-	await conn.rsync(`${input.templatesDir}/`, `${stage}/templates`);
+	context.reporter.emit("upload", "start", "uploading the uk-forward profile templates");
+	await conn.rsync(`${input.templatesDir}/`, `${stage}/templates`, {
+		label: "profile templates",
+		timeoutMs: uploadTimeoutMs,
+	});
 	if (input.serverConfig !== undefined) {
 		await writeRemoteText(
 			conn,
@@ -1597,7 +2006,7 @@ async function uploadStage(input: {
 			"upload",
 		);
 	}
-	context.reporter.done("upload", "binary checksum verified; profile templates uploaded");
+	context.reporter.done("upload", "binaries checksum-verified; profile templates uploaded");
 }
 
 // ---------------------------------------------------------------------------
@@ -1880,8 +2289,275 @@ function installPlanFor(id: string, remoteBinary: string): InstallPlan {
 	};
 }
 
+interface SidecarPlan {
+	brokerToken: string;
+	gatewayToken: string;
+}
+
+interface ToolsPlan {
+	port: number;
+	bridgeToken: string;
+	execToken: string;
+	clientToken: string;
+	clientTokenEnv: string;
+	path: string;
+}
+
+interface ToolsInstallInput {
+	context: ConnectContext;
+	conn: SshConnection;
+	stage: string;
+	plan: ToolsPlan;
+	serviceUser: string;
+	serviceHome: string;
+	toolsBinary: string;
+}
+
+function renderToolsConfig(plan: ToolsPlan): string {
+	return JSON.stringify(
+		{
+			bind: `127.0.0.1:${plan.port}`,
+			tokenEnv: "OMP_REMOTE_TOOLS_BRIDGE_TOKEN",
+			execTokenEnv: "OMP_REMOTE_TOOLS_EXEC_TOKEN",
+			heartbeatMs: 20_000,
+			helloTimeoutMs: 5_000,
+			jobTimeoutMs: 30_000,
+			maxOutputBytes: 262_144,
+			maxConcurrentJobs: 4,
+			maxBodyBytes: 65_536,
+		},
+		null,
+		2,
+	) + "\n";
+}
+
+function renderToolsEnv(plan: ToolsPlan): string {
+	return [
+		"# Managed by omp remote-models connect. Mode 600; never commit.",
+		`OMP_REMOTE_TOOLS_CONFIG=${TOOLS_CONFIG}`,
+		`OMP_REMOTE_TOOLS_BRIDGE_TOKEN=${envFileValue(plan.bridgeToken)}`,
+		`OMP_REMOTE_TOOLS_EXEC_TOKEN=${envFileValue(plan.execToken)}`,
+		"",
+	].join("\n");
+}
+
+function renderToolsUnit(input: { user: string; home: string; binary: string }): string {
+	return renderSidecarUnit({
+		description: "OMP remote-models tool broker (reverse tool bridge)",
+		user: input.user,
+		home: input.home,
+		execStart: input.binary,
+		environmentFile: TOOLS_ENV,
+	});
+}
+
+async function installTools(input: ToolsInstallInput): Promise<void> {
+	const { conn, stage, plan, serviceUser, serviceHome, toolsBinary } = input;
+	const q = quoteShellWord;
+	await writeRemoteText(conn, `${stage}/omp-remote-tools.service`, renderToolsUnit({
+		user: serviceUser,
+		home: serviceHome.replace(/\/+$/, ""),
+		binary: TOOLS_BINARY,
+	}), "cannot upload the tools broker unit", "install");
+	await writeRemoteText(conn, `${stage}/tools.json`, renderToolsConfig(plan), "cannot upload the tools broker config", "install");
+	await writeRemoteText(conn, `${stage}/tools.env`, renderToolsEnv(plan), "cannot upload the tools broker env", "install");
+	await conn.sudoExec(
+		`install -D -m 0755 ${q(`${stage}/omp-remote-tools`)} ${q(TOOLS_BINARY)}`,
+		"cannot install the tools broker binary",
+		"install",
+	);
+	await conn.sudoExec(
+		`install -D -m 0644 ${q(`${stage}/omp-remote-tools.service`)} ${q(TOOLS_UNIT)}`,
+		"cannot install the tools broker unit",
+		"install",
+	);
+	await conn.sudoExec(
+		`install -D -m 0600 -o ${q(serviceUser)} ${q(`${stage}/tools.json`)} ${q(TOOLS_CONFIG)}`,
+		"cannot install the tools broker config",
+		"install",
+	);
+	await conn.sudoExec(
+		`install -D -m 0600 ${q(`${stage}/tools.env`)} ${q(TOOLS_ENV)}`,
+		"cannot install the tools broker env",
+		"install",
+	);
+	await conn.sudoExec("systemctl daemon-reload", "cannot reload systemd for the tools broker", "install");
+	await conn.sudoExec(`systemctl enable --now ${TOOLS_SERVICE}`, "cannot start the tools broker", "install");
+	await waitForTcp(conn, plan.port);
+}
+
+async function removeTools(conn: SshConnection): Promise<void> {
+	await conn.exec(
+		`${conn.sudo}systemctl disable --now ${TOOLS_SERVICE} >/dev/null 2>&1 || true; ` +
+			`${conn.sudo}rm -f ${quoteShellWord(TOOLS_UNIT)} ${quoteShellWord(TOOLS_CONFIG)} ${quoteShellWord(TOOLS_ENV)} ${quoteShellWord(TOOLS_BINARY)}; ` +
+			`${conn.sudo}systemctl daemon-reload >/dev/null 2>&1 || true`,
+	);
+}
+
+interface SidecarInstallInput {
+	context: ConnectContext;
+	conn: SshConnection;
+	stage: string;
+	plan: SidecarPlan;
+	serviceUser: string;
+	serviceHome: string;
+	sidecarBinary: string;
+}
+
+function renderSidecarUnit(input: {
+	description: string;
+	user: string;
+	home: string;
+	execStart: string;
+	environmentFile?: string;
+}): string {
+	const lines = [
+		"[Unit]",
+		`Description=${input.description}`,
+		"After=network-online.target",
+		"Wants=network-online.target",
+		"",
+		"[Service]",
+		"Type=simple",
+		`User=${input.user}`,
+		`Environment=HOME=${input.home}`,
+	];
+	if (input.environmentFile !== undefined) lines.push(`EnvironmentFile=${input.environmentFile}`);
+	lines.push(
+		`ExecStart=${input.execStart}`,
+		"Restart=always",
+		"RestartSec=2",
+		"",
+		"LimitCORE=0",
+		"MemorySwapMax=0",
+		"PrivateTmp=true",
+		"UMask=0077",
+		"NoNewPrivileges=true",
+		"ProtectSystem=strict",
+		"PrivateDevices=true",
+		// getifaddrs() opens AF_NETLINK on Linux (Bun/Node interface enumeration).
+		"RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK",
+		"CapabilityBoundingSet=",
+		"AmbientCapabilities=",
+		"UnsetEnvironment=PI_REQ_DEBUG",
+		"",
+		"[Install]",
+		"WantedBy=multi-user.target",
+		"",
+	);
+	return lines.join("\n");
+}
+
+function renderSidecarEnv(plan: SidecarPlan): string {
+	return [
+		"# Managed by omp remote-models connect. Mode 600; never commit.",
+		"OMP_AUTH_BROKER_URL=http://127.0.0.1:8788",
+		`OMP_AUTH_BROKER_TOKEN=${envFileValue(plan.brokerToken)}`,
+		"",
+	].join("\n");
+}
+
+async function waitForTcp(conn: SshConnection, port: number): Promise<void> {
+	const result = await conn.exec(
+		`i=0; while [ $i -lt 100 ]; do if ss -ltn 2>/dev/null | grep -Eq '[.:]${port}[[:space:]]'; then exit 0; fi; i=$((i+1)); sleep 0.2; done; exit 1`,
+	);
+	if (result.exitCode !== 0) {
+		throw new ConnectError(`loopback sidecar port ${port} did not start listening`, "install");
+	}
+}
+
+async function installSidecar(input: SidecarInstallInput): Promise<void> {
+	const { context, conn, stage, plan, serviceUser, serviceHome, sidecarBinary } = input;
+	const q = quoteShellWord;
+	const home = serviceHome.replace(/\/+$/, "");
+	const brokerUnit = renderSidecarUnit({
+		description: "OMP auth-broker sidecar (loopback credential vault)",
+		user: serviceUser,
+		home,
+		execStart: `${sidecarBinary} auth-broker serve --bind=127.0.0.1:8788`,
+	});
+	const gatewayUnit = renderSidecarUnit({
+		description: "OMP auth-gateway sidecar (loopback credential proxy)",
+		user: serviceUser,
+		home,
+		execStart: `${sidecarBinary} auth-gateway serve --bind=127.0.0.1:8787`,
+		environmentFile: SIDECAR_ENV,
+	});
+	await writeRemoteText(conn, `${stage}/sidecar-broker.service`, brokerUnit, "cannot upload the sidecar broker unit", "install");
+	await writeRemoteText(conn, `${stage}/sidecar-gateway.service`, gatewayUnit, "cannot upload the sidecar gateway unit", "install");
+	await writeRemoteText(conn, `${stage}/sidecar.env`, renderSidecarEnv(plan), "cannot upload the sidecar env", "install");
+	await writeRemoteText(conn, `${stage}/auth-broker.token`, `${plan.brokerToken}\n`, "cannot upload the broker token", "install");
+	await writeRemoteText(conn, `${stage}/auth-gateway.token`, `${plan.gatewayToken}\n`, "cannot upload the gateway token", "install");
+
+	await conn.sudoExec(
+		`install -D -m 0755 ${q(`${stage}/omp-remote-sidecar`)} ${q(SIDECAR_BINARY)}`,
+		"cannot install the sidecar binary",
+		"install",
+	);
+	await conn.sudoExec(
+		`install -D -m 0644 ${q(`${stage}/sidecar-broker.service`)} ${q(SIDECAR_BROKER_UNIT)}`,
+		"cannot install the sidecar broker unit",
+		"install",
+	);
+	await conn.sudoExec(
+		`install -D -m 0644 ${q(`${stage}/sidecar-gateway.service`)} ${q(SIDECAR_GATEWAY_UNIT)}`,
+		"cannot install the sidecar gateway unit",
+		"install",
+	);
+	await conn.sudoExec(
+		`install -D -m 0600 ${q(`${stage}/sidecar.env`)} ${q(SIDECAR_ENV)}`,
+		"cannot install the sidecar env",
+		"install",
+	);
+	await conn.sudoExec(
+		`install -d -m 0700 -o ${q(serviceUser)} ${q(`${home}/.omp`)}`,
+		"cannot create the sidecar state directory",
+		"install",
+	);
+	await conn.sudoExec(
+		`install -D -m 0600 -o ${q(serviceUser)} ${q(`${stage}/auth-broker.token`)} ${q(`${home}/.omp/auth-broker.token`)}`,
+		"cannot install the broker token",
+		"install",
+	);
+	await conn.sudoExec(
+		`install -D -m 0600 -o ${q(serviceUser)} ${q(`${stage}/auth-gateway.token`)} ${q(`${home}/.omp/auth-gateway.token`)}`,
+		"cannot install the gateway token",
+		"install",
+	);
+	await conn.sudoExec("systemctl daemon-reload", "cannot reload systemd for the sidecar", "install");
+	await conn.sudoExec(`systemctl enable --now ${SIDECAR_BROKER_SERVICE}`, "cannot start the sidecar broker", "install");
+	await waitForTcp(conn, 8788);
+	await conn.sudoExec(`systemctl enable --now ${SIDECAR_GATEWAY_SERVICE}`, "cannot start the sidecar gateway", "install");
+	await waitForTcp(conn, 8787);
+}
+
+async function removeSidecar(conn: SshConnection): Promise<void> {
+	await conn.exec(
+		`${conn.sudo}systemctl disable --now ${SIDECAR_GATEWAY_SERVICE} ${SIDECAR_BROKER_SERVICE} >/dev/null 2>&1 || true; ` +
+			`${conn.sudo}rm -f ${quoteShellWord(SIDECAR_GATEWAY_UNIT)} ${quoteShellWord(SIDECAR_BROKER_UNIT)} ${quoteShellWord(SIDECAR_ENV)} ${quoteShellWord(SIDECAR_BINARY)}; ` +
+			`${conn.sudo}systemctl daemon-reload >/dev/null 2>&1 || true`,
+	);
+}
+
 function defaultTokenEnv(id: string): string {
 	return `OMP_REMOTE_CLIENT_TOKEN_${id.toUpperCase().replace(/[^A-Z0-9_]/g, "_")}`;
+}
+
+/**
+ * getifaddrs() enumerates interfaces through an AF_NETLINK socket on Linux.
+ * Units that pin RestrictAddressFamilies must allow it or Bun/Node fail to
+ * enumerate interfaces (the tools broker hits this); append it to profile
+ * templates that predate the requirement.
+ */
+function ensureNetlinkAddressFamily(unit: string): string {
+	return unit.replace(
+		/^(RestrictAddressFamilies=)([^\r\n]*)(\r?)$/m,
+		(line: string, prefix: string, families: string, cr: string) => {
+			if (families.split(/\s+/).includes("AF_NETLINK")) return line;
+			const trimmed = families.trim();
+			return trimmed.length === 0 ? `${prefix}AF_NETLINK${cr}` : `${prefix}${trimmed} AF_NETLINK${cr}`;
+		},
+	);
 }
 
 function renderUnit(template: string, input: { user: string; home: string; binary: string }): string {
@@ -1896,7 +2572,7 @@ function renderUnit(template: string, input: { user: string; home: string; binar
 	if (execStart.includes("<")) {
 		throw new ConnectError("systemd unit template has an unfilled placeholder on ExecStart", "install");
 	}
-	return rendered;
+	return ensureNetlinkAddressFamily(rendered);
 }
 
 function renderDropin(plan: InstallPlan): string {
@@ -2002,6 +2678,8 @@ async function writeInstallStageFiles(input: {
 	serviceHome: string;
 	tokenEnv: string;
 	token: string;
+	serverEnv: Record<string, string> | undefined;
+	writeEnv: boolean;
 	serverConfig: string | undefined;
 	caPem: string;
 }): Promise<void> {
@@ -2024,13 +2702,15 @@ async function writeInstallStageFiles(input: {
 		"cannot upload the systemd drop-in",
 		"install",
 	);
-	await writeRemoteText(
-		conn,
-		`${stage}/client.env`,
-		renderEnvFile(input.tokenEnv, input.token, context.options.serverEnv),
-		"cannot upload the server environment file",
-		"install",
-	);
+	if (input.writeEnv) {
+		await writeRemoteText(
+			conn,
+			`${stage}/client.env`,
+			renderEnvFile(input.tokenEnv, input.token, input.serverEnv),
+			"cannot upload the server environment file",
+			"install",
+		);
+	}
 	if (input.serverConfig !== undefined) {
 		await writeRemoteText(
 			conn,
@@ -2050,6 +2730,7 @@ async function installStageFiles(input: {
 	plan: InstallPlan;
 	serviceUser: string;
 	hasConfig: boolean;
+	installEnv: boolean;
 }): Promise<void> {
 	const { conn, stage, plan } = input;
 	const q = quoteShellWord;
@@ -2083,11 +2764,13 @@ async function installStageFiles(input: {
 		"cannot install the systemd drop-in",
 		"install",
 	);
-	await conn.sudoExec(
-		`install -D -m 0600 ${q(`${stage}/client.env`)} ${q(plan.envFile)}`,
-		"cannot install the server environment file",
-		"install",
-	);
+	if (input.installEnv) {
+		await conn.sudoExec(
+			`install -D -m 0600 ${q(`${stage}/client.env`)} ${q(plan.envFile)}`,
+			"cannot install the server environment file",
+			"install",
+		);
+	}
 	if (input.hasConfig) {
 		await conn.sudoExec(
 			`install -D -m 0600 -o ${q(input.serviceUser)} ${q(`${stage}/config.yaml`)} ${q(plan.config)}`,
@@ -2108,7 +2791,94 @@ interface InstallInputs {
 	distBinary: string;
 	templatesDir: string;
 	unitTemplate: string;
+	sidecarBinary?: string;
+	toolsBinary?: string;
 	serverConfig?: string;
+}
+
+/** Egress section for a generated forward config. */
+export interface GeneratedEgressConfig {
+	policy: "enforce" | "monitor";
+	failClosed: boolean;
+	/** Allowed egress IPs/CIDRs/ASNs (`--egress pin` requires at least one). */
+	allowed?: readonly string[];
+	/** Gate/shared trace endpoints the relay watcher queries. */
+	probeUrls?: readonly string[];
+}
+
+interface GeneratedServerConfigInput {
+	id: string;
+	tokenEnv: string;
+	gatewayBaseUrl: string;
+	gatewayTokenEnv?: string;
+	tools?: ToolsPlan;
+	egress?: GeneratedEgressConfig;
+}
+
+function renderGeneratedEgress(egress: GeneratedEgressConfig | undefined): string {
+	if (egress === undefined || egress.policy === "monitor") {
+		return "    egress:\n      policy: monitor\n      failClosed: false\n";
+	}
+	const allowed = egress.allowed ?? [];
+	const probeUrls = egress.probeUrls ?? [];
+	if (allowed.length === 0 || probeUrls.length === 0) {
+		throw new ConnectError("enforce egress requires at least one allowed entry and one probe URL", "install");
+	}
+	const lines = [
+		"    egress:",
+		"      policy: enforce",
+		`      failClosed: ${egress.failClosed === true ? "true" : "false"}`,
+		"      probeUrls:",
+	];
+	for (const url of probeUrls) lines.push(`        - ${JSON.stringify(url)}`);
+	lines.push("      allowed:");
+	for (const entry of allowed) lines.push(`        - ${JSON.stringify(entry)}`);
+	return `${lines.join("\n")}\n`;
+}
+
+/** The managed forward/pi-native config a first install can generate itself. */
+export function buildGeneratedServerConfig(input: GeneratedServerConfigInput): string {
+	const auth = input.gatewayTokenEnv === undefined
+		? "    auth:\n      type: none\n"
+		: `    auth:\n      type: bearer\n      tokenEnv: ${input.gatewayTokenEnv}\n`;
+	const tools = input.tools === undefined
+		? "tools:\n  enabled: false\n"
+		: `tools:
+  enabled: true
+  path: /v1/tools/bridge
+  upstreamUrl: ws://127.0.0.1:${input.tools.port}/v1/tools/bridge
+  clients:
+    - id: ${input.id}
+      tokenEnv: ${input.tools.clientTokenEnv}
+  upstreamTokenEnv: OMP_REMOTE_TOOLS_BRIDGE_TOKEN
+`;
+	return `# managed by /remote-models connect
+version: 1
+server:
+  listen: 0.0.0.0:443
+  tls:
+    certPath: ${DEFAULT_REMOTE_TLS_DIR}/server.crt
+    keyPath: ${DEFAULT_REMOTE_TLS_DIR}/server.key
+    clientCaPath: ${DEFAULT_REMOTE_TLS_DIR}/client-ca.pem
+    requireClientCert: true
+  auth:
+    mode: mtls+bearer
+    clients:
+      - id: ${input.id}
+        tokenEnv: ${input.tokenEnv}
+  limits:
+    maxBodyBytes: 33554432
+    maxConcurrentStreams: 8
+    requestsPerMinute: 120
+    upstreamTimeoutMs: 600000
+upstreams:
+  - id: gateway
+    type: forward
+    wire: pi-native
+    baseUrl: ${input.gatewayBaseUrl}
+${auth}    models:
+      source: discover
+${renderGeneratedEgress(input.egress)}${tools}`;
 }
 
 async function prepareInstallInputs(
@@ -2122,6 +2892,15 @@ async function prepareInstallInputs(
 	const unitFile = path.join(templatesDir, "systemd", "omp-remote.service");
 	await requireLocalFile(unitFile, "systemd unit template");
 	const unitTemplate = await fs.readFile(unitFile, "utf8");
+
+	const sidecarBinary =
+		options.installSidecar === false ? undefined : (options.sidecarBinary ?? defaultSidecarBinary());
+	if (sidecarBinary !== undefined) await requireLocalFile(sidecarBinary, "sidecarBinary");
+	const toolsBinary =
+		options.installTools === false
+			? undefined
+			: (options.toolsBinary ?? path.join(path.dirname(distBinary), "omp-remote-tools"));
+	if (toolsBinary !== undefined) await requireLocalFile(toolsBinary, "toolsBinary");
 
 	let serverConfig: string | undefined;
 	if (options.serverConfigFile !== undefined) {
@@ -2138,7 +2917,128 @@ async function prepareInstallInputs(
 			);
 		}
 	}
-	return { distBinary, templatesDir, unitTemplate, ...(serverConfig === undefined ? {} : { serverConfig }) };
+	return {
+		distBinary,
+		templatesDir,
+		unitTemplate,
+		...(sidecarBinary === undefined ? {} : { sidecarBinary }),
+		...(toolsBinary === undefined ? {} : { toolsBinary }),
+		...(serverConfig === undefined ? {} : { serverConfig }),
+	};
+}
+
+/**
+ * Plan lines for `connect --dry-run` on an ssh target. This function performs
+ * only local existence checks; every mutation described here is skipped.
+ * Incomplete local CA material and a missing caller-supplied tokenFile fail
+ * the dry run exactly as the real certs stage would.
+ */
+async function buildInstallDryRunPlan(input: {
+	context: ConnectContext;
+	target: SshTarget;
+	resolvedHost: string;
+	system: RemoteSystem;
+	service: { user: string; home: string };
+	publicHostname: string;
+	hasConfig: boolean;
+	ingress: string;
+	generatedConfig: string | undefined;
+	serverConfig: string | undefined;
+	egress: GeneratedEgressConfig | undefined;
+	tokenEnv: string;
+	tokenFile: string;
+	gatewayTokenPresent: boolean;
+	sidecar: boolean;
+	tools: boolean;
+}): Promise<string[]> {
+	const stateDir = path.join(input.context.remoteHome, input.context.id);
+	const caPem = path.join(stateDir, "ca.pem");
+	const caKey = path.join(stateDir, "ca.key");
+	const caPresent = await fileExists(caPem);
+	const caKeyPresent = await fileExists(caKey);
+	if (caPresent !== caKeyPresent) {
+		throw new ConnectError(
+			`local CA is incomplete (${caPresent ? "ca.pem without ca.key" : "ca.key without ca.pem"}); remove ${stateDir} to regenerate`,
+			"cert",
+		);
+	}
+	if (input.context.options.tokenFile !== undefined) {
+		await requireLocalFile(input.tokenFile, "tokenFile");
+	}
+	const tokenPresent = await fileExists(input.tokenFile);
+
+	const lines: string[] = [
+		`mode: ${input.hasConfig ? "upgrade of an existing relay" : "first install"} (dry-run: nothing is uploaded, installed, started, or written)`,
+		`ssh: ${input.target.destination} resolved to ${input.resolvedHost}; ${input.system.os} ${input.system.arch}${
+			input.system.version === undefined ? "" : ` (${input.system.version})`
+		}; login ${input.system.user}${
+			input.service.user === input.system.user ? "" : `, service user ${input.service.user}`
+		}; passwordless sudo confirmed`,
+		`endpoint: ${input.context.baseUrl}`,
+		`443: ${input.ingress}`,
+	];
+
+	if (input.generatedConfig !== undefined) {
+		const pinned = input.egress?.policy === "enforce";
+		lines.push(
+			`config: would generate ${DEFAULT_REMOTE_CONFIG} (managed forward/pi-native; egress ${
+				pinned ? "enforce + failClosed" : "monitor"
+			})`,
+		);
+		if (pinned) {
+			lines.push(
+				`egress: allowed ${input.egress?.allowed?.join(", ") ?? ""}; probe ${input.egress?.probeUrls?.join(", ") ?? ""}`,
+			);
+		}
+	} else if (input.serverConfig !== undefined) {
+		lines.push(`config: would install the supplied server config at ${DEFAULT_REMOTE_CONFIG} (egress unchanged)`);
+	} else {
+		lines.push(`config: would keep the existing ${DEFAULT_REMOTE_CONFIG} unchanged (egress unchanged)`);
+	}
+
+	lines.push(
+		`certificates: ${caPresent ? "reuse" : "create"} the local CA at ${stateDir}; rotate the device client certificate; ` +
+			`generate the server key on the relay and sign the server certificate for ${input.publicHostname}`,
+	);
+	lines.push(
+		`tokens: ${tokenPresent ? "reuse" : "create"} the model bearer token at ${input.tokenFile}; ` +
+			`${input.tokenEnv} is read from the 600 env file`,
+	);
+	lines.push(
+		input.sidecar
+			? "gateway: no token found; would install the loopback auth-broker/auth-gateway sidecars"
+			: input.hasConfig
+				? "gateway: existing relay config and gateway auth are left unchanged"
+				: input.gatewayTokenPresent
+					? "gateway: would reuse the existing gateway bearer token"
+					: "gateway: no token available; the relay will rely on an unauthenticated loopback gateway",
+	);
+	lines.push(
+		input.tools
+			? "tools: would install the tools broker and enable the default-on bridge"
+			: input.hasConfig
+				? "tools: would preserve the existing bridge/tools setup"
+				: "tools: bridge stays disabled",
+	);
+	lines.push(
+		`remote files: would upload with rsync and install ${DEFAULT_REMOTE_BINARY}, ${DEFAULT_REMOTE_UNIT}, ` +
+			`its drop-in, the client env and TLS files${
+				input.serverConfig === undefined ? "" : `, plus ${DEFAULT_REMOTE_CONFIG}`
+			} (replaced files are backed up first)`,
+	);
+	lines.push(
+		`systemd: would daemon-reload, enable and restart ${REMOTE_SERVICE}${
+			input.sidecar ? " and the sidecars" : ""
+		}${input.tools ? " and the tools broker" : ""}`,
+	);
+	lines.push("health: would run the public healthz + mTLS smoke test");
+	lines.push(
+		`local: would write remotes/${input.context.id}.json (provider ${input.context.provider}) and start the local TLS proxy/provider`,
+	);
+	lines.push(
+		"skipped in dry-run: rsync upload, local PKI/token generation, remote backups, systemd changes, health smoke and local inventory writes",
+	);
+	return lines;
 }
 
 async function waitForHealth(context: ConnectContext, pki: InstallPki): Promise<ProbeResult> {
@@ -2163,6 +3063,177 @@ async function waitForHealth(context: ConnectContext, pki: InstallPki): Promise<
 		}
 	}
 	throw lastError instanceof Error ? lastError : new ConnectError("relay health check failed", "health");
+}
+
+async function assertRemoteIngressAvailable(conn: SshConnection, hasConfig: boolean): Promise<void> {
+	const result = await conn.exec("ss -ltn 2>/dev/null | grep -E '[.:]443[[:space:]]' || true");
+	if (result.stdout.trim().length === 0) return;
+	if (hasConfig) return;
+	throw new ConnectError(
+		"remote port 443 is already in use; stop the other listener or move it before installing the relay",
+		"install",
+	);
+}
+
+async function readRemoteGatewayToken(conn: SshConnection, home: string): Promise<string | undefined> {
+	const file = `${home.replace(/\/+$/, "")}/.omp/auth-gateway.token`;
+	const result = await conn.exec(`test -r ${quoteShellWord(file)} && cat ${quoteShellWord(file)} || true`);
+	const token = result.stdout.trim();
+	return token.length > 0 ? token : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Egress discovery (for `--egress pin`)
+// ---------------------------------------------------------------------------
+
+interface DiscoveredRelayEgress {
+	ip: string;
+	/** The probe URL whose response supplied the IP. */
+	probeUrl: string;
+	/** Ordered candidates: the relay's gate config, or the documented default. */
+	probeUrls: string[];
+	source: "gate-config" | "default-probe";
+}
+
+/** Accept only credential-free https URLs; these are written into server config. */
+function safeHttpsProbeUrl(raw: string): string | undefined {
+	const text = raw.trim();
+	if (text.length === 0 || CONTROL_CHARS.test(text) || /\s/.test(text)) return undefined;
+	let url: URL;
+	try {
+		url = new URL(text);
+	} catch {
+		return undefined;
+	}
+	if (url.protocol !== "https:") return undefined;
+	if (url.username.length > 0 || url.password.length > 0 || url.hash.length > 0) return undefined;
+	if (url.hostname.length === 0) return undefined;
+	return url.href;
+}
+
+/**
+ * Read an existing gate config on the relay (`$OMP_GATE_CONFIG` or
+ * `~/.config/omp/gate/config.json`) and reuse its `egress.probeUrls`. This is
+ * the gate/shared probe path: the generated config inherits endpoints the
+ * host already trusts instead of inventing a third-party URL.
+ */
+export function parseGateEgressProbeUrls(text: string): string[] {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return [];
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return [];
+	const egress = (parsed as Record<string, unknown>).egress;
+	if (typeof egress !== "object" || egress === null || Array.isArray(egress)) return [];
+	const probeUrls = (egress as Record<string, unknown>).probeUrls;
+	if (!Array.isArray(probeUrls)) return [];
+	const urls: string[] = [];
+	for (const raw of probeUrls) {
+		if (typeof raw !== "string") continue;
+		const url = safeHttpsProbeUrl(raw);
+		if (url !== undefined && !urls.includes(url)) urls.push(url);
+		if (urls.length >= 3) break;
+	}
+	return urls;
+}
+
+function gateConfigReadScript(home: string): string {
+	const file = `${home.replace(/\/+$/, "")}/.config/omp/gate/config.json`;
+	// Single-quoted JavaScript strings keep `${...}`/`$VAR` literal for the
+	// remote shell (the whole script is already wrapped in `sh -c`).
+	return [
+		'if [ -n "${OMP_GATE_CONFIG:-}" ] && [ -f "$OMP_GATE_CONFIG" ]; then cat "$OMP_GATE_CONFIG";',
+		`elif [ -f ${quoteShellWord(file)} ]; then cat ${quoteShellWord(file)}; fi`,
+	].join(" ");
+}
+
+async function readRelayGateProbeUrls(conn: SshConnection, home: string): Promise<string[]> {
+	try {
+		const result = await conn.exec(gateConfigReadScript(home), { timeoutMs: DEFAULT_HEALTH_TIMEOUT_MS });
+		return result.exitCode === 0 ? parseGateEgressProbeUrls(result.stdout) : [];
+	} catch {
+		return [];
+	}
+}
+
+/** One HTTPS GET over the relay's required openssl client (no curl dependency). */
+function renderEgressProbeScript(rawUrl: string): string | undefined {
+	const url = safeHttpsProbeUrl(rawUrl);
+	if (url === undefined) return undefined;
+	const parsed = new URL(url);
+	const host = parsed.hostname;
+	const port = parsed.port.length > 0 ? parsed.port : "443";
+	const addressFamily = isIP(host);
+	const authority = addressFamily === 6 ? `[${host}]:${port}` : `${host}:${port}`;
+	const request =
+		`GET ${parsed.pathname}${parsed.search} HTTP/1.1\r\n` +
+		`host: ${parsed.host}\r\n` +
+		"user-agent: omp-remote-connect\r\naccept: */*\r\nconnection: close\r\n\r\n";
+	// Verify the chain and the requested identity, matching the server-side
+	// fetch probe; an unverifiable answer degrades to monitor instead of
+	// pinning an unauthenticated IP.
+	const verify =
+		addressFamily === 0
+			? `-verify_hostname ${quoteShellWord(host)}`
+			: `-verify_ip ${quoteShellWord(host)}`;
+	const sni = addressFamily === 0 ? ` -servername ${quoteShellWord(host)}` : "";
+	return (
+		`printf %s ${quoteShellWord(request)} | ` +
+		`openssl s_client -quiet -verify_return_error ${verify} -connect ${quoteShellWord(authority)}${sni} 2>/dev/null`
+	);
+}
+
+/** Parse the egress IP from a cdn-cgi/trace body, a plain IP, or IP JSON. */
+function extractEgressIp(text: string): string | undefined {
+	const trimmed = text.trim();
+	if (isIP(trimmed) !== 0) return trimmed;
+	const trace = /^\s*ip\s*=\s*(\S+)\s*$/m.exec(text);
+	if (trace !== null && isIP(trace[1]!) !== 0) return trace[1]!;
+	try {
+		const value = JSON.parse(trimmed) as Record<string, unknown>;
+		for (const key of ["ip", "origin", "query", "address", "YourFacingIP", "yourFacingIp"]) {
+			const candidate = value[key];
+			if (typeof candidate === "string" && isIP(candidate.trim()) !== 0) return candidate.trim();
+		}
+	} catch {
+		// Trace text, not JSON.
+	}
+	return undefined;
+}
+
+/**
+ * Discover the relay's public egress IP by asking each candidate probe from
+ * the relay itself. Read-only: it runs openssl over the authenticated SSH
+ * control connection and never changes the host. Returns undefined when no
+ * candidate answers with a well-formed IP.
+ */
+async function discoverRelayEgress(
+	conn: SshConnection,
+	homes: readonly string[],
+): Promise<DiscoveredRelayEgress | undefined> {
+	let gateUrls: string[] = [];
+	for (const home of homes) {
+		gateUrls = await readRelayGateProbeUrls(conn, home);
+		if (gateUrls.length > 0) break;
+	}
+	const probeUrls = gateUrls.length > 0 ? gateUrls : [...DEFAULT_EGRESS_PROBE_URLS];
+	const source: DiscoveredRelayEgress["source"] = gateUrls.length > 0 ? "gate-config" : "default-probe";
+	for (const probeUrl of probeUrls) {
+		const script = renderEgressProbeScript(probeUrl);
+		if (script === undefined) continue;
+		let result: ConnectExecResult;
+		try {
+			result = await conn.exec(script, { timeoutMs: DEFAULT_HEALTH_TIMEOUT_MS });
+		} catch {
+			continue;
+		}
+		if (result.exitCode !== 0) continue;
+		const ip = extractEgressIp(result.stdout);
+		if (ip !== undefined) return { ip, probeUrl, probeUrls, source };
+	}
+	return undefined;
 }
 
 async function installRemote(input: {
@@ -2190,17 +3261,23 @@ async function installRemote(input: {
 	let before: ServiceState = { active: false, enabled: false };
 	let localMutated = false;
 	let pki: InstallPki | undefined;
+	let sidecarPlan: SidecarPlan | undefined;
+	let sidecarInstalled = false;
+	let toolsPlan: ToolsPlan | undefined;
+	let toolsInstalled = false;
 
 	try {
 		// -- ssh ---------------------------------------------------------------
 		reporter.start("ssh", `resolving ${target.destination} through the system ssh client`);
 		const resolvedHost = await conn.resolveHost();
+		reporter.emit("ssh", "start", `host resolved to ${resolvedHost}; authenticating`);
 		await conn.ensureAuth(callbacks);
+		reporter.emit("ssh", "start", "authentication ready; inspecting OS, sudo and service user");
 		throwIfAborted(options.signal);
 
 		const publicHost = normalizePublicHost(options.publicHost ?? resolvedHost);
 		const publicHostname = new URL(`https://${publicHost}`).hostname;
-		context.baseUrl = `${new URL(`https://${publicHost}`).origin}/v1`;
+		context.baseUrl = new URL(`https://${publicHost}`).origin;
 		if (existing?.entry.tokenEnv !== undefined && options.tokenFile === undefined) {
 			context.warnings.push("existing remote used tokenEnv; this install migrates it to the generated tokenFile");
 		}
@@ -2219,13 +3296,148 @@ async function installRemote(input: {
 		const system = await inspectRemoteSystem(conn);
 		await checkSudo(conn, system);
 		const service = await resolveServiceUser(conn, system, options.serviceUser);
+		reporter.emit("ssh", "start", "checking existing relay configuration and install plan");
 		const hasConfig = await remoteConfigExists(conn);
-		if (inputs.serverConfig === undefined && !hasConfig) {
-			throw new ConnectError(
-				"first install requires serverConfigFile: upstream baseUrl, credentials and model entries cannot be inferred",
-				"missing-config",
+		await assertRemoteIngressAvailable(conn, hasConfig);
+		let ingressPlan: string;
+		if (!hasConfig) {
+			if (options.dryRun === true) {
+				ingressPlan =
+					`public TCP ${publicHost}:443 probe skipped in dry-run; ` +
+					"a first install would briefly bind a temporary listener on the relay";
+			} else {
+				await probePublicIngress({ context, conn, publicHost });
+				ingressPlan = `public TCP ${publicHost}:443 reached the relay`;
+			}
+		} else {
+			ingressPlan = "port 443 is already owned by the existing relay listener";
+			if (options.dryRun === true) {
+				await probeExistingPublicIngress({ context, publicHost });
+				ingressPlan += "; the public TCP probe reached it";
+			}
+		}
+		const gatewayBaseUrl = normalizeGatewayBaseUrl(
+			options.serverEnv?.OMP_GATEWAY_URL?.trim() || "http://127.0.0.1:8787",
+		);
+		let gatewayToken = options.serverEnv?.OMP_GATEWAY_TOKEN?.trim();
+		if (gatewayToken === undefined || gatewayToken.length === 0) {
+			try {
+				gatewayToken = await readRemoteGatewayToken(conn, service.home);
+			} catch {
+				gatewayToken = undefined;
+			}
+		}
+		if (
+			(gatewayToken === undefined || gatewayToken.length === 0) &&
+			!hasConfig &&
+			options.installSidecar !== false &&
+			inputs.sidecarBinary !== undefined
+		) {
+			sidecarPlan = {
+				brokerToken: randomBytes(32).toString("base64url"),
+				gatewayToken: randomBytes(32).toString("base64url"),
+			};
+			gatewayToken = sidecarPlan.gatewayToken;
+		}
+		if (!hasConfig && options.installTools !== false && inputs.toolsBinary !== undefined) {
+			const clientTokenEnv = `OMP_REMOTE_TOOLS_CLIENT_TOKEN_${context.id
+				.toUpperCase()
+				.replace(/[^A-Z0-9_]/g, "_")}`;
+			toolsPlan = {
+				port: 8789,
+				bridgeToken: randomBytes(32).toString("base64url"),
+				execToken: randomBytes(32).toString("base64url"),
+				clientToken: randomBytes(32).toString("base64url"),
+				clientTokenEnv,
+				path: "/v1/tools/bridge",
+			};
+		}
+		// `--egress pin` discovers the relay's own public egress IP before any
+		// generated config exists. A failed probe degrades to monitor with an
+		// explicit warning; it never writes an enforce gate with no allow-list.
+		const generatedConfigApplies = inputs.serverConfig === undefined && !hasConfig;
+		let egressConfig: GeneratedEgressConfig | undefined;
+		if (generatedConfigApplies) {
+			egressConfig = { policy: "monitor", failClosed: false };
+			if (options.egress === "pin") {
+				reporter.emit("ssh", "start", "probing the relay's public egress IP to pin the forward gate");
+				let discovered: DiscoveredRelayEgress | undefined;
+				let failure: string | undefined;
+				try {
+					const gateHomes = [...new Set([system.home, service.home].map(home => home.replace(/\/+$/, "")))];
+					discovered = await discoverRelayEgress(conn, gateHomes);
+				} catch (error) {
+					failure = errorText(error);
+				}
+				if (discovered === undefined) {
+					context.warnings.push(
+						`egress pin requested but the relay's public egress IP could not be discovered${
+							failure === undefined ? "" : ` (${detailOf(failure)})`
+						}; generated config uses monitor and does not claim to enforce`,
+					);
+				} else {
+					egressConfig = {
+						policy: "enforce",
+						failClosed: true,
+						allowed: [discovered.ip],
+						probeUrls: [discovered.probeUrl],
+					};
+					reporter.emit(
+						"ssh",
+						"start",
+						`egress pin: ${discovered.ip} discovered with the ${discovered.source} probe`,
+					);
+				}
+			}
+		} else if (options.egress === "pin") {
+			context.warnings.push(
+				`--egress pin was not applied: ${
+					inputs.serverConfig !== undefined
+						? "the supplied server config is used as-is"
+						: "the existing remote config is reused"
+				}`,
 			);
 		}
+		reporter.done(
+			"ssh",
+			`${system.os} ${system.arch}${system.version === undefined ? "" : ` (${system.version})`}; user ${system.user}; passwordless sudo confirmed`,
+		);
+
+		const serverEnv: Record<string, string> = { ...(options.serverEnv ?? {}) };
+		if (hasConfig) {
+			// Declarative upgrade: rebuild the whole client env, but seed it
+			// with the tokens the existing managed config references. This
+			// avoids both losing tools/gateway tokens and skipping env writes
+			// that would let remote state drift.
+			const existingEnv = await readRemoteEnvValues(conn, plan.envFile);
+			for (const [name, value] of Object.entries(existingEnv)) {
+				// The device token is rendered separately from `tokenEnv`; the
+				// same key here would make renderEnvFile reject the collision.
+				if (name === tokenEnv) continue;
+				if (serverEnv[name] === undefined) serverEnv[name] = value;
+				context.redactor.add(value);
+			}
+		}
+		if (gatewayToken !== undefined && gatewayToken.length > 0) serverEnv.OMP_GATEWAY_TOKEN = gatewayToken;
+		if (toolsPlan !== undefined) {
+			serverEnv[toolsPlan.clientTokenEnv] = toolsPlan.clientToken;
+			serverEnv.OMP_REMOTE_TOOLS_BRIDGE_TOKEN = toolsPlan.bridgeToken;
+		}
+		if (gatewayToken !== undefined) context.redactor.add(gatewayToken);
+		const generatedConfig =
+			inputs.serverConfig === undefined && !hasConfig
+				? buildGeneratedServerConfig({
+						id: context.id,
+						tokenEnv,
+						gatewayBaseUrl,
+						...(gatewayToken === undefined || gatewayToken.length === 0
+							? {}
+							: { gatewayTokenEnv: "OMP_GATEWAY_TOKEN" }),
+						...(toolsPlan === undefined ? {} : { tools: toolsPlan }),
+						...(egressConfig === undefined ? {} : { egress: egressConfig }),
+					})
+				: undefined;
+		const serverConfig = inputs.serverConfig ?? generatedConfig;
 		before = await readServiceState(conn);
 
 		// Validate the future inventory entry before any remote mutation.
@@ -2249,13 +3461,32 @@ async function installRemote(input: {
 				ssh: sshEntryFor(target, existing?.entry),
 			}),
 		);
-		reporter.done(
-			"ssh",
-			`${system.os} ${system.arch}${system.version === undefined ? "" : ` (${system.version})`}; user ${system.user}; passwordless sudo confirmed`,
-		);
+
+		if (options.dryRun === true) {
+			const planLines = await buildInstallDryRunPlan({
+				context,
+				target,
+				resolvedHost,
+				system,
+				service,
+				publicHostname,
+				hasConfig,
+				ingress: ingressPlan,
+				generatedConfig,
+				serverConfig,
+				egress: egressConfig,
+				tokenEnv,
+				tokenFile,
+				gatewayTokenPresent: gatewayToken !== undefined && gatewayToken.length > 0,
+				sidecar: sidecarPlan !== undefined,
+				tools: toolsPlan !== undefined,
+			});
+			reporter.done("ssh", "dry-run plan ready; no upload, install, or local write was performed");
+			return { dryRun: true, plan: planLines };
+		}
 
 		// -- upload ------------------------------------------------------------
-		reporter.start("upload", "uploading omp-remote and the uk-forward profile templates");
+		reporter.start("upload", "uploading binaries and the uk-forward profile templates over rsync");
 		const paths = stagePaths(context.id);
 		stage = paths.stage;
 		await uploadStage({
@@ -2263,8 +3494,11 @@ async function installRemote(input: {
 			conn,
 			stage,
 			distBinary: inputs.distBinary,
+			remoteBinary: plan.binary,
+			sidecarBinary: sidecarPlan === undefined ? undefined : inputs.sidecarBinary,
+			toolsBinary: toolsPlan === undefined ? undefined : inputs.toolsBinary,
 			templatesDir: inputs.templatesDir,
-			serverConfig: inputs.serverConfig,
+			serverConfig,
 		});
 
 		// -- certs -------------------------------------------------------------
@@ -2277,6 +3511,37 @@ async function installRemote(input: {
 
 		// -- install -----------------------------------------------------------
 		throwIfAborted(options.signal);
+		if (sidecarPlan !== undefined && inputs.sidecarBinary !== undefined) {
+			reporter.emit("install", "start", "installing loopback auth-broker/auth-gateway sidecars");
+			sidecarInstalled = true;
+			await installSidecar({
+				context,
+				conn,
+				stage,
+				plan: sidecarPlan,
+				serviceUser: service.user,
+				serviceHome: service.home,
+				sidecarBinary: SIDECAR_BINARY,
+			});
+			context.redactor.add(sidecarPlan.brokerToken);
+			context.redactor.add(sidecarPlan.gatewayToken);
+			reporter.emit("install", "start", "sidecars are listening on 127.0.0.1:8787 and 127.0.0.1:8788");
+		}
+		if (toolsPlan !== undefined && inputs.toolsBinary !== undefined) {
+			toolsInstalled = true;
+			await installTools({
+				context,
+				conn,
+				stage,
+				plan: toolsPlan,
+				serviceUser: service.user,
+				serviceHome: service.home,
+				toolsBinary: TOOLS_BINARY,
+			});
+			context.redactor.add(toolsPlan.bridgeToken);
+			context.redactor.add(toolsPlan.execToken);
+			context.redactor.add(toolsPlan.clientToken);
+		}
 		reporter.start("install", "installing systemd files and restarting the relay service");
 		await writeInstallStageFiles({
 			context,
@@ -2288,7 +3553,9 @@ async function installRemote(input: {
 			serviceHome: service.home,
 			tokenEnv,
 			token: pki.token,
-			serverConfig: inputs.serverConfig,
+			serverEnv,
+			writeEnv: true,
+			serverConfig,
 			caPem: pki.caPem,
 		});
 		const installPaths = [
@@ -2299,7 +3566,7 @@ async function installRemote(input: {
 			plan.serverCrt,
 			plan.serverKey,
 			plan.clientCa,
-			...(inputs.serverConfig === undefined ? [] : [plan.config]),
+			...(serverConfig === undefined ? [] : [plan.config]),
 		];
 		backup = await backupRemoteFiles(conn, stage, installPaths, before);
 		await installStageFiles({
@@ -2307,13 +3574,14 @@ async function installRemote(input: {
 			stage,
 			plan,
 			serviceUser: service.user,
-			hasConfig: inputs.serverConfig !== undefined,
+			hasConfig: serverConfig !== undefined,
+			installEnv: true,
 		});
 		reporter.done("install", "relay service restarted");
 
 		// -- health ------------------------------------------------------------
 		throwIfAborted(options.signal);
-		reporter.start("health", `waiting for https://${publicHost}/healthz and an mTLS /v1/models call`);
+		reporter.start("health", `waiting for https://${publicHost}/healthz and an mTLS /v1/pi/models call`);
 		const probe = await waitForHealth(context, pki);
 		if (!probe.ready) context.warnings.push("relay healthz reports one or more upstreams not ready");
 		reporter.done("health", `healthz ok; mTLS verified; ${probe.models} model${probe.models === 1 ? "" : "s"}`);
@@ -2321,6 +3589,17 @@ async function installRemote(input: {
 		// -- local -------------------------------------------------------------
 		throwIfAborted(options.signal);
 		reporter.start("local", `writing remotes/${context.id}.json`);
+		let bridge = existing?.entry.bridge;
+		if (toolsPlan !== undefined) {
+			const toolsTokenFile = path.join(stateDir, "tools.token");
+			await context.tx.track(toolsTokenFile);
+			await writeLocalFile(toolsTokenFile, `${toolsPlan.clientToken}\n`, SECRET_MODE);
+			bridge = {
+				enabled: true,
+				url: `wss://${publicHost}/v1/tools/bridge`,
+				tokenFile: toolsTokenFile,
+			};
+		}
 		const entry = buildRemoteEntry({
 			context,
 			existing: existing?.entry,
@@ -2328,6 +3607,7 @@ async function installRemote(input: {
 			tokenFile: pki.tokenFile,
 			tls: { caFile: pki.caPem, certFile: pki.clientCrt, keyFile: pki.clientKey },
 			ssh: sshEntryFor(target, existing?.entry),
+			...(bridge === undefined ? {} : { bridge }),
 		});
 		const remoteFile = await writeRemoteEntryAtomic(entry, {
 			env: context.env,
@@ -2337,14 +3617,37 @@ async function installRemote(input: {
 		reporter.done("local", `remote "${context.id}" is configured`);
 		context.tx.commit();
 
-		if (inputs.serverConfig === undefined) {
+		if (sidecarPlan !== undefined) {
+			context.warnings.push("installed loopback auth-broker/auth-gateway sidecars; run /remote-models login to add provider credentials");
+		}
+		if (serverConfig === undefined) {
 			context.warnings.push(
-				`reused the existing ${DEFAULT_REMOTE_CONFIG}; upstream/model settings were not changed`,
+				`reused the existing ${DEFAULT_REMOTE_CONFIG}; the client env was rebuilt with its existing tokens preserved`,
+			);
+		} else if (generatedConfig !== undefined) {
+			const egressNote =
+				egressConfig?.policy === "enforce" ? `; egress is pinned to ${egressConfig.allowed?.join(", ")}` : "";
+			if (gatewayToken === undefined || gatewayToken.length === 0) {
+				context.warnings.push(
+					`generated a managed pi-native forward config pointing at ${gatewayBaseUrl}${egressNote}; gateway auth is unset, so no token was written`,
+				);
+				context.warnings.push("gateway auth is unset; the relay will report the gateway as not ready until it is configured");
+			} else {
+				context.warnings.push(
+					`generated a managed pi-native forward config pointing at ${gatewayBaseUrl}${egressNote}; reused the relay's existing gateway token`,
+				);
+			}
+		}
+		if (probe.models === 0) {
+			context.warnings.push(
+				`relay model catalog is empty; run /remote-models login ${context.id} <provider> to add credentials`,
 			);
 		}
-		context.warnings.push(
-			"optional tools broker and fail2ban profile were not installed; the tool bridge needs bridge.url and a tools token (bridge.tokenEnv/tokenFile), so it stays disabled and will not auto-connect until the broker is provisioned",
-		);
+		if (toolsPlan === undefined && !(existing?.entry.bridge.enabled === true && existing.entry.bridge.url !== undefined)) {
+			context.warnings.push(
+				"tools broker was not installed; the bridge stays disabled until bridge.url and a tools token are provisioned",
+			);
+		}
 		context.warnings.push(
 			`CA private key kept locally at ${pki.caKey} (mode 600); back it up if you need to reissue certificates`,
 		);
@@ -2359,6 +3662,16 @@ async function installRemote(input: {
 		};
 	} catch (error) {
 		let remoteOk = false;
+		if (toolsInstalled) {
+			await removeTools(conn).catch(() => {
+				context.warnings.push("tools sidecar rollback did not complete; inspect the relay before retrying");
+			});
+		}
+		if (sidecarInstalled) {
+			await removeSidecar(conn).catch(() => {
+				context.warnings.push("sidecar rollback did not complete; inspect the relay before retrying");
+			});
+		}
 		if (backup !== undefined) {
 			remoteOk = await rollbackRemoteFiles(conn, backup).catch(() => false);
 			if (!remoteOk) {
@@ -2478,6 +3791,8 @@ export async function connectRemote(options: ConnectOptions, callbacks: ConnectC
 		return {
 			...resultBase(),
 			ok: true,
+			...(outcome.dryRun === true ? { dryRun: true } : {}),
+			...(outcome.plan === undefined ? {} : { plan: outcome.plan }),
 			...(outcome.remoteFile === undefined ? {} : { remoteFile: outcome.remoteFile }),
 			...(outcome.health === undefined ? {} : { health: outcome.health }),
 		};

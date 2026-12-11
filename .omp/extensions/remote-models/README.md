@@ -1,9 +1,11 @@
 # remote-models (client extension)
 
 OMP client half of the remote-models gateway. One JSON file per remote drives
-an OpenAI-compatible provider, optional native Gemini provider, model
-discovery, a loopback TLS/mTLS proxy and an outbound tools bridge. Endpoints,
-tokens, certificates and absolute client paths live outside the repository.
+a pi-native provider (surfaced through the extension as a custom stream), model
+discovery from `/v1/pi/models`, a loopback TLS/mTLS proxy and an outbound tools
+bridge. Older `/v1` entries keep their OpenAI-compatible fallback; new connect
+entries use the relay root and pi-native. Endpoints, tokens, certificates and
+absolute client paths live outside the repository.
 
 ## Remote inventory
 
@@ -21,7 +23,7 @@ Example entry (placeholders only):
 {
 	"id": "<remote-id>",
 	"provider": "<provider-id>",
-	"baseUrl": "https://<gateway-host>/v1",
+	"baseUrl": "https://<gateway-host>",
 	"tokenFile": "<absolute-path-to-model.token>",
 	"tls": {
 		"caFile": "<absolute-path-to-ca.pem>",
@@ -29,11 +31,6 @@ Example entry (placeholders only):
 		"keyFile": "<absolute-path-to-client.key>"
 	},
 	"models": [{ "id": "<optional-static-fallback>" }],
-	"gemini": {
-		"enabled": true,
-		"baseUrl": "https://<gateway-host>/v1beta",
-		"tokenEnv": "<GEMINI_TOKEN_ENV>"
-	},
 	"bridge": {
 		"enabled": true,
 		"url": "wss://<gateway-host>/v1/tools/bridge",
@@ -43,16 +40,20 @@ Example entry (placeholders only):
 }
 ```
 
-- `baseUrl` gets `/chat/completions` appended, so include `/v1` when the
-  gateway is rooted there. It must be `https` unless the host is loopback and
+- New entries use the relay root and pi-native (`/v1/pi/models` plus the
+  custom `/v1/pi/stream` transport). Entries whose `baseUrl` still ends in
+  `/v1` keep the older OpenAI-compatible `/v1/models` + `/chat/completions`
+  path for migration. baseUrl must be `https` unless the host is loopback and
   no TLS file is set. Any `tls.caFile`/`certFile`/`keyFile` forces `https` and
   starts a loopback proxy that carries the CA and client identity; the
   provider points at that proxy. `certFile` and `keyFile` must be paired.
 - `tokenEnv` names environment variables; `tokenFile` points at a local file.
   They are mutually exclusive per token. A model token is never accepted by
   the tools route and vice versa.
-- `discovery` defaults to on for inventory entries; `/v1/models` errors fall
-  back to the last cache, then static `models`.
+- Discovery defaults to on for inventory entries; `/v1/pi/models` errors fall
+  back to the last cache, then static `models`. Gemini is a normal gateway
+  model (`<provider>/google/...`); there is no separate Gemini provider or
+  `gemini.token` for new entries.
 - `ssh.alias/host/user/port` is admin-plane data for `connect`/`login` only;
   it never enters a model endpoint.
 
@@ -115,8 +116,8 @@ broker accepts one active bridge:
 
 - With different `bridgeId`s (including the default random per-process id), a
   second process is rejected with WebSocket close `4429` ("another bridge is
-  already online") and keeps retrying with backoff while the first stays
-  online.
+  already online") and is treated as permanently blocked; it does not fight
+  the active bridge.
 - With the same explicit `bridgeId`, the newer process replaces the old
   connection: the old socket closes with `4409`, its in-flight jobs fail with
   `bridge_disconnected`, and the replaced process retries on its next session
@@ -162,18 +163,43 @@ Status never prints token values, certificate contents or bridge token paths.
 
 - `https://host` attaches to an installed relay and requires
   `--token-file` plus `--ca`/`--cert`/`--key`.
-- An ssh target installs or upgrades. A first install requires
-  `--server-config <path>` (upstream/model settings cannot be inferred) and a
-  host that is Linux x86_64 with `openssl`, systemd and passwordless sudo.
-  Upgrades reuse the existing remote config, CA and bearer token.
+- An ssh target installs or upgrades. A first install requires a host that is
+  Linux x86_64 with `openssl`, systemd and passwordless sudo. Connect generates
+  the managed forward/pi-native config itself (loopback auth-gateway, mTLS,
+  discovery); `--server-config` is only an advanced override. Upgrades reuse
+  the existing remote config, CA and bearer token.
+- On a first install connect also installs loopback auth-broker/auth-gateway
+  sidecars when no gateway token exists, and the tools broker plus a
+  default-enabled bridge unless `--bridge off` is passed. All tokens are
+  generated locally and written with mode `600`.
 - SSH probes and the password PTY pin `StrictHostKeyChecking=yes`; an unknown
   host key fails with a "run ssh once to verify it" hint and is never
   confirmed by the stdin password. The password fallback is only available
   through the module's `requestPassword` callback; the OMP command does not
   collect passwords (use `ssh-copy-id` or an interactive ssh first).
-- `connect` does **not** install the optional tools broker or fail2ban. A new
-  remote is written with the bridge disabled; it stays stopped until
-  `bridge.url` and a tools token are configured. The result warnings say so.
+- Binaries upload with `rsync -az` (compression, SSH keepalives) under a
+  dedicated per-file timeout: 20 minutes by default, overridable with
+  `uploadTimeoutMs`. Progress is reported per file with size, checksum
+  verification, and the failing file named in upload errors.
+- An installed binary whose sha256 matches the local build is copied on the
+  relay instead of uploaded again, so repeated connects over a slow uplink do
+  not resend the ~100 MB binaries.
+- Generated systemd units allow `AF_NETLINK` in `RestrictAddressFamilies`
+  (getifaddrs() needs it on Linux).
+- `connect` does not install fail2ban. `--bridge on` (default) provisions the
+  tools broker and writes the local bridge URL/token; `--bridge off` leaves
+  the bridge disabled for a manual setup.
+- `--egress monitor` (default) records egress drift without blocking.
+  `--egress pin` probes the relay's public egress IP from the relay itself
+  (reusing the relay gate's `egress.probeUrls` when present, otherwise the
+  documented `chatgpt.com`/`1.1.1.1` cdn-cgi/trace fallback) and generates an
+  enforce + failClosed allow-list. If discovery fails, connect falls back to
+  monitor and says so instead of pretending to enforce.
+- `--dry-run` runs the SSH/443 preflight, egress discovery and
+  certificate/config plan, then stops. It uploads nothing, installs or
+  starts nothing, and writes no local remote state. A first install's
+  temporary 443 listener is skipped and reported; an existing relay listener
+  is checked with a read-only TCP probe.
 - Generated local token/key/certificate files are mode `600`; state
   directories are `700`.
 

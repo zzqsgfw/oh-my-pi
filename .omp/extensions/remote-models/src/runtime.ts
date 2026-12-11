@@ -27,6 +27,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ProviderConfig } from "@oh-my-pi/pi-coding-agent";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
 import { parseBridgeConfig, type BridgeConfig } from "./bridge/config";
 import { BridgeManager, bridgeKey, type SharedBridge } from "./bridge/manager";
 import { sanitizeRelayText } from "./bridge/sanitize";
@@ -46,6 +48,9 @@ import {
 } from "./inventory";
 import { tlsProxies, type TlsProxyHandle, type TlsProxyRegistry } from "./tls-proxy";
 import { DEFAULT_WATCH_DEBOUNCE_MS, RemoteWatcher } from "./watcher";
+
+/** Local custom API id; built-in API names cannot be registered by extensions. */
+export const PI_NATIVE_API = "remote-models-pi-native";
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -179,6 +184,7 @@ export interface RemoteRuntimeOptions {
 	debounceMs?: number;
 	discovery?: ModelDiscovery;
 	geminiDiscovery?: ModelDiscovery;
+	piNativeDiscovery?: ModelDiscovery;
 	proxies?: TlsProxyRegistry;
 	bridgeManager?: BridgeManager;
 	logger?: RuntimeLogger;
@@ -200,7 +206,7 @@ interface TokenState {
 
 interface ProviderSpec {
 	name: string;
-	kind: "openai" | "gemini";
+	kind: "openai" | "gemini" | "pi-native";
 	config: ProviderConfig;
 	fingerprint: string;
 	discovery: boolean;
@@ -295,6 +301,14 @@ function tokenFingerprint(token: TokenState): string {
 	return "none";
 }
 
+function endsWithV1(baseUrl: string): boolean {
+	try {
+		return new URL(baseUrl).pathname.replace(/\/+$/, "").endsWith("/v1");
+	} catch {
+		return false;
+	}
+}
+
 function tokenApiKey(token: TokenState): string | undefined {
 	if (token.source === "env") return token.envName;
 	if (token.source === "file") return token.value;
@@ -356,6 +370,7 @@ export class RemoteRuntime {
 	readonly #bridgeManager: BridgeManager;
 	readonly #discovery: ModelDiscovery;
 	readonly #geminiDiscovery: ModelDiscovery;
+	readonly #piNativeDiscovery: ModelDiscovery;
 	readonly #logger: RuntimeLogger;
 	readonly #readToken: (filePath: string) => Promise<string>;
 	readonly #watchEnabled: boolean;
@@ -392,6 +407,7 @@ export class RemoteRuntime {
 		this.#bridgeManager = options.bridgeManager ?? new BridgeManager();
 		this.#discovery = options.discovery ?? new ModelDiscovery();
 		this.#geminiDiscovery = options.geminiDiscovery ?? new ModelDiscovery({ flavor: "gemini" });
+		this.#piNativeDiscovery = options.piNativeDiscovery ?? new ModelDiscovery({ flavor: "pi-native" });
 		this.#logger = options.logger ?? silentLogger;
 		this.#readToken = options.readTokenFile ?? (filePath => readTokenFile(filePath));
 		this.#watchEnabled = options.watch !== false;
@@ -978,7 +994,13 @@ export class RemoteRuntime {
 		if (openBase !== undefined) {
 			try {
 				const legacy = source === "legacy" ? legacyConfig : undefined;
-				state.provider = this.#buildOpenAI(entry, token, openBase, legacy);
+				// v6 inventory entries use the relay root and the pi-native face.
+				// Older v5 files ended in `/v1`; keep them on the OpenAI face so
+				// they keep working until connect rewrites them.
+				state.provider =
+					legacy === undefined && !endsWithV1(entry.baseUrl)
+						? this.#buildPiNative(entry, token, openBase)
+						: this.#buildOpenAI(entry, token, openBase, legacy);
 			} catch (error) {
 				state.providerError = errorMessage(error);
 			}
@@ -1066,6 +1088,64 @@ export class RemoteRuntime {
 		};
 	}
 
+	#buildPiNative(entry: RemoteEntry, token: TokenState, baseUrl: string): ProviderSpec {
+		const staticModels: [] = [];
+		const cacheKey = `${entry.baseUrl}\n${entry.tokenEnv ?? entry.tokenFile ?? ""}\npi-native`;
+		const fingerprint = fingerprintParts({
+			name: entry.provider,
+			kind: "pi-native",
+			baseUrl,
+			remote: entry.baseUrl,
+			api: PI_NATIVE_API,
+			authHeader: true,
+			token: tokenFingerprint(token),
+			models: staticModels,
+		});
+		const config: ProviderConfig = {
+			baseUrl,
+			apiKey: tokenApiKey(token),
+			api: PI_NATIVE_API,
+			authHeader: true,
+			streamSimple: (model, context, options) => {
+				const optionKey = typeof options?.apiKey === "string" ? options.apiKey : undefined;
+				const key = this.#resolveModelKey(token, optionKey);
+				return streamPiNative(this.#piNativeWireModel(model, baseUrl), context, { ...options, apiKey: key });
+			},
+			fetchDynamicModels: async apiKey => {
+				try {
+					const key = this.#resolveModelKey(token, apiKey);
+					const result = await this.#piNativeDiscovery.fetch({ baseUrl, apiKey: key, cacheKey });
+					return result.models;
+				} catch {
+					return [];
+				}
+			},
+		};
+		if (staticModels.length > 0) config.models = staticModels;
+		return {
+			name: entry.provider,
+			kind: "pi-native",
+			config,
+			fingerprint,
+			discovery: true,
+			cacheKey,
+			baseUrl,
+			staticModels: staticModels.length,
+		};
+	}
+
+	/**
+	 * Core streamPiNative qualifies the model as `${model.provider}/${model.id}`.
+	 * Local ids are already gateway-qualified (`provider/id`); split them for
+	 * the wire so the relay sees exactly the gateway id, not the local alias.
+	 */
+	#piNativeWireModel(model: Model, baseUrl: string): Model {
+		const slash = model.id.indexOf("/");
+		const provider = slash > 0 ? model.id.slice(0, slash) : model.provider;
+		const id = slash > 0 ? model.id.slice(slash + 1) : model.id;
+		return { ...model, provider, id, baseUrl } as Model;
+	}
+
 	#buildGemini(entry: RemoteGeminiEntry, token: TokenState, baseUrl: string): ProviderSpec {
 		const staticModels = entry.models ?? [];
 		const cacheKey = `${entry.baseUrl}\n${entry.tokenEnv ?? entry.tokenFile ?? ""}\ngemini`;
@@ -1117,7 +1197,12 @@ export class RemoteRuntime {
 	}
 
 	#refreshSpec(spec: ProviderSpec, token: TokenState, force: boolean): Promise<unknown> {
-		const discovery = spec.kind === "gemini" ? this.#geminiDiscovery : this.#discovery;
+		const discovery =
+			spec.kind === "gemini"
+				? this.#geminiDiscovery
+				: spec.kind === "pi-native"
+					? this.#piNativeDiscovery
+					: this.#discovery;
 		const tokenValue =
 			token.source === "env" && token.envName !== undefined ? this.#env[token.envName]?.trim() : token.value;
 		return discovery
@@ -1480,7 +1565,12 @@ export class RemoteRuntime {
 
 	#modelsView(spec: ProviderSpec | undefined): RuntimeModelsView {
 		if (spec === undefined) return { discovery: false, static: 0, cached: 0 };
-		const discovery = spec.kind === "gemini" ? this.#geminiDiscovery : this.#discovery;
+		const discovery =
+			spec.kind === "gemini"
+				? this.#geminiDiscovery
+				: spec.kind === "pi-native"
+					? this.#piNativeDiscovery
+					: this.#discovery;
 		return {
 			discovery: spec.discovery,
 			static: spec.staticModels,

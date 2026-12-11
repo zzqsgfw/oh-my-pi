@@ -6,7 +6,7 @@
  * output cap, env filter) on every exec frame. A BridgeManager (./manager.ts)
  * shares one instance and connection across sessions in a process.
  */
-import { randomUUID } from "node:crypto";
+import { X509Certificate, createPrivateKey, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { AuditLog } from "./audit";
 import { bridgeTlsConfigured, type BridgeConfig } from "./config";
@@ -63,6 +63,26 @@ const HELLO_TIMEOUT_MS = 8_000;
 const MAX_FRAME_CHARS = 2 * 1024 * 1024;
 
 /**
+ * Certificate verification failures cannot heal by retrying (wrong CA, an
+ * expired/hostname-mismatched broker certificate), so the first one stops the
+ * reconnect loop. Generic TLS handshake failures (Bun reports a rejected
+ * client certificate or a plaintext listener as EPROTO) are retried once so a
+ * single mid-restart alert is not latched. Transient network failures
+ * (ECONNRESET/ETIMEDOUT/... or no errno at all) never count: their errno wins
+ * over Bun's "TLS handshake failed" wording, and a non-TLS failure resets the
+ * streak.
+ */
+const MAX_GENERIC_TLS_HANDSHAKE_FAILURES = 2;
+
+/**
+ * Bun exposes a failed dial through `onerror` (an ErrorEvent whose `error`
+ * is an Error carrying the OpenSSL/network code) and only then closes with
+ * 1006 and an empty reason. The classified failure is kept until `onclose`
+ * decides whether a retry could ever succeed.
+ */
+type SocketFailure = { kind: "certificate"; code?: string } | { kind: "tls"; code?: string } | { kind: "transient" };
+
+/**
  * One outbound WSS connection to the tool broker. The broker creates jobs;
  * this class enforces the local policy and runs them, streaming base64 output
  * back. It never listens for inbound connections.
@@ -87,6 +107,9 @@ export class RemoteBridge {
 	#reconnectAttempts = 0;
 	#jobsCompleted = 0;
 	#jobsFailed = 0;
+	#tlsHandshakeFailures = 0;
+	#socketFailure: SocketFailure | undefined;
+	#socketOpened = false;
 
 	#reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 	#watchdog: ReturnType<typeof setInterval> | undefined;
@@ -179,6 +202,8 @@ export class RemoteBridge {
 		this.#clearTimers();
 		const ws = this.#ws;
 		this.#ws = undefined;
+		this.#socketFailure = undefined;
+		this.#socketOpened = false;
 		if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
 			try {
 				ws.close(1000, reason);
@@ -237,8 +262,16 @@ export class RemoteBridge {
 		if (this.#stopped || this.#paused) return;
 		const token = this.#resolveToken();
 		if (token === undefined) return;
+		const tlsError = this.#tlsCertificateError();
+		if (tlsError !== undefined) {
+			this.#stopped = true;
+			this.#setError(tlsError);
+			return;
+		}
 
 		this.#state = "connecting";
+		this.#socketFailure = undefined;
+		this.#socketOpened = false;
 		let ws: WebSocket;
 		try {
 			const tls = this.#config.tls;
@@ -274,6 +307,11 @@ export class RemoteBridge {
 
 		ws.onopen = () => {
 			if (this.#ws !== ws) return;
+			// The TLS handshake has completed: any earlier certificate or
+			// protocol failure is no longer part of a current streak.
+			this.#socketOpened = true;
+			this.#socketFailure = undefined;
+			this.#tlsHandshakeFailures = 0;
 			const hello: HelloFrame = {
 				type: "hello",
 				protocol: PROTOCOL_VERSION,
@@ -299,12 +337,29 @@ export class RemoteBridge {
 			}
 			this.#handleFrame(frame, ws);
 		};
-		ws.onerror = () => {
+		ws.onerror = event => {
 			if (this.#ws !== ws) return;
-			this.#lastError = "websocket error (handshake or transport failure)";
+			// After onopen the TLS handshake already succeeded; a later error
+			// is transport-level and must stay reconnectable.
+			const failure: SocketFailure = this.#socketOpened
+				? { kind: "transient" }
+				: classifySocketFailure(event, this.#config.url);
+			this.#socketFailure = failure;
+			this.#lastError = sanitizeRelayText(
+				failure.kind === "certificate"
+					? `TLS certificate verification failed${failure.code ? ` (${failure.code})` : ""}`
+					: failure.kind === "tls"
+						? `TLS handshake failed${failure.code ? ` (${failure.code})` : ""}`
+						: "websocket error (handshake or transport failure)",
+				300,
+			);
 		};
 		ws.onclose = event => {
 			if (this.#ws !== ws) return;
+			const opened = this.#socketOpened;
+			const failure = this.#socketFailure;
+			this.#socketOpened = false;
+			this.#socketFailure = undefined;
 			this.#ws = undefined;
 			this.#clearTimers();
 			this.#killJobs("disconnect");
@@ -316,17 +371,79 @@ export class RemoteBridge {
 				if (this.#state !== "error") this.#state = "stopped";
 				return;
 			}
-			if (event.code === 4426 || event.code === 4401 || event.code === 4403 || event.code === 4409) {
+			if (
+				event.code === 4426 ||
+				event.code === 4401 ||
+				event.code === 4403 ||
+				event.code === 4409 ||
+				event.code === 4429
+			) {
 				this.#stopped = true;
 				const reason =
 					event.code === 4409
 						? "another connection replaced this bridge"
-						: "the broker rejected the bridge permanently";
+						: event.code === 4429
+							? "another bridge is already active on the broker"
+							: "the broker rejected the bridge permanently";
 				this.#setError(`${reason} (code ${event.code})`);
 				return;
 			}
+			// A failure before onopen that Bun identified as TLS/certificate
+			// is a configuration problem, not a transient network fault.
+			// Certificate errors are definitive immediately; generic TLS
+			// handshake errors need a second consecutive attempt so a single
+			// server-restart alert does not stop the bridge for good.
+			if (!opened && failure !== undefined && failure.kind !== "transient") {
+				this.#tlsHandshakeFailures++;
+				const limit = failure.kind === "certificate" ? 1 : MAX_GENERIC_TLS_HANDSHAKE_FAILURES;
+				if (this.#tlsHandshakeFailures >= limit) {
+					this.#stopped = true;
+					this.#setError(describeTlsFailure(failure, this.#tlsHandshakeFailures));
+					return;
+				}
+			} else {
+				this.#tlsHandshakeFailures = 0;
+			}
 			this.#scheduleReconnect();
 		};
+	}
+
+	/**
+	 * A locally unreadable, date-invalid or key-mismatched client certificate
+	 * cannot be fixed by retrying. A file that does not exist yet is left to
+	 * the reconnect loop: a secret or certificate may be provisioned after
+	 * the bridge starts.
+	 */
+	#tlsCertificateError(): string | undefined {
+		const tls = this.#config.tls;
+		const certFile = tls?.certFile;
+		if (certFile === undefined) return undefined;
+		if (!fs.existsSync(certFile)) return undefined;
+		let cert: X509Certificate;
+		try {
+			cert = new X509Certificate(fs.readFileSync(certFile));
+		} catch {
+			return "client certificate is unreadable";
+		}
+		const now = Date.now();
+		const notAfter = Date.parse(cert.validTo);
+		const notBefore = Date.parse(cert.validFrom);
+		if (Number.isFinite(notAfter) && notAfter < now) return "client certificate is expired";
+		if (Number.isFinite(notBefore) && notBefore > now) return "client certificate is not valid yet";
+		const keyFile = tls?.keyFile;
+		if (keyFile !== undefined && fs.existsSync(keyFile)) {
+			try {
+				const key = createPrivateKey(fs.readFileSync(keyFile));
+				// `checkPrivateKey` exists in Bun's node:crypto; skip the
+				// check rather than fail closed if a runtime lacks it.
+				if (typeof cert.checkPrivateKey === "function" && !cert.checkPrivateKey(key)) {
+					return "client certificate does not match tls.keyFile";
+				}
+			} catch {
+				return "client certificate key is unreadable or does not match tls.certFile";
+			}
+		}
+		return undefined;
 	}
 
 	#handleFrame(frame: ReturnType<typeof parseServerFrame>, ws: WebSocket): void {
@@ -351,6 +468,7 @@ export class RemoteBridge {
 				this.#serverName = `${serverName}/${serverVersion}`;
 				this.#heartbeatMs = clamp(frame.heartbeatMs, 1_000, 5 * 60_000);
 				this.#reconnectAttempts = 0;
+				this.#tlsHandshakeFailures = 0;
 				this.#lastError = undefined;
 				this.#startWatchdog();
 				this.#log.info(`[remote-models] bridge online (${this.#serverName})`);
@@ -760,6 +878,118 @@ export class RemoteBridge {
 
 function clamp(value: number, min: number, max: number): number {
 	return Math.max(min, Math.min(max, value));
+}
+
+/** Certificate verification codes (OpenSSL/BoringSSL) that retrying cannot fix. */
+const CERTIFICATE_FAILURE_PREFIX = /^(CERT_|X509_|DEPTH_ZERO_|SELF_SIGNED_|ERR_TLS_CERT_)/;
+const CERTIFICATE_FAILURE_NAMES = new Set([
+	"HOSTNAME_MISMATCH",
+	"UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+	"UNABLE_TO_GET_ISSUER_CERT",
+	"UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+	"UNABLE_TO_DECRYPT_CERT_SIGNATURE",
+	"UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY",
+]);
+const GENERIC_TLS_FAILURE_CODE = /^ERR_(SSL|TLS)_/;
+const TLS_HANDSHAKE_MESSAGE = /TLS handshake failed/i;
+/**
+ * Network errnos that Bun may attach to a failure that happened during the
+ * TLS phase (e.g. a peer resetting mid-handshake still reads "TLS handshake
+ * failed"). They are never evidence of a certificate problem.
+ */
+const TRANSIENT_NETWORK_CODES = new Set([
+	"ECONNREFUSED",
+	"ECONNRESET",
+	"ECONNABORTED",
+	"ETIMEDOUT",
+	"ENOTFOUND",
+	"EAI_AGAIN",
+	"EHOSTUNREACH",
+	"ENETUNREACH",
+	"ENETDOWN",
+	"EPIPE",
+	"EADDRNOTAVAIL",
+	"ESRCH",
+	"ECANCELED",
+	"ERR_TLS_HANDSHAKE_TIMEOUT",
+]);
+
+interface SocketErrorDetail {
+	code?: string;
+	message: string;
+}
+
+/**
+ * Read the failure Bun stores on the WebSocket `error` event. Bun 1.4.x puts
+ * an Error with `.code` (OpenSSL or network errno) in `event.error`; the same
+ * text is exposed as `event.message`. Either may be absent, so both are
+ * optional and a missing detail is treated as transient (keep reconnecting).
+ */
+function socketErrorDetail(event: Event): SocketErrorDetail {
+	const source = event as { error?: unknown; message?: unknown };
+	const messages: string[] = [];
+	let code: string | undefined;
+	const error = source.error;
+	if (typeof error === "object" && error !== null) {
+		const record = error as { code?: unknown; message?: unknown; cause?: unknown };
+		if (typeof record.message === "string") messages.push(record.message);
+		if (typeof record.code === "string" && record.code.length > 0) code = record.code;
+		if (typeof record.cause === "object" && record.cause !== null) {
+			const cause = record.cause as { code?: unknown; message?: unknown };
+			if (code === undefined && typeof cause.code === "string" && cause.code.length > 0) code = cause.code;
+			if (typeof cause.message === "string") messages.push(cause.message);
+		}
+	}
+	if (typeof source.message === "string") messages.push(source.message);
+	return code === undefined ? { message: messages.join(" ") } : { code, message: messages.join(" ") };
+}
+
+/**
+ * Classify a pre-open WebSocket failure conservatively:
+ * - certificate verification codes are permanent;
+ * - TLS alerts / plaintext-on-TLS-port (EPROTO on wss) and explicit "TLS
+ *   handshake failed" text are generic TLS failures (retried once);
+ * - everything else, including unknown errors from another runtime, stays a
+ *   transient network failure.
+ */
+function classifySocketFailure(event: Event, url: string): SocketFailure {
+	const detail = socketErrorDetail(event);
+	if (detail.code !== undefined) {
+		// A network errno wins over the message: Bun labels a mid-handshake
+		// reset "TLS handshake failed", but the fault is still the network.
+		if (TRANSIENT_NETWORK_CODES.has(detail.code)) return { kind: "transient" };
+		if (CERTIFICATE_FAILURE_PREFIX.test(detail.code) || CERTIFICATE_FAILURE_NAMES.has(detail.code)) {
+			return { kind: "certificate", code: detail.code };
+		}
+		if (GENERIC_TLS_FAILURE_CODE.test(detail.code)) return { kind: "tls", code: detail.code };
+		// EPROTO is OpenSSL's protocol error for TLS alerts and for a
+		// plaintext peer on a TLS port. On a plaintext `ws:` bridge the same
+		// errno is not evidence of a certificate problem, so keep it transient.
+		if (detail.code === "EPROTO" && isSecureBridgeUrl(url)) return { kind: "tls", code: detail.code };
+		// An unrecognized code is a transport failure we cannot attribute to
+		// TLS; keep reconnecting rather than latching on a guess.
+		return { kind: "transient" };
+	}
+	// No code at all: only explicit TLS handshake text is used, and even that
+	// needs a second consecutive failure before the bridge stops.
+	if (TLS_HANDSHAKE_MESSAGE.test(detail.message)) return { kind: "tls" };
+	return { kind: "transient" };
+}
+
+function isSecureBridgeUrl(url: string): boolean {
+	try {
+		return new URL(url).protocol === "wss:";
+	} catch {
+		return false;
+	}
+}
+
+function describeTlsFailure(failure: { kind: "certificate" | "tls"; code?: string }, count: number): string {
+	const detail = failure.code === undefined ? "" : ` (${failure.code})`;
+	if (failure.kind === "certificate") {
+		return `TLS certificate verification failed${detail}; reconnect cannot succeed until tls.caFile or the broker certificate is fixed`;
+	}
+	return `TLS handshake failed${detail} ${count} times in a row; reconnect cannot succeed until the client certificate or the broker TLS listener is fixed`;
 }
 
 /** Display-only URL: credentials, query and fragment are dropped. */

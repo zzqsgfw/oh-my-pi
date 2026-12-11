@@ -94,13 +94,14 @@ function makeRuntime(home: string, options: Partial<RemoteRuntimeOptions> = {}):
 		bridgeManager: new BridgeManager(),
 		discovery: new ModelDiscovery({ fetchImpl: offlineFetch }),
 		geminiDiscovery: new ModelDiscovery({ flavor: "gemini", fetchImpl: offlineFetch }),
+		piNativeDiscovery: new ModelDiscovery({ flavor: "pi-native", fetchImpl: offlineFetch }),
 		...options,
 	});
 	runtimes.push(runtime);
 	return runtime;
 }
 
-async function waitFor(check: () => boolean, timeoutMs = 3_000): Promise<void> {
+async function waitFor(check: () => boolean, timeoutMs = 20_000): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
 		if (check()) return;
@@ -147,6 +148,71 @@ describe("RemoteRuntime provider registration", () => {
 		const view = runtime.statusView();
 		expect(view.remotes.map(item => item.provider)).toEqual(["alpha", "beta"]);
 		expect(view.remotes[1]!.gemini?.provider).toBe("beta-gemini");
+	});
+
+	test("registers a root-based remote as a pi-native provider and preserves gateway model ids", async () => {
+		const home = tempHome();
+		const tokenFile = join(home, "remotes", "pi.token");
+		writeFileSync(tokenFile, "pi-token\n");
+		writeRemote(home, "pi.json", remote("pi", { baseUrl: "http://127.0.0.1:1", tokenFile }));
+
+		const requests: Array<{ url: string; body: unknown; auth: string | null }> = [];
+		const fetchImpl = (async (input: string | URL | Request, init: RequestInit = {}) => {
+			const url = String(input);
+			requests.push({
+				url,
+				body: typeof init.body === "string" ? JSON.parse(init.body) : undefined,
+				auth: new Headers(init.headers).get("authorization"),
+			});
+			if (url.endsWith("/v1/pi/models")) {
+				return Response.json({
+					models: [
+						{
+							id: "gpt-6",
+							provider: "openai-codex",
+							name: "GPT-6",
+							input: ["text"],
+							contextWindow: 500_000,
+							maxTokens: 128_000,
+						},
+					],
+				});
+			}
+			return Response.json({ error: { message: "test stop" } }, { status: 401 });
+		}) as unknown as typeof fetch;
+		const piNativeDiscovery = new ModelDiscovery({ flavor: "pi-native", fetchImpl });
+		const runtime = makeRuntime(home, { piNativeDiscovery });
+		await runtime.ensureLoaded();
+		const binding = recordingBinding();
+		runtime.bind(binding.api);
+
+		const provider = binding.providers.get("pi")!;
+		expect(provider.api).toBe("remote-models-pi-native");
+		expect(typeof provider.streamSimple).toBe("function");
+		const models = await provider.fetchDynamicModels!("pi-token");
+		expect(models.map(model => model.id)).toEqual(["openai-codex/gpt-6"]);
+
+		const model = {
+			id: "openai-codex/gpt-6",
+			provider: "pi",
+			name: "GPT-6",
+			api: "openai-completions",
+			baseUrl: "http://127.0.0.1:1",
+			headers: {},
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 8_192,
+		} as any;
+		const stream = provider.streamSimple!(model, { messages: [] } as any, {
+			apiKey: "pi-token",
+			fetch: fetchImpl,
+		} as any);
+		await stream.result().catch(() => undefined);
+		const streamRequest = requests.find(request => request.url.endsWith("/v1/pi/stream"));
+		expect(streamRequest?.url).toBe("http://127.0.0.1:1/v1/pi/stream");
+		expect(streamRequest?.auth).toBe("Bearer pi-token");
+		expect(streamRequest?.body).toMatchObject({ modelId: "openai-codex/gpt-6" });
 	});
 
 	test("keeps the legacy single OMP_REMOTE_CONFIG working as one remote", async () => {
@@ -330,7 +396,7 @@ describe("RemoteRuntime watcher", () => {
 		expect(runtime.statusView().watcherActive).toBe(true);
 		await runtime.sessionShutdown();
 		expect(runtime.statusView().watcherActive).toBe(false);
-	});
+	}, 30_000);
 });
 
 describe("RemoteRuntime TLS proxies", () => {

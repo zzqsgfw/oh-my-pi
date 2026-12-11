@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ProviderConfig } from "@oh-my-pi/pi-coding-agent";
@@ -37,6 +37,7 @@ function fakePi(providers: RegisteredProvider[], capture?: Capture): ExtensionAP
 describe("remote-models extension registration", () => {
 	const dirs: string[] = [];
 	const originalConfig = process.env.OMP_REMOTE_CONFIG;
+	const originalHome = process.env.OMP_REMOTE_HOME;
 	const originalStatus = process.env.OMP_REMOTE_STATUS;
 	const originalGeminiToken = process.env.GEMINI_TEST_TOKEN;
 	const originalFetch = globalThis.fetch;
@@ -44,6 +45,8 @@ describe("remote-models extension registration", () => {
 	afterEach(() => {
 		if (originalConfig === undefined) delete process.env.OMP_REMOTE_CONFIG;
 		else process.env.OMP_REMOTE_CONFIG = originalConfig;
+		if (originalHome === undefined) delete process.env.OMP_REMOTE_HOME;
+		else process.env.OMP_REMOTE_HOME = originalHome;
 		if (originalStatus === undefined) delete process.env.OMP_REMOTE_STATUS;
 		else process.env.OMP_REMOTE_STATUS = originalStatus;
 		if (originalGeminiToken === undefined) delete process.env.GEMINI_TEST_TOKEN;
@@ -58,6 +61,9 @@ describe("remote-models extension registration", () => {
 		const configPath = join(dir, "config.json");
 		writeFileSync(configPath, JSON.stringify(value));
 		process.env.OMP_REMOTE_CONFIG = configPath;
+		const home = join(dir, "remote-home");
+		mkdirSync(home, { recursive: true, mode: 0o700 });
+		process.env.OMP_REMOTE_HOME = home;
 		delete process.env.OMP_REMOTE_STATUS;
 		return configPath;
 	}

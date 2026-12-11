@@ -470,3 +470,55 @@ describe("fetchGeminiModelCatalog", () => {
 		expect(second.map(model => model.id)).toEqual(["gemini-cached"]);
 	});
 });
+
+describe("pi-native discovery", () => {
+	test("builds /v1/pi/models without duplicating /v1", () => {
+		const { piNativeModelsUrlFor } = require("../src/discovery") as typeof import("../src/discovery");
+		expect(piNativeModelsUrlFor("https://relay.example")).toBe("https://relay.example/v1/pi/models");
+		expect(piNativeModelsUrlFor("https://relay.example/v1")).toBe("https://relay.example/v1/pi/models");
+	});
+
+	test("parses gateway specs into provider-qualified models and preserves thinking/api", () => {
+		const { parsePiNativeModelList } = require("../src/discovery") as typeof import("../src/discovery");
+		const models = parsePiNativeModelList({
+			models: [
+				{
+					id: "gpt-6",
+					provider: "openai-codex",
+					name: "GPT-6",
+					input: ["text", "image"],
+					contextWindow: 500_000,
+					maxTokens: 128_000,
+					api: "openai-codex-responses",
+					thinking: { efforts: ["low", "high"] },
+					cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0.2 },
+				},
+				{ id: "gpt-6", provider: "openai-codex" },
+				{ id: "openai-codex/already", provider: "openai-codex" },
+			],
+		});
+		expect(models?.map(model => model.id)).toEqual(["openai-codex/gpt-6", "openai-codex/already"]);
+		expect(models?.[0]).toMatchObject({
+			name: "GPT-6",
+			contextWindow: 500_000,
+			maxTokens: 128_000,
+			thinking: { efforts: ["low", "high"] },
+		});
+		expect(models?.[0]?.input).toEqual(["text", "image"]);
+	});
+
+	test("fetches the pi-native envelope with bearer auth", async () => {
+		const { ModelDiscovery } = require("../src/discovery") as typeof import("../src/discovery");
+		const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+		const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+			calls.push({ url: String(input), headers: (init?.headers ?? {}) as Record<string, string> });
+			return Response.json({ models: [{ id: "gpt-6", provider: "openai-codex" }] });
+		}) as unknown as typeof fetch;
+		const discovery = new ModelDiscovery({ flavor: "pi-native", fetchImpl });
+		const result = await discovery.fetch({ baseUrl: "https://relay.example", apiKey: "edge-token" });
+		expect(result.error).toBeUndefined();
+		expect(result.models.map(model => model.id)).toEqual(["openai-codex/gpt-6"]);
+		expect(calls[0]!.url).toBe("https://relay.example/v1/pi/models");
+		expect(calls[0]!.headers.authorization).toBe("Bearer edge-token");
+	});
+});

@@ -41,8 +41,11 @@
  * output and credentials stay local; no token or certificate value is ever
  * printed.
  */
+import { readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@oh-my-pi/pi-coding-agent";
+import { getOAuthProviders } from "@oh-my-pi/pi-ai";
 import {
 	connectRemote,
 	type ConnectCallbacks,
@@ -76,11 +79,13 @@ export interface RemoteModelsExtensionOptions {
 }
 
 const USAGE =
-	"Usage: /remote-models [status [remote] | discovery [remote] | connect <ssh-alias|user@host|https://host> [--provider <name>] | login [remote] [provider] | remove <remote> | bridge [status|pause|resume] [remote]]";
+	"Usage: /remote-models [status [remote] | discovery [remote] | connect <ssh-alias|user@host|https://host> [--provider <name>] [--public-host <host>] | login [remote] [provider] | remove <remote> | bridge [status|pause|resume] [remote]]";
 const CONNECT_USAGE =
-	"Usage: /remote-models connect <ssh-alias|user@host|https://host> [--provider <name>]\n" +
+	"Usage: /remote-models connect <ssh-alias|user@host|https://host> [--provider <name>] [--public-host <host>] [--egress pin|monitor] [--dry-run]\n" +
 	"  attach over https also needs: --token-file <path> --ca <path> --cert <path> --key <path>\n" +
-	"  first install also needs: --server-config <path> [--force-provider]";
+	"  first install generates its config; advanced override: --server-config <path> [--service-user <user>] [--force-provider]\n" +
+	"  --egress pin generates an enforce/failClosed egress gate from the relay's observed public IP (falls back to monitor with a warning); default is monitor\n" +
+	"  --dry-run runs the SSH/443/config preflight and reports the plan without uploading, installing, or writing local state";
 const LOGIN_USAGE =
 	"Usage: /remote-models login [remote] [provider]\n" +
 	"  provider defaults to the remote's provider namespace; pass the relay's auth-broker provider id when they differ";
@@ -134,17 +139,26 @@ interface ParsedConnectArgs {
 	tokenFile?: string;
 	certFiles: ConnectCertFiles;
 	serverConfigFile?: string;
+	serviceUser?: string;
+	publicHost?: string;
+	bridge?: "on" | "off";
+	egress?: "pin" | "monitor";
+	dryRun: boolean;
 	error?: string;
 }
 
 /** Parse `connect <target> [--provider <name>] [attach/install flags]`. */
 function parseConnectArgs(tokens: readonly string[]): ParsedConnectArgs {
-	const parsed: ParsedConnectArgs = { forceProvider: false, certFiles: {} };
+	const parsed: ParsedConnectArgs = { forceProvider: false, certFiles: {}, dryRun: false };
 	const certFiles: ConnectCertFiles = {};
 	for (let index = 0; index < tokens.length; index++) {
 		const token = tokens[index]!;
 		if (token === "--force-provider") {
 			parsed.forceProvider = true;
+			continue;
+		}
+		if (token === "--dry-run") {
+			parsed.dryRun = true;
 			continue;
 		}
 		if (!token.startsWith("--") || token === "--") {
@@ -193,6 +207,29 @@ function parseConnectArgs(tokens: readonly string[]): ParsedConnectArgs {
 			case "--server-config":
 				parsed.serverConfigFile = value;
 				break;
+			case "--service-user":
+				parsed.serviceUser = value;
+				break;
+			case "--public-host":
+				parsed.publicHost = value;
+				break;
+			case "--bridge":
+				if (value !== "on" && value !== "off") {
+					parsed.error = "--bridge must be on or off";
+					return parsed;
+				}
+				parsed.bridge = value;
+				break;
+			case "--egress":
+				if (value !== "pin" && value !== "monitor") {
+					parsed.error = "--egress must be pin or monitor";
+					return parsed;
+				}
+				parsed.egress = value;
+				break;
+			case "--dry-run":
+				parsed.error = "--dry-run does not take a value";
+				return parsed;
 			default:
 				parsed.error = `unknown option ${flag}`;
 				return parsed;
@@ -291,6 +328,24 @@ export default async function remoteModelsExtension(
 		}
 	};
 
+	/** Append a connect stage to the transcript without feeding it to the model. */
+	const logConnectEvent = (ctx: ExtensionCommandContext, event: ConnectProgress): void => {
+		try {
+			pi.sendMessage(
+				{
+					customType: "remote-models-connect-progress",
+					content: `connect [${event.stage}] ${event.status}${event.message.length > 0 ? `: ${event.message}` : ""}`,
+					display: true,
+					attribution: "user",
+					excludeFromContext: true,
+				},
+				{ triggerTurn: false },
+			);
+		} catch {
+			// Headless/UI-less hosts may not expose a message queue.
+		}
+	};
+
 	const reportStatus = async (ctx: ExtensionCommandContext, filter: string | undefined, force: boolean) => {
 		await runtime.ensureLoaded();
 		// Status refreshes the model rosters (cache-respecting); `discovery`
@@ -320,11 +375,22 @@ export default async function remoteModelsExtension(
 		await runtime.ensureLoaded();
 
 		const stages: ConnectProgress[] = [];
+		let currentStage: ConnectProgress["stage"] = "ssh";
+		const startedAt = Date.now();
 		const onProgress = (event: ConnectProgress): void => {
 			stages.push(event);
+			currentStage = event.stage;
 			const detail = event.message.length > 0 ? ` — ${event.message}` : "";
 			progress(ctx, "connect", `${event.stage}: ${event.status}${detail}`);
+			logConnectEvent(ctx, event);
 		};
+		const heartbeat = setInterval(() => {
+			const seconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+			progress(ctx, "connect", `${currentStage} still running (${seconds}s)`);
+			if (seconds > 0 && seconds % 10 === 0) {
+				logConnectEvent(ctx, { stage: currentStage, status: "start", message: `still running (${seconds}s)` });
+			}
+		}, 1000);
 
 		const connectOptions: ConnectOptions = {
 			target: parsed.target,
@@ -334,6 +400,11 @@ export default async function remoteModelsExtension(
 			...(parsed.tokenFile === undefined ? {} : { tokenFile: parsed.tokenFile }),
 			...(Object.keys(parsed.certFiles).length === 0 ? {} : { certFiles: parsed.certFiles }),
 			...(parsed.serverConfigFile === undefined ? {} : { serverConfigFile: parsed.serverConfigFile }),
+			...(parsed.serviceUser === undefined ? {} : { serviceUser: parsed.serviceUser }),
+			...(parsed.publicHost === undefined ? {} : { publicHost: parsed.publicHost }),
+			...(parsed.bridge === undefined ? {} : { installTools: parsed.bridge === "on" }),
+			...(parsed.egress === undefined ? {} : { egress: parsed.egress }),
+			...(parsed.dryRun ? { dryRun: true } : {}),
 		};
 
 		let result: ConnectResult;
@@ -343,12 +414,14 @@ export default async function remoteModelsExtension(
 			// or the user's own ssh client handles the prompt outside OMP.
 			result = await connect(connectOptions, { onProgress });
 		} catch (error) {
+			clearInterval(heartbeat);
 			clearProgress(ctx);
 			const message = errorMessage(error);
 			pi.logger.error(`[remote-models] connect failed: ${message}`);
 			report(ctx, `remote-models connect: FAILED\n  ${message}`, "error");
 			return;
 		}
+		clearInterval(heartbeat);
 		clearProgress(ctx);
 		// The module returns the authoritative history even when the callback
 		// was never invoked for the failing stage.
@@ -366,6 +439,19 @@ export default async function remoteModelsExtension(
 			pi.logger.error(`[remote-models] connect failed: ${result.error ?? "unknown error"}`);
 			// Nothing was written and nothing is applied on this path.
 			report(ctx, lines.join("\n"), "error");
+			return;
+		}
+
+		if (result.dryRun === true) {
+			const lines = [`remote-models connect: DRY RUN (${result.mode}) - no changes made`];
+			lines.push(`  remote: ${result.remoteId} (provider ${result.provider})`);
+			if (result.baseUrl.length > 0) lines.push(`  endpoint: ${result.baseUrl}`);
+			for (const item of result.plan ?? []) lines.push(`  ${item}`);
+			const stageSummary = summarizeStages(history);
+			if (stageSummary.length > 0) lines.push(`  stages: ${stageSummary}`);
+			for (const warning of result.warnings) lines.push(`  warning: ${warning}`);
+			// No inventory was written and nothing is applied in a dry run.
+			report(ctx, lines.join("\n"), result.warnings.length === 0 ? "info" : "warning");
 			return;
 		}
 
@@ -607,9 +693,181 @@ export default async function remoteModelsExtension(
 		report(ctx, `remote-models remove: ${result.error}`, "warning");
 	};
 
+	/**
+	 * Slash-command argument completion. Without this hook OMP falls back to
+	 * filesystem completion after the command word, which is why `/remote-models c`
+	 * showed unrelated file names instead of subcommands.
+	 */
+	/**
+	 * SSH host aliases from ~/.ssh/config. The completion hook is synchronous,
+	 * so this is a small cached reader; OMP's native ssh-config capability uses
+	 * the same file but exposes an async loader.
+	 */
+	let sshHostCache: { mtimeMs: number; hosts: Array<{ value: string; label: string; description: string }> } | undefined;
+	const sshHostCompletions = (prefix: string) => {
+		const configPath = path.join(homedir(), ".ssh", "config");
+		try {
+			const mtimeMs = statSync(configPath).mtimeMs;
+			if (sshHostCache?.mtimeMs !== mtimeMs) {
+				const hosts: Array<{ value: string; label: string; description: string }> = [];
+				let blockHosts: string[] = [];
+				let hostName: string | undefined;
+				let user: string | undefined;
+				let port: string | undefined;
+				const flush = (): void => {
+					for (const name of blockHosts) {
+						const target = [user, hostName].filter(Boolean).join("@");
+						hosts.push({
+							value: name,
+							label: name,
+							description: target.length > 0 ? `${target}${port === undefined ? "" : `:${port}`}` : "SSH config host",
+						});
+					}
+					blockHosts = [];
+					hostName = undefined;
+					user = undefined;
+					port = undefined;
+				};
+				for (const line of readFileSync(configPath, "utf8").split(/\r?\n/)) {
+					const match = /^\s*([A-Za-z]+)\s*=?\s*(.*)$/.exec(line);
+					if (!match) continue;
+					const key = match[1]!.toLowerCase();
+					const value = match[2]!.trim();
+					if (key === "host") {
+						flush();
+						blockHosts = value.split(/\s+/).filter(name => name.length > 0 && !name.startsWith("!") && !/[*?[]/.test(name));
+					} else if (blockHosts.length > 0 && key === "hostname") hostName = value;
+					else if (blockHosts.length > 0 && key === "user") user = value;
+					else if (blockHosts.length > 0 && key === "port") port = value;
+				}
+				flush();
+				const seen = new Set<string>();
+				sshHostCache = { mtimeMs, hosts: hosts.filter(host => (seen.has(host.value) ? false : (seen.add(host.value), true))) };
+			}
+		} catch {
+			return [];
+		}
+		const head = prefix.toLowerCase();
+		return (sshHostCache?.hosts ?? []).filter(host => host.value.toLowerCase().startsWith(head));
+	};
+
+	const remoteModelsCompletions = (prefix: string) => {
+		const tokens = prefix.trim().split(/\s+/).filter(Boolean);
+		const first = (tokens[0] ?? "").toLowerCase();
+		const endsWithSpace = /\s$/.test(prefix);
+		const subcommands = [
+			{ value: "status ", label: "status", description: "Show remote connection, models, bridge and warnings" },
+			{ value: "discovery ", label: "discovery", description: "Force a model catalog refresh" },
+			{ value: "connect ", label: "connect", description: "Attach or install a relay: ssh-alias, user@host, or https://host" },
+			{ value: "login ", label: "login", description: "Run auth-broker login on the selected relay" },
+			{ value: "remove ", label: "remove", description: "Remove a locally configured remote" },
+			{ value: "bridge ", label: "bridge", description: "Inspect or pause/resume the tool bridge" },
+		];
+		// The TUI applies an argument completion by replacing the whole argument
+		// prefix, not just the token under the cursor. Values must therefore
+		// include the subcommand (`connect host-uk `), otherwise accepting a host
+		// turns `/remote-models connect ` into `/remote-models host-uk`.
+		if (tokens.length <= 1 && !endsWithSpace) {
+			return subcommands.filter(item => item.label.startsWith(first));
+		}
+		if (first === "connect" && !tokens.slice(1).some(token => token.startsWith("--"))) {
+			const targetPrefix = tokens.length === 1 ? "" : (tokens[1] ?? "");
+			if (tokens.length > 2 || (tokens.length === 2 && endsWithSpace)) return null;
+			return sshHostCompletions(targetPrefix).map(host => ({
+				value: `connect ${host.value} `,
+				label: host.label,
+				description: host.description,
+			}));
+		}
+		if (first === "bridge" && tokens.length <= 2) {
+			const head = endsWithSpace ? "" : (tokens[1] ?? "").toLowerCase();
+			return [
+				{ value: "bridge status ", label: "status", description: "Bridge state, policy and pause status" },
+				{ value: "bridge pause ", label: "pause", description: "Stop bridge execution until resumed" },
+				{ value: "bridge resume ", label: "resume", description: "Resume a paused bridge" },
+			].filter(item => item.label.startsWith(head));
+		}
+		if ((first === "status" || first === "discovery" || first === "remove") && tokens.length <= 2) {
+			const head = endsWithSpace ? "" : (tokens[1] ?? "").toLowerCase();
+			try {
+				return runtime
+					.statusView()
+					.remotes.filter(remote => remote.id.toLowerCase().startsWith(head))
+					.map(remote => ({ value: `${first} ${remote.id} `, label: remote.id, description: remote.provider }));
+			} catch {
+				return [];
+			}
+		}
+		if (first === "login" && tokens.length <= 3) {
+			// login [remote] [provider]. The credential target is an auth-broker
+			// provider, not a model id. With a single relay the handler also
+			// accepts the provider-first form, so surface providers directly at
+			// the first argument too.
+			let remotes: Array<{ id: string; provider: string }> = [];
+			try {
+				remotes = runtime.statusView().remotes.map(remote => ({ id: remote.id, provider: remote.provider }));
+			} catch {
+				remotes = [];
+			}
+			const providers = (() => {
+				try {
+					return getOAuthProviders()
+						.filter(provider => provider.available)
+						.map(provider => ({ id: provider.id, name: provider.name }));
+				} catch {
+					return [];
+				}
+			})();
+			const providerItems = (head: string, remoteId?: string) =>
+				providers
+					.filter(provider => provider.id.toLowerCase().startsWith(head) || provider.name.toLowerCase().startsWith(head))
+					.map(provider => ({
+						value: remoteId === undefined ? `login ${provider.id} ` : `login ${remoteId} ${provider.id} `,
+						label: provider.id,
+						description: provider.name,
+					}));
+			const remoteHead = endsWithSpace ? "" : (tokens[1] ?? "").toLowerCase();
+			if (tokens.length === 1) {
+				const remoteItems = remotes
+					.filter(remote => remote.id.toLowerCase().startsWith(remoteHead))
+					.map(remote => ({ value: `login ${remote.id} `, label: remote.id, description: `relay (provider ${remote.provider})` }));
+				// Provider-first is unambiguous only with one relay.
+				if (remotes.length !== 1) return remoteItems;
+				const remote = remotes[0]!;
+				return [
+					...remoteItems,
+					...providerItems(remoteHead).map(item => ({
+						...item,
+						description: `${item.description} via ${remote.id}`,
+					})),
+				];
+			}
+			if (tokens.length === 2 && !endsWithSpace) {
+				const remoteItems = remotes
+					.filter(remote => remote.id.toLowerCase().startsWith(remoteHead))
+					.map(remote => ({ value: `login ${remote.id} `, label: remote.id, description: `relay (provider ${remote.provider})` }));
+				if (remotes.length !== 1) return remoteItems;
+				const remote = remotes[0]!;
+				return [
+					...remoteItems,
+					...providerItems(remoteHead).map(item => ({
+						...item,
+						description: `${item.description} via ${remote.id}`,
+					})),
+				];
+			}
+			const remoteId = tokens[1];
+			if (remoteId === undefined) return null;
+			const providerHead = tokens.length === 3 && !endsWithSpace ? (tokens[2] ?? "").toLowerCase() : "";
+			return providerItems(providerHead, remoteId);
+		}
+		return null;
+	};
+
 	pi.registerCommand("remote-models", {
 		description:
 			"remote-models gateway: connect, login, multi-remote status, discovery, remove, tool bridge pause/resume",
+		getArgumentCompletions: remoteModelsCompletions,
 		handler: async (args, ctx) => {
 			const parts = args.trim().split(/\s+/).filter(Boolean);
 			const sub = parts[0]?.toLowerCase() || "status";
