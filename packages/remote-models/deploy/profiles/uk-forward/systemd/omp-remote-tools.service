@@ -1,0 +1,40 @@
+# Template for the optional reverse tool bridge (tools.enabled: false by default).
+# Install as /etc/systemd/system/omp-remote-tools.service only when provisioned.
+# The broker binds loopback only; in the public profile the omp-remote edge
+# terminates 443/mTLS at /v1/tools/bridge and dials this broker with its own
+# bridge token. Devices never connect to the broker directly.
+# Fill in <placeholders>; keep the tools env file mode 600. The same secret
+# hygiene as omp-remote.service applies: job output and argv must never end up
+# in core dumps, swap, journals or world-readable files.
+[Unit]
+Description=OMP remote-models tool broker (reverse tool bridge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<omp-user>
+Group=<omp-user>
+Environment=HOME=<service-home>
+EnvironmentFile=/etc/omp-remote/tools.env
+ExecStart=<omp-remote-tools-binary>
+Restart=always
+RestartSec=3
+
+LimitCORE=0
+MemorySwapMax=0
+PrivateTmp=true
+UMask=0077
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+UnsetEnvironment=PI_REQ_DEBUG
+
+[Install]
+WantedBy=multi-user.target

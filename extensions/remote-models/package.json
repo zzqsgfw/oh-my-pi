@@ -1,0 +1,11 @@
+{
+	"name": "omp-remote-models",
+	"version": "0.1.0",
+	"private": true,
+	"description": "OMP client for the remote-models gateway: provider, model discovery, TLS CA proxy and optional tool bridge",
+	"omp": {
+		"extensions": [
+			"./index.ts"
+		]
+	}
+}

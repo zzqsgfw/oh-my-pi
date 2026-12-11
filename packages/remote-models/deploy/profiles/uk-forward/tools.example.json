@@ -1,0 +1,11 @@
+{
+	"bind": "127.0.0.1:<broker-port>",
+	"tokenEnv": "OMP_REMOTE_TOOLS_BRIDGE_TOKEN",
+	"execTokenEnv": "OMP_REMOTE_TOOLS_EXEC_TOKEN",
+	"heartbeatMs": 20000,
+	"helloTimeoutMs": 5000,
+	"jobTimeoutMs": 30000,
+	"maxOutputBytes": 262144,
+	"maxConcurrentJobs": 4,
+	"maxBodyBytes": 65536
+}

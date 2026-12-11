@@ -1,0 +1,43 @@
+# Template. Install as /etc/systemd/system/omp-remote.service on the server,
+# fill in <placeholders>, then `systemctl daemon-reload && systemctl enable --now omp-remote`.
+# The process listens on 443 with mTLS; keep remote.env (tokens) mode 600 and
+# the TLS material root/service-readable only.
+[Unit]
+Description=OMP remote-models server (uk-forward, mTLS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<omp-user>
+Group=<omp-user>
+Environment=HOME=<service-home>
+EnvironmentFile=/etc/omp-remote/remote.env
+# Config selection: --config wins; OMP_REMOTE_CONFIG is the fallback.
+Environment=OMP_REMOTE_CONFIG=/etc/omp-remote/config.yaml
+ExecStart=<omp-remote-binary> serve --config /etc/omp-remote/config.yaml
+Restart=always
+RestartSec=3
+
+# Secret hygiene: no core dumps (they can carry plaintext from memory), no
+# swap to disk, private tmp, and owner-only files by default.
+LimitCORE=0
+MemorySwapMax=0
+PrivateTmp=true
+UMask=0077
+
+# Privilege and filesystem hardening. The service only reads its config,
+# token env and TLS files; it does not need to write anywhere.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# Request/response debug dumps include headers and bodies; keep them off.
+UnsetEnvironment=PI_REQ_DEBUG
+
+[Install]
+WantedBy=multi-user.target

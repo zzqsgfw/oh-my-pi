@@ -1,0 +1,104 @@
+# uk-forward profile — sanitized mTLS template.
+#
+# Public HTTPS listener with mutual TLS + per-device bearer tokens in front of
+# a credential-forwarding gateway. Copy this file to the server (convention:
+# /etc/omp-remote/config.yaml, mode 600) and fill every <placeholder>. The
+# filled copy, the certificates and the env file stay outside git.
+#
+# Security stack: standard OpenAI-compatible gateway + mTLS (server and client
+# certificates) + bearer + model/route allow-lists + per-client rate limits.
+# No custom protocol, no hidden routes: only /v1/models and
+# /v1/chat/completions are served.
+
+version: 1
+
+server:
+  # Public listener. Non-loopback REQUIRES server TLS and mTLS+bearer auth.
+  listen: "0.0.0.0:443"
+  tls:
+    certPath: "<server-cert-path>"           # server certificate chain
+    keyPath: "<server-key-path>"             # server private key (mode 600)
+    clientCaPath: "<client-ca-bundle-path>"  # public client CA bundle; no CA key
+    requireClientCert: true                  # reject handshake without a valid client cert
+  auth:
+    # Both factors are mandatory: verified client certificate AND bearer token.
+    mode: mtls+bearer
+    clients:
+      # One entry per device, with its own bearer token and model allow-list.
+      # Conventional: id matches the device certificate CN.
+      - id: "<device-id-a>"
+        tokenEnv: OMP_REMOTE_CLIENT_TOKEN_A
+        allowModels:
+          - "<model-prefix>/<model-id>"
+      - id: "<device-id-b>"
+        tokenEnv: OMP_REMOTE_CLIENT_TOKEN_B
+        allowModels:
+          - "<model-prefix>/<model-id>"
+  # Route allow-list (fixed by the server, not configurable): only
+  # /v1/models and /v1/chat/completions are routed. Everything else answers
+  # 404 after authentication.
+  limits:
+    maxBodyBytes: 33554432
+    maxConcurrentStreams: 8
+    requestsPerMinute: 120
+    upstreamTimeoutMs: 600000
+
+upstreams:
+  - id: "<upstream-id>"
+    type: forward
+    # Credential-forwarding gateway. If it runs on the same host, point this
+    # at its loopback listener (`http://localhost:<gateway-port>/v1`); never
+    # expose the gateway itself.
+    baseUrl: "https://<gateway-host>:<gateway-port>/v1"
+    # The forward adapter can only call the routes the server exposes; it has
+    # no arbitrary upstream path passthrough.
+    auth:
+      type: bearer
+      tokenEnv: OMP_REMOTE_UPSTREAM_TOKEN
+    models:
+      source: static
+      # Exposed id = prefix + upstream-native id.
+      prefix: "<model-prefix>/"
+      entries:
+        - id: "<model-id>"
+          name: "<display-name>"
+          input: [text]
+          contextWindow: <context-window>
+          maxTokens: <max-output-tokens>
+    health:
+      path: /healthz
+      intervalMs: 30000
+      timeoutMs: 5000
+    egress:
+      policy: enforce
+      failClosed: true
+      # ip-echo / trace endpoints used to learn the current egress IP.
+      probeUrls:
+        - "https://<ip-echo-host>/"
+      # Exact IPs, CIDRs, or ASNs (`AS<number>`). Fill on the server only.
+      allowed:
+        - "<egress-ip-or-cidr-or-asn>"
+      intervalMs: 10000
+      freshnessMs: 15000
+
+tools:
+  # Reverse tool bridge; disabled by default and never part of the model path.
+  # When enabled, the edge exposes exactly one WebSocket route on this same
+  # 443/mTLS listener, authenticates the device with an independent tools
+  # token, and proxies frames to the loopback tool-broker (the broker never
+  # listens publicly). Client certificates/tokens are never forwarded.
+  #
+  # Enabling requires every field below. Edge tools tokens are per device and
+  # are a different namespace from server.auth.clients: a model token cannot
+  # open this route, and a tools token cannot call /v1/* or /v1beta/*.
+  enabled: false
+  # path: /v1/tools/bridge
+  # upstreamUrl: "ws://127.0.0.1:<broker-port>/v1/tools/bridge"
+  # clients:
+  #   - id: "<device-id-a>"
+  #     tokenEnv: OMP_REMOTE_TOOLS_CLIENT_TOKEN_A
+  #   - id: "<device-id-b>"
+  #     tokenEnv: OMP_REMOTE_TOOLS_CLIENT_TOKEN_B
+  # Broker bridge token injected by the edge; distinct from every edge token
+  # and from the broker's exec token.
+  # upstreamTokenEnv: OMP_REMOTE_TOOLS_BRIDGE_TOKEN

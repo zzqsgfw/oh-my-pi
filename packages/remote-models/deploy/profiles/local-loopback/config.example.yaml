@@ -1,0 +1,50 @@
+# local-loopback profile — development / tunnel only.
+#
+# Loopback listener, no TLS, auth.mode none. Never expose this profile beyond
+# 127.0.0.1: for remote access use an SSH tunnel (ssh -L) or the uk-forward /
+# volc-serve profiles. This file never carries mTLS; public exposure with
+# mTLS + per-device bearer is the uk-forward profile. This file is valid as-is and is meant for benchmarking
+# against a local engine and for integration tests with a fake upstream.
+
+version: 1
+
+server:
+  listen: "127.0.0.1:8787"
+  auth:
+    mode: none
+  limits:
+    maxBodyBytes: 33554432
+    maxConcurrentStreams: 8
+    requestsPerMinute: 120
+    upstreamTimeoutMs: 600000
+
+upstreams:
+  # Local inference engine, e.g. vLLM / llama.cpp OpenAI server on 8000.
+  - id: local-engine
+    type: serve
+    baseUrl: "http://127.0.0.1:8000/v1"
+    auth:
+      type: none
+    models:
+      source: discover
+      prefix: "local/"
+    health:
+      path: /health
+      intervalMs: 30000
+      timeoutMs: 5000
+
+  # Forward variant: enable when testing against a local credential-forwarding
+  # gateway (or a fake upstream that mimics it). Uncomment and set the port.
+  # - id: local-forward
+  #   type: forward
+  #   baseUrl: "http://127.0.0.1:8788/v1"
+  #   auth:
+  #     type: none
+  #   models:
+  #     source: static
+  #     prefix: "forward/"
+  #     entries:
+  #       - id: mock-model
+
+tools:
+  enabled: false

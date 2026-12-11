@@ -1,0 +1,14 @@
+# fail2ban jail template. Install as /etc/fail2ban/jail.d/omp-remote.local.
+# Real ignore lists stay on the server and out of git.
+[omp-remote]
+enabled = true
+filter = omp-remote
+# The service logs to the journal; requires fail2ban's systemd backend.
+backend = systemd
+journalmatch = _SYSTEMD_UNIT=omp-remote.service
+port = https
+maxretry = 10
+findtime = 10m
+bantime = 1h
+# Admin/management addresses only; fill on the server.
+ignoreip = 127.0.0.1/8 ::1 <admin-ip-or-cidr>

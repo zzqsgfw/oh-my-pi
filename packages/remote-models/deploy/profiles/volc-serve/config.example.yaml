@@ -1,0 +1,69 @@
+# volc-serve profile — loopback / private-network only.
+#
+# One OpenAI-compatible face in front of an existing inference endpoint
+# (vLLM / LiteLLM / llama.cpp). This profile deliberately has NO public
+# listener and NO public mTLS: bind loopback and reach it through an SSH
+# tunnel or a private overlay. The public mTLS profile is uk-forward only.
+#
+# Template only: fill every <placeholder> on the server and keep the real file
+# outside git (convention: /etc/omp-remote/config.yaml, mode 600).
+
+version: 1
+
+server:
+  # Loopback listener. Do not change this to 0.0.0.0 for public exposure.
+  listen: "127.0.0.1:<listen-port>"
+  auth:
+    # Loopback-only: callers come through the tunnel; no bearer is exposed.
+    mode: none
+  limits:
+    maxBodyBytes: 33554432
+    maxConcurrentStreams: 8
+    requestsPerMinute: 120
+    upstreamTimeoutMs: 600000
+
+upstreams:
+  - id: "<upstream-id>"
+    type: serve
+    # Existing vLLM / LiteLLM endpoint. A co-located engine can use loopback,
+    # e.g. "http://localhost:<engine-port>/v1". Keep this endpoint on the
+    # private network; never expose the engine port itself.
+    baseUrl: "https://<serve-host>:<serve-port>/v1"
+    auth:
+      type: bearer
+      tokenEnv: OMP_SERVE_UPSTREAM_TOKEN
+    models:
+      # Static catalog: /v1/models is exactly this list; no discovery call.
+      source: static
+      prefix: "<model-prefix>/"
+      entries:
+        # Example 1: 256K-context model.
+        - id: "<model-id-a>"
+          name: "<display-name-a>"
+          ownedBy: "<owner>"
+          input: [text]
+          contextWindow: 262144
+          maxTokens: 32768
+        # Example 2: 1M-context model with 256K max output.
+        - id: "<model-id-b>"
+          name: "<display-name-b>"
+          ownedBy: "<owner>"
+          input: [text, image]
+          contextWindow: 1000000
+          maxTokens: 262144
+    health:
+      # Typical vLLM/SGLang style liveness endpoint; adjust to the engine.
+      path: /health/liveliness
+      intervalMs: 30000
+      timeoutMs: 5000
+    egress:
+      # `serve` defaults to observe-only; it is not tied to account risk rules.
+      policy: monitor
+      failClosed: false
+      probeUrls: []
+      allowed: []
+      intervalMs: 10000
+      freshnessMs: 15000
+
+tools:
+  enabled: false
