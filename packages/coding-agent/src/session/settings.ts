@@ -266,7 +266,7 @@ export const cfgAuthMaxInFlightPerCredential = register({
 	type: "number",
 	default: 0,
 	validate: value => {
-		if (value === 0) return;
+		if (value === undefined || value === null || value === 0) return;
 		if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
 			throw new Error("auth.maxInFlightPerCredential must be 0 (unlimited) or a positive integer");
 		}

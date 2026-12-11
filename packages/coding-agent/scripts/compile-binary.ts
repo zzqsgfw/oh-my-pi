@@ -40,6 +40,17 @@ export interface CodingAgentCompileOptions {
 	readonly skipBuiltinCodesign?: boolean;
 }
 
+/**
+ * Directory holding the addon this build embeds. Module resolution — not the
+ * checkout layout — decides where `@oh-my-pi/pi-natives` lives (local build
+ * trees symlink `node_modules` at a main checkout), and Bun matches `files`
+ * override keys against the symlink-resolved module paths. Resolving here the
+ * same way keeps the embedded manifest from being silently ignored.
+ */
+function resolveNativeDir(entrypoint: string): string {
+	return path.dirname(Bun.resolveSync("@oh-my-pi/pi-natives", entrypoint));
+}
+
 /** omp's Windows executable identity, stamped over Bun's. */
 const OMP_WINDOWS_BRANDING: WindowsBranding = {
 	name: APP_NAME,
@@ -67,7 +78,9 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			root: options.repoRoot,
 			external: [...COMPILED_EXTERNAL_DEPENDENCIES],
 			files: {
-				...(options.native ? await embeddedAddonFiles(options.native) : {}),
+				...(options.native
+					? await embeddedAddonFiles({ ...options.native, nativeDir: resolveNativeDir(options.entrypoint) })
+					: {}),
 				...(await embeddedRelayExtensionFiles()),
 			},
 			define: {
