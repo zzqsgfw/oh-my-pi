@@ -147,6 +147,10 @@ export async function startTlsProxy(options: TlsProxyOptions): Promise<TlsProxyH
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
+		// Model streams can legitimately stay silent while the provider thinks;
+		// Bun's 10s default would close the SSE response and surface as
+		// ECONNRESET to OMP. The upstream gateway/edge own the real timeouts.
+		idleTimeout: 0,
 		async fetch(request) {
 			requests++;
 			try {

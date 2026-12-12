@@ -125,6 +125,9 @@ describeTls("TLS CA proxy", () => {
 		upstream = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
+			// The real relay sets an edge idleTimeout; keep the test upstream from
+			// closing the delayed stream before the proxy under test can.
+			idleTimeout: 0,
 			tls: { cert: Bun.file(certs.cert), key: Bun.file(certs.key) },
 			async fetch(request) {
 				const url = new URL(request.url);
@@ -157,6 +160,21 @@ describeTls("TLS CA proxy", () => {
 									controller.enqueue(encoder.encode("second"));
 									controller.close();
 								}, 10);
+							},
+						}),
+					);
+				}
+				if (url.pathname === "/v1/slow-stream") {
+					// Longer than Bun.serve's 10s default idleTimeout: reasoning models
+					// can stay silent between visible SSE events.
+					return new Response(
+						new ReadableStream({
+							start(controller) {
+								controller.enqueue(encoder.encode("first,"));
+								setTimeout(() => {
+									controller.enqueue(encoder.encode("second"));
+									controller.close();
+								}, 12_000);
 							},
 						}),
 					);
@@ -204,6 +222,18 @@ describeTls("TLS CA proxy", () => {
 		const response = await fetch(`${handle!.baseUrl}/stream`);
 		expect(await response.text()).toBe("first,second");
 	});
+
+	test(
+		"keeps a silent reasoning gap alive past Bun's 10s idle default",
+		async () => {
+			const started = Date.now();
+			const response = await fetch(`${handle!.baseUrl}/slow-stream`, { timeout: false });
+			expect(response.status).toBe(200);
+			expect(await response.text()).toBe("first,second");
+			expect(Date.now() - started).toBeGreaterThan(11_000);
+		},
+		20_000,
+	);
 
 	test("delivers a decoded body without stale encoding headers", async () => {
 		const response = await fetch(`${handle!.baseUrl}/gzip`);
