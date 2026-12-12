@@ -2,7 +2,7 @@ import { sanitizeRelayText } from "./sanitize";
 
 /**
  * Local end of the tool-broker protocol, version 1.
- * Mirrors packages/remote-models/src/tools-broker/protocol.ts; keep both in sync.
+ * Mirrors packages/remote-models/src/adapters/tools-broker/protocol.ts; keep both in sync.
  */
 export const PROTOCOL_VERSION = 1;
 export const CLIENT_NAME = "omp-remote-models";

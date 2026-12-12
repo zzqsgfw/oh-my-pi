@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
 	configHash,
-	legacyEntryFromConfig,
 	loadAllRemotes,
 	parseRemoteEntry,
 	readRemoteEntry,
@@ -18,9 +17,8 @@ import {
 	type RemoteBridgeTls,
 	type RemoteEntry,
 } from "../src/inventory";
-import { parseRemoteConfig } from "../src/config";
 
-const minimal = { id: "uk", provider: "uk", baseUrl: "https://gateway.example/v1" };
+const minimal = { id: "uk", provider: "uk", baseUrl: "https://gateway.example" };
 
 const dirs: string[] = [];
 
@@ -52,7 +50,7 @@ function makeHome(files: Record<string, unknown>, extras: Record<string, string>
 }
 
 function validEntry(id: string): Record<string, unknown> {
-	return { id, provider: id, baseUrl: `https://${id}.example/v1` };
+	return { id, provider: id, baseUrl: `https://${id}.example` };
 }
 
 describe("remote directory derivation", () => {
@@ -81,18 +79,18 @@ describe("remote directory derivation", () => {
 
 describe("parseRemoteEntry", () => {
 	test("applies defaults: provider = id, bridge always-on", () => {
-		const entry = parseRemoteEntry({ id: "volc", baseUrl: "https://gateway.example/v1" });
+		const entry = parseRemoteEntry({ id: "volc", baseUrl: "https://gateway.example" });
 		expect(entry).toEqual({
 			id: "volc",
 			provider: "volc",
-			baseUrl: "https://gateway.example/v1",
+			baseUrl: "https://gateway.example",
 			bridge: { enabled: true },
 		});
 	});
 
 	test("normalizes baseUrl and keeps user provider namespaces", () => {
-		const entry = parseRemoteEntry({ ...minimal, baseUrl: "https://gateway.example/v1/" });
-		expect(entry.baseUrl).toBe("https://gateway.example/v1");
+		const entry = parseRemoteEntry({ ...minimal, baseUrl: "https://gateway.example/" });
+		expect(entry.baseUrl).toBe("https://gateway.example");
 		expect(entry.provider).toBe("uk");
 	});
 
@@ -163,77 +161,37 @@ describe("parseRemoteEntry", () => {
 	});
 
 	test("requires https except for a loopback host without TLS files", () => {
-		expect(() => parseRemoteEntry({ ...minimal, baseUrl: "http://gateway.example/v1" })).toThrow(
+		expect(() => parseRemoteEntry({ ...minimal, baseUrl: "http://gateway.example" })).toThrow(
 			/https for a non-loopback host/,
 		);
-		const loopback = parseRemoteEntry({ ...minimal, baseUrl: "http://127.0.0.1:8080/v1" });
-		expect(loopback.baseUrl).toBe("http://127.0.0.1:8080/v1");
+		const loopback = parseRemoteEntry({ ...minimal, baseUrl: "http://127.0.0.1:8080" });
+		expect(loopback.baseUrl).toBe("http://127.0.0.1:8080");
 		expect(() =>
 			parseRemoteEntry({
 				...minimal,
-				baseUrl: "http://127.0.0.1:8080/v1",
+				baseUrl: "http://127.0.0.1:8080",
 				tls: { caFile: join(tempDir(), "ca.pem") },
 			}),
 		).toThrow(/must use https/);
 	});
 
-	test("defaults the Gemini provider to <provider>-gemini and normalizes /v1beta", () => {
-		const entry = parseRemoteEntry({
-			...minimal,
-			gemini: { enabled: true, baseUrl: "https://gateway.example" },
-		});
-		expect(entry.gemini).toEqual({
-			enabled: true,
-			provider: "uk-gemini",
-			baseUrl: "https://gateway.example/v1beta",
-		});
+	test("rejects a legacy OpenAI /v1 baseUrl", () => {
+		for (const baseUrl of ["https://gateway.example/v1", "https://gateway.example/v1/"]) {
+			expect(() => parseRemoteEntry({ ...minimal, baseUrl })).toThrow(/ends in \/v1.*legacy OpenAI/);
+		}
+		// A path that merely starts with /v1 is not the legacy endpoint.
+		expect(parseRemoteEntry({ ...minimal, baseUrl: "https://gateway.example/v10" }).baseUrl).toBe(
+			"https://gateway.example/v10",
+		);
 	});
 
-	test("parses an explicit Gemini section and static models", () => {
-		const home = tempDir();
-		const entry = parseRemoteEntry(
-			{
-				...minimal,
-				gemini: {
-					enabled: true,
-					provider: "uk-gemini-native",
-					baseUrl: "https://gateway.example/v1beta/",
-					tokenFile: "~/uk/gemini.token",
-					models: [{ id: "gemini-static" }],
-				},
-			},
-			{ homeDir: home },
-		);
-		expect(entry.gemini?.provider).toBe("uk-gemini-native");
-		expect(entry.gemini?.baseUrl).toBe("https://gateway.example/v1beta");
-		expect(entry.gemini?.tokenFile).toBe(join(home, "uk", "gemini.token"));
-		expect(entry.gemini?.models?.map(model => model.id)).toEqual(["gemini-static"]);
-	});
-
-	test("treats a bare disabled Gemini marker as absent and validates the section", () => {
-		expect(parseRemoteEntry({ ...minimal, gemini: { enabled: false } }).gemini).toBeUndefined();
-		expect(
-			parseRemoteEntry({ ...minimal, gemini: { baseUrl: "https://gateway.example/v1beta" } }).gemini?.enabled,
-		).toBe(false);
-		expect(() => parseRemoteEntry({ ...minimal, gemini: { enabled: true } })).toThrow(/baseUrl is missing/);
-		expect(() => parseRemoteEntry({ ...minimal, gemini: { enabled: "yes", baseUrl: "https://x.example" } })).toThrow(
-			/boolean/,
-		);
-		expect(() =>
-			parseRemoteEntry({ ...minimal, gemini: { enabled: true, baseUrl: "http://gateway.example/v1beta" } }),
-		).toThrow(/https for a non-loopback host/);
+	test("rejects a removed gemini section with guidance", () => {
 		expect(() =>
 			parseRemoteEntry({
 				...minimal,
-				gemini: { enabled: true, baseUrl: "https://gateway.example/v1beta", provider: "openai" },
+				gemini: { enabled: true, baseUrl: "https://gateway.example/v1beta", tokenEnv: "GEMINI_TOKEN" },
 			}),
-		).toThrow(/built-in provider name/);
-		expect(() =>
-			parseRemoteEntry({
-				...minimal,
-				gemini: { enabled: true, baseUrl: "https://gateway.example/v1beta", provider: "uk" },
-			}),
-		).toThrow(/must differ/);
+		).toThrow(/gemini is no longer a separate provider.*pi-native catalog models/);
 	});
 
 	test("bridge defaults to enabled, parses transport and preserves policy fields", () => {
@@ -330,6 +288,51 @@ describe("parseRemoteEntry", () => {
 		expect(() => parseRemoteEntry({ ...minimal, ssh: { alias: "-oProxyCommand" } })).toThrow(/must not start/);
 		expect(() => parseRemoteEntry({ ...minimal, ssh: { host: "relay example" } })).toThrow(/whitespace/);
 	});
+
+	test("install manifest login command is validated; other install fields are lenient", () => {
+		const entry = parseRemoteEntry({
+			...minimal,
+			install: {
+				schema: 1,
+				binaries: { relay: "/usr/local/bin/omp-relay", auth: "/usr/local/bin/omp-auth" },
+				login: { command: ["/usr/local/bin/omp-relay", "login"] },
+				service: { user: "root", home: "/var/lib/omp-relay" },
+				services: { edge: "omp-relay", tools: "omp-relay-tools" },
+				ports: { edge: 443 },
+				migration: { note: "unknown fields are ignored" },
+			},
+		});
+		expect(entry.install).toEqual({
+			schema: 1,
+			binaries: { relay: "/usr/local/bin/omp-relay", auth: "/usr/local/bin/omp-auth" },
+			login: { command: ["/usr/local/bin/omp-relay", "login"] },
+			service: { user: "root", home: "/var/lib/omp-relay" },
+			services: { edge: "omp-relay", tools: "omp-relay-tools" },
+			ports: { edge: 443 },
+		});
+		// Old inventories without the block keep loading unchanged.
+		expect(parseRemoteEntry(minimal).install).toBeUndefined();
+		// Wrong-typed optional fields are dropped instead of failing the entry.
+		const lenient = parseRemoteEntry({
+			...minimal,
+			install: { schema: "1", binaries: "x", service: { user: 7 }, ports: { edge: 70000 } },
+		});
+		expect(lenient.install).toBeUndefined();
+		expect(() => parseRemoteEntry({ ...minimal, install: "x" })).toThrow(/install must be a JSON object/);
+		expect(() => parseRemoteEntry({ ...minimal, install: { login: "x" } })).toThrow(
+			/install\.login must be a JSON object/,
+		);
+		expect(() => parseRemoteEntry({ ...minimal, install: { login: { command: [] } } })).toThrow(/non-empty array/);
+		expect(() => parseRemoteEntry({ ...minimal, install: { login: { command: "omp login" } } })).toThrow(
+			/non-empty array/,
+		);
+		expect(() => parseRemoteEntry({ ...minimal, install: { login: { command: ["omp", ""] } } })).toThrow(
+			/command\[1\] must be a non-empty string/,
+		);
+		expect(() => parseRemoteEntry({ ...minimal, install: { login: { command: ["omp", "log\nin"] } } })).toThrow(
+			/control characters/,
+		);
+	});
 });
 
 describe("loadAllRemotes", () => {
@@ -340,7 +343,6 @@ describe("loadAllRemotes", () => {
 		});
 		const inventory = await loadAllRemotes({ home });
 		expect(inventory.ok).toBe(true);
-		expect(inventory.legacy).toBe(false);
 		expect(inventory.entries.map(entry => entry.id)).toEqual(["uk", "volc"]);
 		expect(inventory.entries.every(entry => entry.bridge.enabled)).toBe(true);
 	});
@@ -365,29 +367,12 @@ describe("loadAllRemotes", () => {
 
 		const duplicateId = makeHome({
 			"a.json": validEntry("uk"),
-			"b.json": { id: "uk", provider: "other", baseUrl: "https://other.example/v1" },
+			"b.json": { id: "uk", provider: "other", baseUrl: "https://other.example" },
 		});
 		const byId = await loadAllRemotes({ home: duplicateId });
 		expect(byId.ok).toBe(false);
 		expect(byId.entries.map(entry => entry.provider)).toEqual(["uk"]);
 		expect(byId.issues[0]?.error).toMatch(/duplicate id "uk"/);
-	});
-
-	test("rejects a Gemini provider that collides with another remote", async () => {
-		const home = makeHome({
-			"a.json": {
-				...validEntry("a"),
-				gemini: { enabled: true, provider: "shared", baseUrl: "https://a.example/v1beta" },
-			},
-			"b.json": {
-				...validEntry("b"),
-				gemini: { enabled: true, provider: "shared", baseUrl: "https://b.example/v1beta" },
-			},
-		});
-		const inventory = await loadAllRemotes({ home });
-		expect(inventory.ok).toBe(false);
-		expect(inventory.entries).toHaveLength(1);
-		expect(inventory.issues[0]?.error).toMatch(/duplicate provider "shared"/);
 	});
 
 	test("reports a broken file without dropping the healthy ones", async () => {
@@ -400,7 +385,7 @@ describe("loadAllRemotes", () => {
 		writeFile(join(home, "remotes", "builtin.json"), {
 			id: "builtin",
 			provider: "anthropic",
-			baseUrl: "https://builtin.example/v1",
+			baseUrl: "https://builtin.example",
 		});
 		rmSync(join(home, "remotes", "bad.json"));
 		const forced = await loadAllRemotes({ home, forceProvider: true });
@@ -410,143 +395,9 @@ describe("loadAllRemotes", () => {
 	test("returns an empty inventory when nothing is configured", async () => {
 		const home = tempDir();
 		const inventory = await loadAllRemotes({ home, env: { HOME: home } });
-		expect(inventory).toMatchObject({ entries: [], issues: [], legacy: false, ok: true });
+		expect(inventory).toMatchObject({ entries: [], issues: [], ok: true });
 	});
 
-	test("remotes files win over the legacy OMP_REMOTE_CONFIG and report it as ignored", async () => {
-		const home = makeHome({ "uk.json": validEntry("uk") });
-		const legacyPath = join(tempDir(), "config.json");
-		writeFile(legacyPath, { baseUrl: "https://legacy.example/v1", tokenEnv: "LEGACY_TOKEN" });
-		const inventory = await loadAllRemotes({
-			home,
-			env: { HOME: home, OMP_REMOTE_CONFIG: legacyPath },
-		});
-		expect(inventory.legacy).toBe(false);
-		expect(inventory.legacyIgnoredPath).toBe(legacyPath);
-		expect(inventory.entries.map(entry => entry.id)).toEqual(["uk"]);
-	});
-});
-
-describe("legacy OMP_REMOTE_CONFIG compatibility", () => {
-	test("loads one legacy entry when no remotes exist", async () => {
-		const home = tempDir();
-		const configPath = join(tempDir(), "config.json");
-		writeFile(configPath, {
-			baseUrl: "https://legacy.example/v1",
-			tokenEnv: "LEGACY_MODEL_TOKEN",
-			discovery: true,
-			gemini: {
-				enabled: true,
-				baseUrl: "https://legacy.example/v1beta",
-				tokenEnv: "LEGACY_GEMINI_TOKEN",
-			},
-		});
-
-		const inventory = await loadAllRemotes({
-			home,
-			env: { HOME: home, OMP_REMOTE_CONFIG: configPath },
-		});
-		expect(inventory.ok).toBe(true);
-		expect(inventory.legacy).toBe(true);
-		expect(inventory.legacyConfigPath).toBe(configPath);
-		expect(inventory.entries).toHaveLength(1);
-
-		const entry = inventory.entries[0]!;
-		expect(entry.id).toBe("remote-models");
-		expect(entry.provider).toBe("remote-models");
-		expect(entry.baseUrl).toBe("https://legacy.example/v1");
-		expect(entry.tokenEnv).toBe("LEGACY_MODEL_TOKEN");
-		expect(entry.gemini).toEqual({
-			enabled: true,
-			provider: "remote-gemini",
-			baseUrl: "https://legacy.example/v1beta",
-			tokenEnv: "LEGACY_GEMINI_TOKEN",
-			models: [],
-		});
-		expect(entry.bridge).toEqual({ enabled: false });
-	});
-
-	test("accepts an explicit configPath option", async () => {
-		const home = tempDir();
-		const configPath = join(tempDir(), "config.json");
-		writeFile(configPath, { baseUrl: "https://legacy.example/v1", tokenEnv: "LEGACY_TOKEN" });
-		const inventory = await loadAllRemotes({ home, configPath });
-		expect(inventory.legacy).toBe(true);
-		expect(inventory.entries[0]?.id).toBe("remote-models");
-	});
-
-	test("legacyEntryFromConfig preserves the parsed faces", () => {
-		const config = parseRemoteConfig({
-			provider: "uk",
-			baseUrl: "https://legacy.example/v1",
-			tokenEnv: "LEGACY_TOKEN",
-			bridge: {
-				enabled: true,
-				url: "wss://legacy.example/v1/tools/bridge",
-				tokenEnv: "LEGACY_TOOLS_TOKEN",
-				allowlist: ["echo"],
-				cwdRoot: "/tmp/legacy-work",
-				safePath: "/usr/bin:/bin",
-			},
-		});
-		const { entry, issues } = legacyEntryFromConfig(config);
-		expect(issues).toEqual([]);
-		expect(entry.id).toBe("uk");
-		expect(entry.provider).toBe("uk");
-		expect(entry.tokenEnv).toBe("LEGACY_TOKEN");
-		expect(entry.bridge.enabled).toBe(true);
-		expect(entry.bridge.url).toBe("wss://legacy.example/v1/tools/bridge");
-		expect(entry.bridge.tokenEnv).toBe("LEGACY_TOOLS_TOKEN");
-		expect(entry.bridge.allowlist).toEqual(["echo"]);
-	});
-
-	test("degrades broken optional legacy gemini/bridge sections to warnings", () => {
-		const config = parseRemoteConfig({
-			provider: "uk",
-			baseUrl: "https://legacy.example/v1",
-			tokenEnv: "LEGACY_TOKEN",
-			gemini: { enabled: true },
-			bridge: { enabled: true, url: "ws://broker.example/bridge" },
-		});
-		expect(config.gemini.error).toBeDefined();
-		expect(config.bridge.error).toBeDefined();
-
-		const { entry, issues } = legacyEntryFromConfig(config);
-		// The main OpenAI provider survives; only the broken optional faces drop.
-		expect(entry.provider).toBe("uk");
-		expect(entry.baseUrl).toBe("https://legacy.example/v1");
-		expect(entry.tokenEnv).toBe("LEGACY_TOKEN");
-		expect(entry.gemini).toBeUndefined();
-		expect(entry.bridge).toEqual({ enabled: false });
-		expect(issues).toHaveLength(2);
-		expect(issues.join("\n")).toMatch(/gemini/);
-		expect(issues.join("\n")).toMatch(/bridge/);
-	});
-
-	test("reports a missing legacy config as an error but keeps optional-section problems non-fatal", async () => {
-		const home = tempDir();
-		const missing = await loadAllRemotes({ home, configPath: join(home, "absent.json") });
-		expect(missing).toMatchObject({ legacy: true, ok: false, entries: [] });
-		expect(missing.issues[0]?.error).toMatch(/does not exist/);
-		expect(missing.issues[0]?.severity).toBeUndefined();
-
-		const configPath = join(tempDir(), "config.json");
-		writeFile(configPath, {
-			baseUrl: "https://legacy.example/v1",
-			tokenEnv: "LEGACY_TOKEN",
-			gemini: { enabled: true },
-			bridge: { enabled: true, url: "ws://broker.example/bridge" },
-		});
-		const malformed = await loadAllRemotes({ home, configPath });
-		expect(malformed.ok).toBe(true);
-		expect(malformed.legacy).toBe(true);
-		expect(malformed.entries).toHaveLength(1);
-		expect(malformed.entries[0]?.provider).toBe("remote-models");
-		expect(malformed.issues).toHaveLength(2);
-		expect(malformed.issues.every(issue => issue.severity === "warning")).toBe(true);
-		expect(malformed.issues.map(issue => issue.error).join("\n")).toMatch(/gemini/);
-		expect(malformed.issues.map(issue => issue.error).join("\n")).toMatch(/bridge/);
-	});
 });
 
 describe("readRemoteEntry / readTokenFile", () => {
@@ -583,13 +434,13 @@ describe("atomic writes", () => {
 		const entry: RemoteEntry = {
 			id: "uk",
 			provider: "uk",
-			baseUrl: "https://gateway.example/v1/",
+			baseUrl: "https://gateway.example/",
 			bridge: { enabled: true },
 		};
 		const file = await writeRemoteEntryAtomic(entry, { home });
 		expect(file).toBe(join(home, "remotes", "uk.json"));
 		expect(statSync(file).mode & 0o777).toBe(REMOTE_FILE_MODE);
-		expect((await readRemoteEntry(file)).baseUrl).toBe("https://gateway.example/v1");
+		expect((await readRemoteEntry(file)).baseUrl).toBe("https://gateway.example");
 
 		const rewritten = await writeRemoteEntryAtomic(
 			{ id: "uk", provider: "uk", baseUrl: "https://gateway.example/v2", bridge: { enabled: false } },
@@ -606,26 +457,26 @@ describe("atomic writes", () => {
 		const home = tempDir();
 		await expect(
 			writeRemoteEntryAtomic(
-				{ id: "../evil", provider: "evil", baseUrl: "https://x.example/v1", bridge: { enabled: true } },
+				{ id: "../evil", provider: "evil", baseUrl: "https://x.example", bridge: { enabled: true } },
 				{ home },
 			),
 		).rejects.toThrow(/path-safe/);
 		await expect(
 			writeRemoteEntryAtomic(
-				{ id: "openai", provider: "openai", baseUrl: "https://x.example/v1", bridge: { enabled: true } },
+				{ id: "openai", provider: "openai", baseUrl: "https://x.example", bridge: { enabled: true } },
 				{ home },
 			),
 		).rejects.toThrow(/built-in provider name/);
 		await expect(
 			writeRemoteEntryAtomic(
-				{ id: "bad", provider: "bad", baseUrl: "http://gateway.example/v1", bridge: { enabled: true } },
+				{ id: "bad", provider: "bad", baseUrl: "http://gateway.example", bridge: { enabled: true } },
 				{ home },
 			),
 		).rejects.toThrow(/https/);
 		expect(existsSync(join(home, "remotes", "bad.json"))).toBe(false);
 
 		await writeRemoteEntryAtomic(
-			{ id: "openai", provider: "openai", baseUrl: "https://x.example/v1", bridge: { enabled: true } },
+			{ id: "openai", provider: "openai", baseUrl: "https://x.example", bridge: { enabled: true } },
 			{ home, forceProvider: true },
 		);
 		expect(existsSync(join(home, "remotes", "openai.json"))).toBe(true);
@@ -634,7 +485,7 @@ describe("atomic writes", () => {
 	test("removeRemoteEntry deletes the file once", async () => {
 		const home = tempDir();
 		await writeRemoteEntryAtomic(
-			{ id: "uk", provider: "uk", baseUrl: "https://gateway.example/v1", bridge: { enabled: true } },
+			{ id: "uk", provider: "uk", baseUrl: "https://gateway.example", bridge: { enabled: true } },
 			{ home },
 		);
 		expect(await removeRemoteEntry("uk", { home })).toBe(true);
@@ -646,7 +497,7 @@ describe("atomic writes", () => {
 	test("a written inventory round-trips through loadAllRemotes", async () => {
 		const home = tempDir();
 		await writeRemoteEntryAtomic(
-			{ id: "uk", provider: "uk", baseUrl: "https://gateway.example/v1", bridge: { enabled: true } },
+			{ id: "uk", provider: "uk", baseUrl: "https://gateway.example", bridge: { enabled: true } },
 			{ home },
 		);
 		const inventory = await loadAllRemotes({ home });

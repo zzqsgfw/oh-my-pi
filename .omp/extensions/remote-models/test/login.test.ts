@@ -19,8 +19,19 @@ function remote(ssh?: RemoteEntry["ssh"]): RemoteEntry {
 	return parseRemoteEntry({
 		id: "uk",
 		provider: "uk",
-		baseUrl: "https://relay.example/v1",
+		baseUrl: "https://relay.example",
 		...(ssh === undefined ? {} : { ssh }),
+	});
+}
+
+/** A remote entry carrying a v7 install manifest, built through the real parser. */
+function remoteWithInstall(install: RemoteEntry["install"], ssh?: RemoteEntry["ssh"]): RemoteEntry {
+	return parseRemoteEntry({
+		id: "uk",
+		provider: "uk",
+		baseUrl: "https://relay.example",
+		ssh: ssh ?? { host: "relay.example" },
+		install,
 	});
 }
 
@@ -129,6 +140,84 @@ describe("buildLoginInvocation", () => {
 		expect(invocation.args.at(-1)).toBe("'/opt/omp nightly/omp' auth-broker login openai-codex");
 	});
 
+	test("uses install.login.command from the inventory cache and appends the provider", () => {
+		const invocation = buildLoginInvocation({
+			remote: remoteWithInstall({
+				schema: 1,
+				login: { command: ["/usr/local/bin/omp-relay", "login"] },
+				service: { user: "root", home: "/var/lib/omp-relay" },
+			}),
+			provider: "openai-codex",
+		});
+		expect(invocation.remoteCommand).toBe("/usr/local/bin/omp-relay login openai-codex");
+		expect(invocation.args.at(-1)).toBe("/usr/local/bin/omp-relay login openai-codex");
+		expect(invocation.displayCommand).toBe(
+			"ssh -o BatchMode=yes -o ConnectTimeout=15 relay.example '/usr/local/bin/omp-relay login openai-codex'",
+		);
+	});
+
+	test("a custom service home does not change the login command", () => {
+		const custom = buildLoginInvocation({
+			remote: remoteWithInstall({
+				login: { command: ["/usr/local/bin/omp-relay", "login"] },
+				service: { user: "relay", home: "/srv/omp-custom" },
+			}),
+			provider: "openai-codex",
+		});
+		const defaults = buildLoginInvocation({
+			remote: remoteWithInstall({ login: { command: ["/usr/local/bin/omp-relay", "login"] } }),
+			provider: "openai-codex",
+		});
+		expect(custom.remoteCommand).toBe("/usr/local/bin/omp-relay login openai-codex");
+		expect(custom.remoteCommand).toBe(defaults.remoteCommand);
+	});
+
+	test("quotes install.login.command words that need shell quoting", () => {
+		const invocation = buildLoginInvocation({
+			remote: remoteWithInstall({ login: { command: ["/opt/omp nightly/omp-relay", "login"] } }),
+			provider: "openai-codex",
+		});
+		expect(invocation.remoteCommand).toBe("'/opt/omp nightly/omp-relay' login openai-codex");
+	});
+
+	test("an explicit remoteLoginCommand wins over the inventory install command", () => {
+		const invocation = buildLoginInvocation({
+			remote: remoteWithInstall({ login: { command: ["/usr/local/bin/omp-relay", "login"] } }),
+			provider: "openai-codex",
+			remoteLoginCommand: ["/opt/omp nightly/omp-relay", "login"],
+		});
+		expect(invocation.remoteCommand).toBe("'/opt/omp nightly/omp-relay' login openai-codex");
+	});
+
+	test("keeps the legacy auth-broker fallback when no install block exists", () => {
+		const invocation = buildLoginInvocation({ remote: remote({ host: "relay.example" }), provider: "openai-codex" });
+		expect(invocation.remoteCommand).toBe("omp auth-broker login openai-codex");
+	});
+
+	test("rejects an invalid install.login.command even if inventory validation was bypassed", () => {
+		const base = {
+			id: "uk",
+			provider: "uk",
+			baseUrl: "https://relay.example",
+			bridge: { enabled: true },
+			ssh: { host: "relay.example" },
+		};
+		const commands: readonly unknown[][] = [[], [""], ["omp", "log\nin"], ["omp", 7]];
+		for (const command of commands) {
+			const unsafe = { ...base, install: { login: { command } } } as unknown as RemoteEntry;
+			expect(() => buildLoginInvocation({ remote: unsafe, provider: "openai-codex" })).toThrow(
+				/install\.login\.command/,
+			);
+		}
+		expect(() =>
+			buildLoginInvocation({
+				remote: remote({ host: "relay.example" }),
+				provider: "openai-codex",
+				remoteLoginCommand: [],
+			}),
+		).toThrow(/remoteLoginCommand/);
+	});
+
 	test("rejects missing ssh data with a clear error", () => {
 		expect(() => buildLoginInvocation({ remote: remote(), provider: "openai-codex" })).toThrow(/no ssh information/);
 	});
@@ -232,6 +321,33 @@ describe("loginRemote", () => {
 		expect(chunks.join("")).toBe("设备码");
 	});
 
+	test("exposes a writable stdin for relay prompts", async () => {
+		const writes: string[] = [];
+		const exited = new Promise<number>(resolve => queueMicrotask(() => resolve(0)));
+		const spawn: LoginSpawn = spec => {
+			expect(spec.stdin).toBe("pipe");
+			return {
+				stdout: streamOf([]),
+				stderr: streamOf([]),
+				exited,
+				kill: () => {},
+				stdin: { write: chunk => writes.push(chunk) },
+			};
+		};
+		let writer: { write(chunk: string): void } | undefined;
+		await loginRemote({
+			remote: remote({ host: "relay.example" }),
+			provider: "openai-codex",
+			spawn,
+			stdin: "pipe",
+			onStdinReady: stdin => {
+				writer = stdin;
+			},
+		});
+		writer!.write("secret\n");
+		expect(writes).toEqual(["secret\n"]);
+	});
+
 	test("honours the stdin option without inheriting anything else", async () => {
 		const fake = fakeSpawn({ exitCode: 0 });
 		await loginRemote({
@@ -283,7 +399,6 @@ describe("loginRemote", () => {
 		expect(successes).toHaveLength(0);
 	});
 
-
 	test("times out, kills the ssh child and skips the refresh callback", async () => {
 		const fake = fakeSpawn({ stdout: ["waiting...\n"], exitOnKill: true });
 		const successes: LoginResult[] = [];
@@ -316,7 +431,7 @@ describe("loginRemote", () => {
 		const unsafe = {
 			id: "uk",
 			provider: "uk",
-			baseUrl: "https://relay.example/v1",
+			baseUrl: "https://relay.example",
 			bridge: { enabled: true },
 			ssh: { host: "-oProxyCommand=evil" },
 		} as unknown as RemoteEntry;

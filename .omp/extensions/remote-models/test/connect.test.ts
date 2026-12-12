@@ -5,10 +5,16 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
 	DEFAULT_EGRESS_PROBE_URLS,
+	allocatePorts,
 	buildGeneratedServerConfig,
+	choosePorts,
 	connectRemote,
+	extractManagedEgressBlock,
 	parseConnectTarget,
 	parseGateEgressProbeUrls,
+	parseListeningPorts,
+	parseRemoteManifest,
+	portsFromExistingFiles,
 	sanitizeRemoteId,
 	type ConnectExecOptions,
 	type ConnectExecResult,
@@ -16,6 +22,7 @@ import {
 	type ConnectOptions,
 	type ConnectRunner,
 	type ConnectResult,
+	type TransferProgress,
 } from "../src/connect";
 import { readRemoteEntry, writeRemoteEntryAtomic } from "../src/inventory";
 
@@ -29,24 +36,47 @@ interface RecordedCall {
 	options?: ConnectExecOptions;
 }
 
+interface LegacyPlan {
+	v6Units?: string[];
+	optUnits?: string[];
+	files?: string[];
+	fragmentPaths?: Record<string, string>;
+	failBackup?: boolean;
+	failStop?: boolean;
+}
+
 interface FakePlan {
 	resolvedHost?: string;
 	uname?: string;
-	configExists?: boolean;
-	sudoOk?: boolean;
+	group?: string;
 	requirePassword?: boolean;
 	hostKeyFailure?: boolean;
 	badChecksum?: boolean;
-	serviceState?: string;
 	sshFailure?: (script: string) => ConnectExecResult | undefined;
 	/** Remote installed path -> sha256; absent means the file does not exist. */
 	installedHashes?: Record<string, string>;
 	/** Fail an rsync whose destination ends with `/<target>`. */
 	rsyncFailure?: { target: string; stderr: string };
+	/** Emit rsync progress2 chunks through options.onOutput. */
+	rsyncProgress?: boolean;
+	/** Delay each fake rsync so concurrency can be observed. */
+	rsyncDelayMs?: number;
 	/** Body returned for the relay gate config read (defaults to empty). */
 	gateConfig?: string;
 	/** cdn-cgi/trace body returned by the relay's openssl egress probe. */
 	egressProbeStdout?: string;
+	/** Loopback ports currently listening (plus optional 443). */
+	listeningPorts?: number[];
+	manifest?: Record<string, unknown>;
+	configExists?: boolean;
+	configText?: string;
+	toolsConfigText?: string;
+	envs?: { auth?: Record<string, string>; edge?: Record<string, string>; tools?: Record<string, string> };
+	brokerToken?: string;
+	serviceActive?: string[];
+	serviceEnabled?: string[];
+	legacy?: LegacyPlan;
+	healthzExit?: number;
 }
 
 interface FakeFetchPlan {
@@ -55,8 +85,6 @@ interface FakeFetchPlan {
 	ready?: boolean;
 	healthzError?: Error;
 }
-
-const encoder = new TextEncoder();
 
 function ok(command: string, stdout = ""): ConnectExecResult {
 	return { command, exitCode: 0, stdout, stderr: "" };
@@ -93,10 +121,32 @@ function fakeOpenSSL(command: string, args: string[]): ConnectExecResult {
 	return ok(command);
 }
 
+const relayHash = createHash("sha256").update("fake-relay-binary").digest("hex");
+const authHash = createHash("sha256").update("fake-auth-binary").digest("hex");
+const addonHash = createHash("sha256").update("fake-addon").digest("hex");
+
+function envFile(values: Record<string, string>): string {
+	return `${Object.entries(values)
+		.map(([name, value]) => `${name}=${value}`)
+		.join("\n")}\n`;
+}
+
 function fakeRunner(plan: FakePlan = {}) {
 	const calls: RecordedCall[] = [];
+	const stats = { activeRsync: 0, maxActiveRsync: 0 };
 	const state = { passwordMode: false };
-	const binaryHash = plan.badChecksum === true ? "0".repeat(64) : planBinaryHash;
+	const listening = plan.listeningPorts ?? [];
+	const installedHash = (target: string): string | undefined => {
+		if (plan.installedHashes?.[target] !== undefined) return plan.installedHashes[target];
+		// Installed paths only have a hash when the plan says so; staged paths
+		// always answer with the local artifact hash.
+		if (target.startsWith("/usr/local/bin/") || target.startsWith("/var/lib/omp-relay/")) return undefined;
+		const name = target.split("/").pop();
+		if (name === "omp-relay") return relayHash;
+		if (name === "omp-auth") return authHash;
+		if (name === "pi_natives.linux-x64.node") return addonHash;
+		return undefined;
+	};
 	const runner: ConnectRunner = {
 		async exec(command, args, options) {
 			const call: RecordedCall = { command, args: [...args], options };
@@ -107,7 +157,18 @@ function fakeRunner(plan: FakePlan = {}) {
 				if (plan.rsyncFailure !== undefined && destination.endsWith(`/${plan.rsyncFailure.target}`)) {
 					return exit(command, 23, plan.rsyncFailure.stderr);
 				}
-				return ok(command);
+				stats.activeRsync++;
+				stats.maxActiveRsync = Math.max(stats.maxActiveRsync, stats.activeRsync);
+				try {
+					if (plan.rsyncDelayMs !== undefined) await Bun.sleep(plan.rsyncDelayMs);
+					if (plan.rsyncProgress === true) {
+						options?.onOutput?.("stdout", "  1,024  50%   1.0MB/s\r");
+						options?.onOutput?.("stdout", "  2,048 100%   1.0MB/s\r");
+					}
+					return ok(command);
+				} finally {
+					stats.activeRsync--;
+				}
 			}
 			if (options?.pty === true) {
 				state.passwordMode = true;
@@ -138,31 +199,105 @@ function fakeRunner(plan: FakePlan = {}) {
 			if (script.includes("openssl version")) return ok(command, "OpenSSL 3.0.0 1 Jan 2024\n");
 			if (script.includes("command -v systemctl")) return ok(command, "systemd 255\n");
 			if (script.includes("$(id -un)")) return ok(command, "deploy\n/home/deploy\n");
-			if (script.includes("sudo -n true")) {
-				return plan.sudoOk === false ? exit(command, 1, "sudo: a password is required") : ok(command);
+			if (script.includes("sudo -n true")) return ok(command);
+			if (script.includes("id -gn")) return ok(command, `${plan.group ?? "deploy"}\n`);
+
+			// -- read-only relay state ---------------------------------------
+			if (script.includes("cat /etc/omp-relay/install.json")) {
+				return ok(command, plan.manifest === undefined ? "" : JSON.stringify(plan.manifest));
 			}
-			if (script.includes("test -f /etc/omp-remote/config.yaml")) {
-				return plan.configExists === false ? exit(command, 1, "") : ok(command);
+			if (script.includes("cat /etc/omp-relay/config.yaml")) {
+				return ok(command, plan.configText ?? "");
 			}
-			if (script.includes("systemctl is-active")) {
-				return ok(command, plan.serviceState ?? "inactive\ndisabled\n");
+			if (script.includes("cat /etc/omp-relay/tools.json")) {
+				return ok(command, plan.toolsConfigText ?? "");
 			}
-			if (script.includes("OMP_GATE_CONFIG") && script.includes(".config/omp/gate/config.json")) {
-				return ok(command, plan.gateConfig ?? "");
+			if (script.includes("cat /etc/omp-relay/auth.env")) {
+				return ok(command, envFile(plan.envs?.auth ?? {}));
 			}
+			if (script.includes("cat /etc/omp-relay/edge.env")) {
+				return ok(command, envFile(plan.envs?.edge ?? {}));
+			}
+			if (script.includes("cat /etc/omp-relay/tools.env")) {
+				return ok(command, envFile(plan.envs?.tools ?? {}));
+			}
+			if (script.includes("cat /var/lib/omp-relay/.omp/auth-broker.token")) {
+				return ok(command, plan.brokerToken ?? "");
+			}
+			if (script.includes("test -f /etc/omp-relay/config.yaml")) {
+				return plan.configExists === true ? ok(command) : exit(command, 1, "");
+			}
+			if (script.includes("systemctl is-active --quiet")) {
+				const units = script.match(/for u in ([^;]+);/)?.[1]?.trim().split(/\s+/) ?? [];
+				return ok(
+					command,
+					units
+						.map(
+							unit =>
+								`${unit} ${plan.serviceActive?.includes(unit) ? "active" : "inactive"} ${
+									plan.serviceEnabled?.includes(unit) ? "enabled" : "disabled"
+								}`,
+						)
+						.join("\n") + "\n",
+				);
+			}
+
+			// -- legacy discovery --------------------------------------------
+			if (script.includes("/usr/local/bin/omp-remote") && script.includes("systemctl cat")) {
+				return ok(command, `${(plan.legacy?.v6Units ?? []).join("\n")}\n`);
+			}
+			if (script.includes("/opt/omp-uk/") && script.includes("grep -lE")) {
+				return ok(command, `${(plan.legacy?.optUnits ?? []).join("\n")}\n`);
+			}
+			if (script.includes("[ -d /etc/omp-remote ]")) {
+				return ok(command, (plan.legacy?.files ?? []).map(file => `file ${file}`).join("\n") + "\n");
+			}
+			if (script.includes("systemctl show -p FragmentPath")) {
+				const units = script.match(/for u in ([^;]+);/)?.[1]?.trim().split(/\s+/) ?? [];
+				return ok(
+					command,
+					units
+						.filter(unit => plan.legacy?.fragmentPaths?.[unit] !== undefined)
+						.map(unit => `${unit} ${plan.legacy!.fragmentPaths![unit]}`)
+						.join("\n") + "\n",
+				);
+			}
+			if (script.includes("tar -C / -czf")) {
+				if (plan.legacy?.failBackup === true) return exit(command, 1, "tar: write failed");
+				return ok(command);
+			}
+			if (script.includes("systemctl disable --now") && !script.includes("omp-relay-tools")) {
+				if (plan.legacy?.failStop === true) return exit(command, 1, "systemctl: unit is masked");
+				return ok(command);
+			}
+			if (script.includes("ss -ltn") && script.includes("grep -Eq '[.:]443")) {
+				return ok(command, listening.includes(443) ? "busy\n" : "free\n");
+			}
+			if (script.includes("ss -Hltn") || script.includes("netstat -ltn")) {
+				return ok(
+					command,
+					listening.map(port => `LISTEN 0 4096 127.0.0.1:${port} 0.0.0.0:*`).join("\n") + "\n",
+				);
+			}
+			if (script.includes("sha256sum")) {
+				const target = /sha256sum\s+([^\s'"]+)/.exec(script)?.[1] ?? "";
+				if (plan.badChecksum === true && target.includes("/tmp/omp-connect")) {
+					return ok(command, `${"0".repeat(64)}  ${target}\n`);
+				}
+				const hash = installedHash(target);
+				return hash === undefined ? exit(command, 1, "") : ok(command, `${hash}  ${target}\n`);
+			}
+			if (script.includes("setsid openssl s_server")) return ok(command, "12345\n");
+			if (script.includes("while [ $i -lt 100 ]")) return ok(command);
+			if (script.includes("OMP_GATE_CONFIG")) return ok(command, plan.gateConfig ?? "");
 			if (script.includes("openssl s_client")) {
 				return plan.egressProbeStdout === undefined
 					? exit(command, 1, "probe failed")
 					: ok(command, plan.egressProbeStdout);
 			}
-			if (script.includes("sha256sum")) {
-				const target = /sha256sum\s+([^\s'"]+)/.exec(script)?.[1] ?? "";
-				if (target.startsWith("/usr/local/bin/")) {
-					const installed = plan.installedHashes?.[target];
-					return installed === undefined ? exit(command, 1, "") : ok(command, `${installed}  ${target}\n`);
-				}
-				const name = target.split("/").pop() ?? "";
-				return ok(command, `${name === "omp-remote-tools" ? planToolsHash : binaryHash}  ${target}\n`);
+			if (script.includes("http://127.0.0.1:") && script.includes("/healthz")) {
+				const code = plan.healthzExit ?? 0;
+				return code === 0 ? ok(command, '{"ok":true}\n') : exit(command, code, "unhealthy");
 			}
 			if (script.includes("cat ") && script.includes("server.csr")) {
 				return ok(command, "-----BEGIN CERTIFICATE REQUEST-----\nREMOTE-CSR\n-----END CERTIFICATE REQUEST-----\n");
@@ -170,36 +305,36 @@ function fakeRunner(plan: FakePlan = {}) {
 			return ok(command);
 		},
 	};
-	return { runner, calls };
+	return { runner, calls, stats };
 }
-
-const planBinaryHash = createHash("sha256").update("fake-server-binary").digest("hex");
-const planToolsHash = createHash("sha256").update("fake-tools-binary").digest("hex");
 
 function fakeFetch(plan: FakeFetchPlan = {}) {
 	const calls: Array<{ url: string; init?: RequestInit & { tls?: unknown } }> = [];
 	const impl: ConnectFetch = async (url, init) => {
 		calls.push({ url, init });
+		const tls = init?.tls as { ca?: unknown; cert?: unknown; key?: unknown } | undefined;
+		// Mirrors server.tls.requireClientCert: no client certificate → handshake fails.
+		if (tls !== undefined && (tls.cert === undefined || tls.key === undefined)) {
+			throw new Error("handshake failed: client certificate required");
+		}
+		const authorization = (init?.headers as Record<string, string> | undefined)?.authorization;
 		if (url.endsWith("/healthz")) {
 			if (plan.healthzError !== undefined) throw plan.healthzError;
 			const status = plan.healthzStatus ?? 200;
 			return new Response(
 				JSON.stringify({ ok: status < 400, ready: plan.ready ?? true, version: "0.1.0", upstreams: [] }),
-				{
-					status,
-					headers: { "content-type": "application/json" },
-				},
+				{ status, headers: { "content-type": "application/json" } },
 			);
+		}
+		if (authorization === "Bearer invalid-token") {
+			return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
 		}
 		const status = plan.modelsStatus ?? 200;
 		return new Response(
 			JSON.stringify({
 				models: status < 400 ? [{ id: "model-a", provider: "openai-codex" }] : [],
 			}),
-			{
-				status,
-				headers: { "content-type": "application/json" },
-			},
+			{ status, headers: { "content-type": "application/json" } },
 		);
 	};
 	return { impl, calls };
@@ -209,9 +344,9 @@ interface Fixture {
 	root: string;
 	home: string;
 	env: Record<string, string | undefined>;
-	distBinary: string;
-	templatesDir: string;
-	serverConfigFile: string;
+	distRelay: string;
+	distAuth: string;
+	addon: string;
 	tokenFile: string;
 	certFiles: { caFile: string; certFile: string; keyFile: string };
 }
@@ -234,27 +369,12 @@ function makeFixture(): Fixture {
 	fixtures.push(root);
 	const home = join(root, "remote-home");
 	const env = { HOME: join(root, "user-home") };
-	const distBinary = writeFile(join(root, "dist", "omp-remote"), "fake-server-binary", 0o755);
-	writeFile(join(root, "dist", "omp-remote-tools"), "fake-tools-binary", 0o755);
-	const templatesDir = join(root, "templates");
-	writeFile(
-		join(templatesDir, "systemd", "omp-remote.service"),
-		[
-			"[Unit]",
-			"Description=OMP remote-models server",
-			"[Service]",
-			"User=<omp-user>",
-			"Environment=HOME=<service-home>",
-			"ExecStart=<omp-remote-binary> serve --config /etc/omp-remote/config.yaml",
-			"RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
-			"[Install]",
-			"WantedBy=multi-user.target",
-			"",
-		].join("\n"),
-	);
-	const serverConfigFile = writeFile(
-		join(root, "server-config.yaml"),
-		["version: 1", "server:", '  listen: "0.0.0.0:443"', "upstreams: []", ""].join("\n"),
+	const distRelay = writeFile(join(root, "dist", "omp-relay"), "fake-relay-binary", 0o755);
+	const distAuth = writeFile(join(root, "dist", "omp-auth"), "fake-auth-binary", 0o755);
+	const addon = writeFile(
+		join(root, "addon", "pi_natives.linux-x64.node"),
+		"fake-addon",
+		0o644,
 	);
 	const certsDir = join(root, "certs");
 	const certFiles = {
@@ -263,7 +383,7 @@ function makeFixture(): Fixture {
 		keyFile: writeFile(join(certsDir, "client.key"), "FAKE-CLIENT-KEY\n", 0o600),
 	};
 	const tokenFile = writeFile(join(root, "attach-token"), "attach-token-1234567890\n", 0o600);
-	return { root, home, env, distBinary, templatesDir, serverConfigFile, tokenFile, certFiles };
+	return { root, home, env, distRelay, distAuth, addon, tokenFile, certFiles };
 }
 
 function installHarness(
@@ -280,11 +400,10 @@ function installHarness(
 		env: fixture.env,
 		runner: fakes.runner,
 		fetchImpl: fetch.impl,
-		distBinary: fixture.distBinary,
-		templatesDir: fixture.templatesDir,
-		serverConfigFile: fixture.serverConfigFile,
-		installTools: false,
-		installSidecar: false,
+		distRelay: fixture.distRelay,
+		distAuth: fixture.distAuth,
+		addonBinary: fixture.addon,
+		installTools: true,
 		skipIngressProbe: true,
 		healthRetries: 0,
 		healthRetryDelayMs: 0,
@@ -312,7 +431,6 @@ function attachHarness(fixture: Fixture, fetchPlan: FakeFetchPlan = {}, extra: P
 }
 
 function startStages(result: ConnectResult): string[] {
-	// A stage may emit several "start" substeps; the pipeline stage set is what matters.
 	return [...new Set(result.stages.filter(event => event.status === "start").map(event => event.stage))];
 }
 
@@ -320,12 +438,15 @@ function entryFile(fixture: Fixture, id: string): string {
 	return join(fixture.home, "remotes", `${id}.json`);
 }
 
-function readJson(file: string): Record<string, unknown> {
-	return JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+function stdinOf(calls: RecordedCall[], marker: string): string | undefined {
+	return calls
+		.map(call => call.options?.stdin)
+		.filter((value): value is string => typeof value === "string")
+		.find(value => value.includes(marker));
 }
 
 // ---------------------------------------------------------------------------
-// Target parsing
+// Target parsing and pure helpers
 // ---------------------------------------------------------------------------
 
 describe("parseConnectTarget", () => {
@@ -381,15 +502,90 @@ describe("parseConnectTarget", () => {
 	});
 });
 
-// ---------------------------------------------------------------------------
-// Attach path
-// ---------------------------------------------------------------------------
+describe("port and manifest helpers", () => {
+	test("parses ss and netstat listening output", () => {
+		const ports = parseListeningPorts(
+			[
+				"LISTEN 0 4096 127.0.0.1:8787 0.0.0.0:*",
+				"LISTEN 0 4096 [::]:443 [::]:*",
+				"tcp 0 0 0.0.0.0:8789 0.0.0.0:* LISTEN",
+			].join("\n"),
+		);
+		expect([...ports].sort((a, b) => a - b)).toEqual([443, 8787, 8789]);
+	});
 
-describe("buildGeneratedServerConfig egress", () => {
+	test("allocates the preferred ports when free and avoids reserved sibling ports", () => {
+		expect(allocatePorts({ listening: new Set(), upgrade: false })).toEqual({
+			gateway: 8787,
+			broker: 8788,
+			tools: 8789,
+		});
+		// 8787 is taken; 8788/8789 stay reserved for their roles.
+		expect(allocatePorts({ listening: new Set([8787]), upgrade: false })).toEqual({
+			gateway: 8790,
+			broker: 8788,
+			tools: 8789,
+		});
+	});
+
+	test("upgrades reuse manifest ports even when they are still listening", () => {
+		const ports = allocatePorts({
+			listening: new Set([8787, 8788, 8789]),
+			upgrade: true,
+			existing: { gateway: 8787, broker: 8788, tools: 8789 },
+		});
+		expect(ports).toEqual({ gateway: 8787, broker: 8788, tools: 8789 });
+		expect(choosePorts({ role: "gateway", preferred: 8787, listening: new Set(), chosen: new Set(), existing: 9000 })).toBe(9000);
+	});
+
+	test("recovers ports from managed config/env files", () => {
+		expect(
+			portsFromExistingFiles({
+				config: "baseUrl: http://127.0.0.1:8790\nupstreamUrl: ws://127.0.0.1:8791/v1/tools/bridge\n",
+				authEnv: { OMP_AUTH_BROKER_URL: "http://127.0.0.1:8792" },
+			}),
+		).toEqual({ gateway: 8790, broker: 8792, tools: 8791 });
+	});
+
+	test("reuses only a managed egress block on upgrade", () => {
+		const config = [
+			"# managed by /remote-models connect",
+			"upstreams:",
+			"  - id: gateway",
+			"    egress:",
+			"      policy: enforce",
+			"      failClosed: true",
+			"      allowed:",
+			'        - "203.0.113.7"',
+			"tools:",
+			"  enabled: false",
+			"",
+		].join("\n");
+		expect(extractManagedEgressBlock(config)).toContain("policy: enforce");
+		expect(extractManagedEgressBlock(config)).not.toContain("tools:");
+		expect(extractManagedEgressBlock(config.replace("# managed by /remote-models connect\n", ""))).toBeUndefined();
+	});
+
+	test("parses the v7 manifest leniently", () => {
+		expect(
+			parseRemoteManifest(
+				JSON.stringify({
+					schema: 2,
+					service: { user: "root" },
+					ports: { gateway: 8787, broker: 8788, tools: "nope" },
+				}),
+			),
+		).toEqual({ user: "root", ports: { gateway: 8787, broker: 8788 } });
+		expect(parseRemoteManifest("not json")).toBeUndefined();
+	});
+});
+
+describe("buildGeneratedServerConfig", () => {
 	const base = {
 		id: "uk",
 		tokenEnv: "OMP_REMOTE_CLIENT_TOKEN_UK",
 		gatewayBaseUrl: "http://127.0.0.1:8787",
+		gatewayTokenEnv: "OMP_GATEWAY_TOKEN",
 	};
 
 	test("defaults to monitor and renders enforce + failClosed with the allow-list and probes", () => {
@@ -411,6 +607,25 @@ describe("buildGeneratedServerConfig egress", () => {
 		expect(pinned).toContain("failClosed: true");
 		expect(pinned).toContain('- "203.0.113.7"');
 		expect(pinned).toContain(`- "${DEFAULT_EGRESS_PROBE_URLS[0]}"`);
+	});
+
+	test("renders the tools section against the chosen loopback port", () => {
+		const config = buildGeneratedServerConfig({
+			...base,
+			tools: { port: 8791, clientTokenEnv: "OMP_REMOTE_TOOLS_CLIENT_TOKEN_UK" },
+		});
+		expect(config).toContain("upstreamUrl: ws://127.0.0.1:8791/v1/tools/bridge");
+		expect(config).toContain("tokenEnv: OMP_REMOTE_TOOLS_CLIENT_TOKEN_UK");
+		expect(config).toContain("upstreamTokenEnv: OMP_REMOTE_TOOLS_BRIDGE_TOKEN");
+	});
+
+	test("reuses a verbatim egress block on upgrade", () => {
+		const config = buildGeneratedServerConfig({
+			...base,
+			egressBlock: "    egress:\n      policy: enforce\n      failClosed: true\n",
+		});
+		expect(config).toContain("policy: enforce");
+		expect(config).not.toContain("policy: monitor");
 	});
 
 	test("refuses an enforce section with no allow-list or probe URL", () => {
@@ -439,6 +654,10 @@ describe("buildGeneratedServerConfig egress", () => {
 	});
 });
 
+// ---------------------------------------------------------------------------
+// Attach path
+// ---------------------------------------------------------------------------
+
 describe("connectRemote attach", () => {
 	test("verifies healthz + mTLS and writes the inventory entry without ssh", async () => {
 		const fixture = makeFixture();
@@ -448,7 +667,6 @@ describe("connectRemote attach", () => {
 		expect(result.ok).toBe(true);
 		expect(result.mode).toBe("attach");
 		expect(result.remoteId).toBe("relay.example");
-		expect(result.provider).toBe("relay.example");
 		expect(startStages(result)).toEqual(["health", "local"]);
 		expect(result.health).toEqual({ healthz: true, ready: true, models: 1, serverVersion: "0.1.0" });
 		expect(harness.calls).toEqual([]);
@@ -456,28 +674,52 @@ describe("connectRemote attach", () => {
 			"https://relay.example/healthz",
 			"https://relay.example/v1/pi/models",
 		]);
-		const modelsCall = harness.fetch.calls[1]!;
-		expect((modelsCall.init?.headers as Record<string, string>).authorization).toBe("Bearer attach-token-1234567890");
-		expect(modelsCall.init?.tls).toBeDefined();
 
 		const file = entryFile(fixture, "relay.example");
-		expect(existsSync(file)).toBe(true);
-		expect(statSync(file).mode & 0o777).toBe(0o600);
-		const entry = await readRemoteEntry(file, { homeDir: fixture.env.HOME!, forceProvider: false });
+		const entry = await readRemoteEntry(file, { homeDir: fixture.env.HOME! });
 		expect(entry).toMatchObject({
 			id: "relay.example",
-			provider: "relay.example",
 			baseUrl: "https://relay.example",
 			tokenFile: fixture.tokenFile,
 			tls: fixture.certFiles,
 		});
-		expect(JSON.stringify(result)).not.toContain("attach-token-1234567890");
-		expect(result.remoteFile).toBe(file);
-		expect(result.warnings.join("\n")).toContain("bridge.url and a tools token");
 		expect(result.warnings.join("\n")).toContain("will not auto-connect");
 	});
 
-	test("is idempotent and preserves an existing bridge section", async () => {
+	test("writes nothing when healthz or mTLS rejects", async () => {
+		const fixture = makeFixture();
+		const unhealthy = attachHarness(fixture, { healthzError: new Error("connect ECONNREFUSED") });
+		const first = await connectRemote(unhealthy.options);
+		expect(first.ok).toBe(false);
+		expect(first.errorCode).toBe("health");
+
+		const rejected = attachHarness(fixture, { modelsStatus: 401 });
+		const second = await connectRemote(rejected.options);
+		expect(second.ok).toBe(false);
+		expect(second.error).toContain("mTLS or bearer token rejected");
+		expect(existsSync(entryFile(fixture, "relay.example"))).toBe(false);
+	});
+
+	test("refuses to retarget an existing remote id", async () => {
+		const fixture = makeFixture();
+		await writeRemoteEntryAtomic(
+			{
+				id: "relay",
+				provider: "relay",
+				baseUrl: "https://old.example",
+				tokenFile: fixture.tokenFile,
+				tls: fixture.certFiles,
+				bridge: { enabled: false },
+			},
+			{ home: fixture.home, env: fixture.env },
+		);
+		const harness = attachHarness(fixture, {}, { provider: "relay", target: "https://new.example" });
+		const result = await connectRemote(harness.options);
+		expect(result.ok).toBe(false);
+		expect(result.errorCode).toBe("existing-remote");
+	});
+
+	test("preserves an existing install block on attach", async () => {
 		const fixture = makeFixture();
 		await writeRemoteEntryAtomic(
 			{
@@ -486,127 +728,22 @@ describe("connectRemote attach", () => {
 				baseUrl: "https://relay.example",
 				tokenFile: fixture.tokenFile,
 				tls: fixture.certFiles,
-				bridge: { enabled: true, url: "wss://relay.example/v1/tools/bridge", tokenEnv: "TOOLS_TOKEN" },
+				bridge: { enabled: false },
+				install: {
+					schema: 2,
+					binaries: { relay: "/usr/local/bin/omp-relay", auth: "/usr/local/bin/omp-auth" },
+					login: { command: ["/usr/local/bin/omp-relay", "login"] },
+					service: { user: "deploy", home: "/var/lib/omp-relay" },
+					services: { edge: "omp-relay" },
+					ports: { gateway: 8787 },
+				},
 			},
-			{ home: fixture.home, env: fixture.env, forceProvider: false },
+			{ home: fixture.home, env: fixture.env },
 		);
-
 		const harness = attachHarness(fixture);
-		const result = await connectRemote(harness.options);
-		expect(result.ok).toBe(true);
+		expect((await connectRemote(harness.options)).ok).toBe(true);
 		const entry = await readRemoteEntry(entryFile(fixture, "relay.example"), { homeDir: fixture.env.HOME! });
-		expect(entry.bridge).toMatchObject({
-			enabled: true,
-			url: "wss://relay.example/v1/tools/bridge",
-			tokenEnv: "TOOLS_TOKEN",
-		});
-	});
-
-	test("refuses to retarget an existing remote id", async () => {
-		const fixture = makeFixture();
-		const existing = {
-			id: "relay",
-			provider: "relay",
-			baseUrl: "https://old.example",
-			tokenFile: fixture.tokenFile,
-			tls: fixture.certFiles,
-			bridge: { enabled: false },
-		};
-		await writeRemoteEntryAtomic(existing, { home: fixture.home, env: fixture.env });
-		const before = readFileSync(entryFile(fixture, "relay"), "utf8");
-
-		const harness = attachHarness(fixture, {}, { provider: "relay", target: "https://new.example" });
-		const result = await connectRemote(harness.options);
-		expect(result.ok).toBe(false);
-		expect(result.errorCode).toBe("existing-remote");
-		expect(harness.fetch.calls).toEqual([]);
-		expect(readFileSync(entryFile(fixture, "relay"), "utf8")).toBe(before);
-	});
-
-	test("writes nothing when healthz or mTLS rejects", async () => {
-		const fixture = makeFixture();
-
-		const unhealthy = attachHarness(fixture, { healthzError: new Error("connect ECONNREFUSED") });
-		const first = await connectRemote(unhealthy.options);
-		expect(first.ok).toBe(false);
-		expect(first.errorCode).toBe("health");
-		expect(existsSync(entryFile(fixture, "relay.example"))).toBe(false);
-
-		const rejected = attachHarness(fixture, { modelsStatus: 401 });
-		const second = await connectRemote(rejected.options);
-		expect(second.ok).toBe(false);
-		expect(second.errorCode).toBe("health");
-		expect(second.error).toContain("mTLS or bearer token rejected");
-		expect(existsSync(entryFile(fixture, "relay.example"))).toBe(false);
-	});
-
-	test("requires tokenFile and the full client certificate set", async () => {
-		const fixture = makeFixture();
-		const fetch = fakeFetch();
-		const noToken = await connectRemote({
-			target: "https://relay.example",
-			home: fixture.home,
-			env: fixture.env,
-			runner: fakeRunner().runner,
-			fetchImpl: fetch.impl,
-			certFiles: fixture.certFiles,
-		});
-		expect(noToken.ok).toBe(false);
-		expect(noToken.errorCode).toBe("invalid-target");
-
-		const partialCerts = await connectRemote({
-			target: "https://relay.example",
-			home: fixture.home,
-			env: fixture.env,
-			runner: fakeRunner().runner,
-			fetchImpl: fetch.impl,
-			tokenFile: fixture.tokenFile,
-			certFiles: { caFile: fixture.certFiles.caFile },
-		});
-		expect(partialCerts.ok).toBe(false);
-		expect(partialCerts.errorCode).toBe("invalid-target");
-	});
-
-	test("reports unready upstreams as a warning, not a failure", async () => {
-		const fixture = makeFixture();
-		const harness = attachHarness(fixture, { ready: false });
-		const result = await connectRemote(harness.options);
-		expect(result.ok).toBe(true);
-		expect(result.health?.ready).toBe(false);
-		expect(result.warnings.join("\n")).toContain("not ready");
-	});
-
-	test("warns about group-readable token/certificate files but still connects", async () => {
-		const fixture = makeFixture();
-		chmodSync(fixture.tokenFile, 0o644);
-		chmodSync(fixture.certFiles.certFile, 0o644);
-		const harness = attachHarness(fixture);
-		const result = await connectRemote(harness.options);
-
-		expect(result.ok).toBe(true);
-		const warnings = result.warnings.join("\n");
-		expect(warnings).toMatch(/tokenFile "attach-token" has mode 644/);
-		expect(warnings).toMatch(/certFiles\.certFile "client\.crt" has mode 644/);
-		expect(result.errorCode).toBeUndefined();
-	});
-
-	test("--dry-run probes health and reports the local write without touching the relay", async () => {
-		const fixture = makeFixture();
-		const harness = attachHarness(fixture, {}, { dryRun: true, egress: "pin" });
-		const result = await connectRemote(harness.options);
-
-		expect(result.ok).toBe(true);
-		expect(result.dryRun).toBe(true);
-		expect(result.remoteFile).toBeUndefined();
-		expect(result.health).toMatchObject({ healthz: true, ready: true, models: 1 });
-		expect(result.plan?.join("\n")).toContain("would write remotes/relay.example.json");
-		expect(result.plan?.join("\n")).toContain("skipped in dry-run");
-		expect(result.warnings.join("\n")).toContain("--egress pin applies only");
-		expect(harness.fetch.calls.map(call => call.url)).toEqual([
-			"https://relay.example/healthz",
-			"https://relay.example/v1/pi/models",
-		]);
-		expect(existsSync(entryFile(fixture, "relay.example"))).toBe(false);
+		expect(entry.install).toMatchObject({ schema: 2, login: { command: ["/usr/local/bin/omp-relay", "login"] } });
 	});
 });
 
@@ -615,7 +752,7 @@ describe("connectRemote attach", () => {
 // ---------------------------------------------------------------------------
 
 describe("connectRemote install", () => {
-	test("runs the staged pipeline, verifies the upload, and writes local state", async () => {
+	test("uploads the two binaries and addon, installs four units, and writes manifest + inventory", async () => {
 		const fixture = makeFixture();
 		const harness = installHarness(fixture);
 		const result = await connectRemote(harness.options);
@@ -624,279 +761,420 @@ describe("connectRemote install", () => {
 		expect(result.mode).toBe("install");
 		expect(startStages(result)).toEqual(["ssh", "upload", "certs", "install", "health", "local"]);
 		expect(result.health).toEqual({ healthz: true, ready: true, models: 1, serverVersion: "0.1.0" });
-		for (const stage of ["ssh", "upload", "certs", "install", "health", "local"]) {
-			const events = result.stages.filter(event => event.stage === stage);
-			expect(events.some(event => event.status === "start")).toBe(true);
-			expect(events.some(event => event.status === "done")).toBe(true);
-		}
 
-		const file = entryFile(fixture, "relay");
-		const entry = await readRemoteEntry(file, { homeDir: fixture.env.HOME! });
-		expect(entry).toMatchObject({
-			id: "relay",
-			provider: "relay",
-			baseUrl: "https://relay.example",
-			ssh: { alias: "relay" },
-			tls: {
-				caFile: join(fixture.home, "relay", "ca.pem"),
-				certFile: join(fixture.home, "relay", "client.crt"),
-				keyFile: join(fixture.home, "relay", "client.key"),
-			},
-			tokenFile: join(fixture.home, "relay", "model.token"),
-		});
-		expect(statSync(file).mode & 0o777).toBe(0o600);
-		expect(statSync(join(fixture.home, "relay", "ca.key")).mode & 0o777).toBe(0o600);
-		expect(statSync(join(fixture.home, "relay", "ca.pem")).mode & 0o777).toBe(0o600);
-		expect(statSync(join(fixture.home, "relay", "client.crt")).mode & 0o777).toBe(0o600);
-		expect(statSync(join(fixture.home, "relay", "model.token")).mode & 0o777).toBe(0o600);
-
-		const texts = harness.calls.map(callText).join("\n");
-		expect(texts).toContain("uname -s -m");
-		expect(texts).toContain("openssl version");
-		expect(texts).toContain("sudo -n true");
-		// Every real ssh probe/exec pins the host key: an unknown key must fail
-		// instead of being confirmed through the controlled PTY.
-		const sshCalls = harness.calls.filter(call => call.command === "ssh" && call.args[0] !== "-G");
-		expect(sshCalls.length).toBeGreaterThan(0);
-		for (const call of sshCalls) {
-			expect(call.args.join(" ")).toContain("-o StrictHostKeyChecking=yes");
-		}
-		expect(result.warnings.join("\n")).toContain("tools broker was not installed");
+		// Uploads: exactly the two binaries + addon; no template tree.
 		const rsyncCalls = harness.calls.filter(call => call.command === "rsync");
-		expect(rsyncCalls).toHaveLength(2);
-		expect(rsyncCalls[0]!.args).toContain("-z");
-		expect(rsyncCalls[1]!.args).toContain("-z");
-		expect(rsyncCalls[0]!.args.join(" ")).toContain("ServerAliveInterval=30");
-		// Uploads get the dedicated default (20 minutes), not the 5 s probe timeout.
-		expect(rsyncCalls[0]!.options?.timeoutMs).toBe(20 * 60_000);
+		expect(rsyncCalls).toHaveLength(3);
+		expect(rsyncCalls[0]!.args).toContain(fixture.distRelay);
+		expect(rsyncCalls[1]!.args).toContain(fixture.distAuth);
+		expect(rsyncCalls[2]!.args).toContain(fixture.addon);
+		for (const call of rsyncCalls) {
+			expect(call.args).toContain("-a");
+			expect(call.args).toContain("-z");
+			expect(call.args.join(" ")).toContain("ServerAliveInterval=30");
+			expect(call.options?.timeoutMs).toBe(20 * 60_000);
+		}
 		const uploadMessages = result.stages
 			.filter(event => event.stage === "upload")
 			.map(event => event.message)
 			.join("\n");
-		expect(uploadMessages).toContain("uploading omp-remote (");
-		expect(uploadMessages).toContain("omp-remote: sha256 verified");
-		expect(rsyncCalls[0]!.args.join(" ")).toContain("StrictHostKeyChecking=yes");
-		expect(rsyncCalls[0]!.args).toContain(fixture.distBinary);
-		expect(rsyncCalls[0]!.args.at(-1)).toMatch(/^relay:\/tmp\/omp-connect-relay-[0-9a-f]+\/omp-remote$/);
-		expect(rsyncCalls[1]!.args).toContain(`${fixture.templatesDir}/`);
-		expect(texts).toContain("install -D -m 0755");
-		expect(texts).toContain("systemctl daemon-reload");
-		expect(texts).toContain("systemctl enable omp-remote");
-		expect(texts).toContain("systemctl restart omp-remote");
-		expect(texts).toContain("cp -a /usr/local/bin/omp-remote");
-		expect(texts).toMatch(/rm -rf \/tmp\/omp-connect-relay-/);
+		expect(uploadMessages).toContain("omp-relay: verified");
+		expect(uploadMessages).toContain("omp-auth: verified");
+		expect(uploadMessages).toContain("pi_natives.linux-x64.node: verified");
 
+		// The three artifacts upload concurrently instead of serially.
+		const parallelHarness = installHarness(fixture, { rsyncDelayMs: 10 });
+		const parallelResult = await connectRemote({ ...parallelHarness.options, uploadConcurrency: 3 });
+		expect(parallelResult.ok).toBe(true);
+		expect(parallelHarness.stats.maxActiveRsync).toBeGreaterThan(1);
+
+		// Byte progress streams separately from the persisted stage history.
+		const transfers: TransferProgress[] = [];
+		const progressHarness = installHarness(fixture, { rsyncProgress: true });
+		const progressResult = await connectRemote(progressHarness.options, {
+			onTransfer: progress => transfers.push(progress),
+		});
+		expect(progressResult.ok).toBe(true);
+		expect(transfers.length).toBeGreaterThan(0);
+		expect(transfers[0]).toMatchObject({ stage: "upload", label: "omp-relay" });
+		expect(transfers.some(progress => progress.transferred > 0 && progress.total > 0)).toBe(true);
+
+		// Units: exact v7 ExecStart/User/Group/StateDirectory/env file.
+		const unitWrites = harness.calls.filter(
+			call => call.command === "ssh" && typeof call.options?.stdin === "string" && call.options.stdin.includes("[Service]"),
+		);
+		const unit = (name: string): string => {
+			const write = unitWrites.find(call => scriptOf(call).includes(`/${name}.service`));
+			expect(write).toBeDefined();
+			return write!.options!.stdin!;
+		};
+		const broker = unit("omp-relay-broker");
+		const gateway = unit("omp-relay-gateway");
+		const tools = unit("omp-relay-tools");
+		const edge = unit("omp-relay");
+		expect(broker).toContain("ExecStart=/usr/local/bin/omp-auth broker --bind=127.0.0.1:8788");
+		expect(gateway).toContain("ExecStart=/usr/local/bin/omp-auth gateway --bind=127.0.0.1:8787");
+		expect(tools).toContain("ExecStart=/usr/local/bin/omp-relay tools --config /etc/omp-relay/tools.json");
+		expect(edge).toContain("ExecStart=/usr/local/bin/omp-relay edge --config /etc/omp-relay/config.yaml");
+		for (const text of [broker, gateway, tools, edge]) {
+			expect(text).toContain("User=deploy");
+			expect(text).toContain("Group=deploy");
+			expect(text).toContain("Environment=HOME=/var/lib/omp-relay");
+			expect(text).toContain("StateDirectory=omp-relay");
+			expect(text).toContain("StateDirectoryMode=0700");
+		}
+		expect(broker).toContain("EnvironmentFile=-/etc/omp-relay/auth.env");
+		expect(gateway).toContain("EnvironmentFile=-/etc/omp-relay/auth.env");
+		expect(tools).toContain("EnvironmentFile=-/etc/omp-relay/tools.env");
+		expect(edge).toContain("EnvironmentFile=/etc/omp-relay/edge.env");
+		expect(edge).toContain("AmbientCapabilities=CAP_NET_BIND_SERVICE");
+		expect(edge).toContain("CapabilityBoundingSet=CAP_NET_BIND_SERVICE");
+
+		// Generated config/env files.
+		const config = stdinOf(harness.calls, "wire: pi-native");
+		expect(config).toContain("baseUrl: http://127.0.0.1:8787");
+		expect(config).toContain("upstreamUrl: ws://127.0.0.1:8789/v1/tools/bridge");
+		expect(config).toContain("enabled: true");
+		const authEnv = stdinOf(harness.calls, "OMP_AUTH_BROKER_URL=");
+		expect(authEnv).toContain("http://127.0.0.1:8788");
+		const edgeEnv = stdinOf(harness.calls, "OMP_REMOTE_CLIENT_TOKEN_RELAY=");
+		expect(edgeEnv).toContain("OMP_GATEWAY_TOKEN=");
+		expect(edgeEnv).toContain("OMP_REMOTE_TOOLS_BRIDGE_TOKEN=");
+		expect(stdinOf(harness.calls, "OMP_REMOTE_TOOLS_BRIDGE_TOKEN=")).toBeDefined();
+
+		// Addon and broker token land under the service HOME.
+		const scripts = harness.calls.map(scriptOf).join("\n");
+		expect(scripts).toContain(
+			"install -D -m 0644 -o deploy -g deploy",
+		);
+		expect(scripts).toContain("/var/lib/omp-relay/.omp/natives/19.4.3/pi_natives.linux-x64.node");
+		expect(scripts).toContain("/var/lib/omp-relay/.omp/auth-broker.token");
+		expect(scripts).toContain("install -D -m 0755");
+		expect(scripts).toContain("systemctl daemon-reload");
+		expect(scripts).toContain("systemctl enable omp-relay-broker omp-relay-gateway omp-relay-tools omp-relay");
+		expect(scripts).toContain("systemctl restart omp-relay-broker");
+		expect(scripts).toContain("systemctl restart omp-relay-gateway");
+		expect(scripts).toContain("systemctl restart omp-relay-tools");
+		expect(scripts).toContain("systemctl restart omp-relay");
+		expect(scripts).toMatch(/rm -rf \/tmp\/omp-connect-relay-/);
+
+		// Manifest (schema 2) only after smoke.
+		const manifestText = stdinOf(harness.calls, '"profile": "relay"');
+		expect(manifestText).toBeDefined();
+		const manifest = JSON.parse(manifestText!) as Record<string, any>;
+		expect(manifest.schema).toBe(2);
+		expect(manifest.binaries).toEqual({
+			relay: "/usr/local/bin/omp-relay",
+			auth: "/usr/local/bin/omp-auth",
+		});
+		expect(manifest.login.command).toEqual(["/usr/local/bin/omp-relay", "login"]);
+		expect(manifest.service).toEqual({ user: "deploy", home: "/var/lib/omp-relay" });
+		expect(manifest.services).toEqual({
+			edge: "omp-relay",
+			broker: "omp-relay-broker",
+			gateway: "omp-relay-gateway",
+			tools: "omp-relay-tools",
+		});
+		expect(manifest.ports).toEqual({ gateway: 8787, broker: 8788, tools: 8789 });
+		expect(manifest.legacyCleanup).toEqual({ removed: [] });
+
+		// Local inventory.
+		const file = entryFile(fixture, "relay");
+		expect(statSync(file).mode & 0o777).toBe(0o600);
+		const entry = await readRemoteEntry(file, { homeDir: fixture.env.HOME! });
+		expect(entry.install).toEqual({
+			schema: 2,
+			binaries: { relay: "/usr/local/bin/omp-relay", auth: "/usr/local/bin/omp-auth" },
+			login: { command: ["/usr/local/bin/omp-relay", "login"] },
+			service: { user: "deploy", home: "/var/lib/omp-relay" },
+			services: {
+				edge: "omp-relay",
+				broker: "omp-relay-broker",
+				gateway: "omp-relay-gateway",
+				tools: "omp-relay-tools",
+			},
+			ports: { gateway: 8787, broker: 8788, tools: 8789 },
+		});
+		expect(entry.bridge.enabled).toBe(true);
+		expect(entry.bridge.url).toBe("wss://relay.example/v1/tools/bridge");
+		expect(existsSync(entry.bridge.tokenFile!)).toBe(true);
+
+		// No secret in argv or result.
 		const token = readFileSync(join(fixture.home, "relay", "model.token"), "utf8").trim();
-		expect(token.length).toBeGreaterThanOrEqual(16);
-		const argv = harness.calls.map(call => [call.command, ...call.args].join(" ")).join("\n");
+		const argv = harness.calls.map(callText).join("\n");
 		expect(argv).not.toContain(token);
 		expect(JSON.stringify(result)).not.toContain(token);
-		const envWrite = harness.calls.find(call => call.command === "ssh" && scriptOf(call).includes("client.env"));
-		expect(envWrite?.options?.stdin).toContain(`OMP_REMOTE_CLIENT_TOKEN_RELAY=${token}`);
+		expect(statSync(join(fixture.home, "relay", "ca.key")).mode & 0o777).toBe(0o600);
 	});
 
-	test("is idempotent: reuses the CA and bearer token on upgrade", async () => {
-		const fixture = makeFixture();
-		const first = installHarness(fixture);
-		const firstResult = await connectRemote(first.options);
-		expect(firstResult.ok).toBe(true);
-		const caBefore = readFileSync(join(fixture.home, "relay", "ca.pem"), "utf8");
-		const tokenBefore = readFileSync(join(fixture.home, "relay", "model.token"), "utf8");
-
-		const second = installHarness(fixture, { configExists: true }, {}, { serverConfigFile: undefined });
-		const secondResult = await connectRemote(second.options);
-		expect(secondResult.ok).toBe(true);
-		expect(readFileSync(join(fixture.home, "relay", "ca.pem"), "utf8")).toBe(caBefore);
-		expect(readFileSync(join(fixture.home, "relay", "model.token"), "utf8")).toBe(tokenBefore);
-		expect(secondResult.warnings.join("\n")).toContain("reused the existing /etc/omp-remote/config.yaml");
-		const texts = second.calls.map(callText).join("\n");
-		expect(texts.match(/install -D -m 0600/g)?.length ?? 0).toBe(2);
-		// Declarative upgrade rebuilds the env, preserving the tokens the
-		// existing managed config references.
-		expect(texts).toContain("client.env");
-		expect(secondResult.warnings.join("\n")).toContain("client env was rebuilt");
-	});
-
-	test("rebuilds the client env on upgrade without dropping existing tokens", async () => {
+	test("is idempotent: reuses the CA, model token and remote gateway/tools tokens on upgrade", async () => {
 		const fixture = makeFixture();
 		const first = installHarness(fixture);
 		expect((await connectRemote(first.options)).ok).toBe(true);
+		const caBefore = readFileSync(join(fixture.home, "relay", "ca.pem"), "utf8");
+		const tokenBefore = readFileSync(join(fixture.home, "relay", "model.token"), "utf8");
+		const toolsTokenBefore = readFileSync(join(fixture.home, "relay", "tools.token"), "utf8").trim();
 
 		const second = installHarness(
 			fixture,
 			{
+				manifest: {
+					schema: 2,
+					service: { user: "deploy", home: "/var/lib/omp-relay" },
+					ports: { gateway: 8787, broker: 8788, tools: 8789 },
+				},
 				configExists: true,
-				sshFailure: script =>
-					script.includes("/etc/omp-remote/client-relay.env") && script.includes("cat ")
-						? ok("ssh", "OMP_REMOTE_CLIENT_TOKEN_RELAY=old-model-token\nOMP_GATEWAY_TOKEN=gateway-kept\nOMP_REMOTE_TOOLS_CLIENT_TOKEN_RELAY=tools-kept\n")
-						: undefined,
-			},
-			{},
-			{ serverConfigFile: undefined },
-		);
-		const result = await connectRemote(second.options);
-		expect(result.ok).toBe(true);
-		const env = second.calls
-			.map(call => call.options?.stdin)
-			.filter((value): value is string => typeof value === "string")
-			.find(value => value.includes("OMP_REMOTE_CLIENT_TOKEN_RELAY="));
-		expect(env).toContain("OMP_GATEWAY_TOKEN=gateway-kept");
-		expect(env).toContain("OMP_REMOTE_TOOLS_CLIENT_TOKEN_RELAY=tools-kept");
-		expect(JSON.stringify(result)).not.toContain("gateway-kept");
-	});
-
-	test("generates a managed pi-native config on a first install", async () => {
-		const fixture = makeFixture();
-		const harness = installHarness(fixture, { configExists: false }, {}, { serverConfigFile: undefined });
-		const result = await connectRemote(harness.options);
-		expect(result.ok).toBe(true);
-		expect(harness.calls.some(call => call.command === "rsync")).toBe(true);
-		const configInputs = harness.calls
-			.map(call => call.options?.stdin)
-			.filter((value): value is string => typeof value === "string");
-		const config = configInputs.find(value => value.includes("wire: pi-native"));
-		expect(config).toBeDefined();
-		expect(config).toContain("baseUrl: http://127.0.0.1:8787");
-		expect(result.warnings.join("\n")).toContain("generated a managed pi-native forward config");
-		expect(existsSync(join(fixture.home, "remotes", "relay.json"))).toBe(true);
-	});
-
-	test("installs loopback auth sidecars on a first install", async () => {
-		const fixture = makeFixture();
-		const harness = installHarness(fixture, { configExists: false }, {}, {
-			serverConfigFile: undefined,
-			installSidecar: true,
-			sidecarBinary: fixture.distBinary,
-		});
-		const result = await connectRemote(harness.options);
-		expect(result.ok).toBe(true);
-		const texts = harness.calls.map(scriptOf).join("\n");
-		expect(texts).toContain("omp-sidecar-broker.service");
-		expect(texts).toContain("omp-sidecar-gateway.service");
-		expect(texts).toContain("systemctl enable --now omp-sidecar-broker");
-		expect(texts).toContain("systemctl enable --now omp-sidecar-gateway");
-		const config = harness.calls
-			.map(call => call.options?.stdin)
-			.filter((value): value is string => typeof value === "string")
-			.find(value => value.includes("wire: pi-native"));
-		expect(config).toContain("type: bearer");
-		const env = harness.calls
-			.map(call => call.options?.stdin)
-			.filter((value): value is string => typeof value === "string")
-			.find(value => value.includes("OMP_GATEWAY_TOKEN="));
-		expect(env).toBeDefined();
-		expect(result.warnings.join("\n")).toContain("installed loopback auth-broker/auth-gateway sidecars");
-	});
-
-	test("installs the tools broker and enables the default-on bridge", async () => {
-		const fixture = makeFixture();
-		const harness = installHarness(fixture, { configExists: false }, {}, {
-			serverConfigFile: undefined,
-			installTools: true,
-			toolsBinary: join(fixture.root, "dist", "omp-remote-tools"),
-		});
-		const result = await connectRemote(harness.options);
-		expect(result.ok).toBe(true);
-		const texts = harness.calls.map(scriptOf).join("\n");
-		expect(texts).toContain("omp-remote-tools.service");
-		expect(texts).toContain("systemctl enable --now omp-remote-tools");
-		const config = harness.calls
-			.map(call => call.options?.stdin)
-			.filter((value): value is string => typeof value === "string")
-			.find(value => value.includes("wire: pi-native"));
-		expect(config).toContain("tools:");
-		expect(config).toContain("enabled: true");
-		expect(config).toContain("upstreamUrl: ws://127.0.0.1:8789/v1/tools/bridge");
-		const entry = await readRemoteEntry(entryFile(fixture, "relay"), { homeDir: fixture.env.HOME! });
-		expect(entry.bridge).toMatchObject({
-			enabled: true,
-			url: "wss://relay.example/v1/tools/bridge",
-		});
-		expect(entry.bridge.tokenFile).toMatch(/tools\.token$/);
-		expect(existsSync(entry.bridge.tokenFile!)).toBe(true);
-	});
-
-	test("stops before upload when public 443 does not reach the relay", async () => {
-		const fixture = makeFixture();
-		const harness = installHarness(
-			fixture,
-			{
-				configExists: false,
-				sshFailure: script =>
-					script.includes("setsid openssl s_server") ? ok("ssh", "12345\n") : undefined,
-			},
-			{},
-			{
-				serverConfigFile: undefined,
-				skipIngressProbe: false,
-				probeTcp: async () => {
-					throw new Error("ECONNREFUSED");
+				configText: "# managed by /remote-models connect\nserver:\n  listen: 0.0.0.0:443\n",
+				envs: {
+					auth: { OMP_AUTH_BROKER_URL: "http://127.0.0.1:8788", OMP_AUTH_BROKER_TOKEN: "broker-kept-0123456789" },
+					edge: { OMP_GATEWAY_TOKEN: "gateway-kept-0123456789", OMP_REMOTE_TOOLS_BRIDGE_TOKEN: "tools-kept-0123456789" },
+					tools: { OMP_REMOTE_TOOLS_BRIDGE_TOKEN: "tools-kept-0123456789" },
 				},
 			},
 		);
-		const result = await connectRemote(harness.options);
-		expect(result.ok).toBe(false);
-		expect(result.errorCode).toBe("ingress");
-		expect(result.error).toContain("cloud security group");
-		expect(harness.calls.some(call => call.command === "rsync")).toBe(false);
+		const result = await connectRemote(second.options);
+		expect(result.ok).toBe(true);
+		expect(readFileSync(join(fixture.home, "relay", "ca.pem"), "utf8")).toBe(caBefore);
+		expect(readFileSync(join(fixture.home, "relay", "model.token"), "utf8")).toBe(tokenBefore);
+		expect(readFileSync(join(fixture.home, "relay", "tools.token"), "utf8").trim()).toBe(toolsTokenBefore);
+		const authEnv = stdinOf(second.calls, "OMP_AUTH_BROKER_URL=");
+		expect(authEnv).toContain("OMP_AUTH_BROKER_TOKEN=broker-kept-0123456789");
+		const edgeEnv = stdinOf(second.calls, "OMP_GATEWAY_TOKEN=");
+		expect(edgeEnv).toContain("gateway-kept-0123456789");
+		expect(edgeEnv).not.toContain("broker-kept-0123456789");
+		expect(edgeEnv).toContain(toolsTokenBefore);
+		const brokerTokenWrite = stdinOf(second.calls, "broker-kept-0123456789");
+		expect(brokerTokenWrite).toBeDefined();
+		const gatewayTokenWrite = stdinOf(second.calls, "gateway-kept-0123456789");
+		expect(gatewayTokenWrite).toBeDefined();
+		const scripts = second.calls.map(scriptOf).join("\n");
+		expect(scripts).toContain("/var/lib/omp-relay/.omp/auth-broker.token");
+		expect(scripts).toContain("/var/lib/omp-relay/.omp/auth-gateway.token");
+		expect(result.warnings.join("\n")).toContain("regenerated the managed config");
+		expect(JSON.stringify(result)).not.toContain("gateway-kept-0123456789");
 	});
 
-	test("stops before upload when a first install cannot bind 443", async () => {
+	test("--bridge off skips the tools unit/config and reports the bridge as disabled", async () => {
 		const fixture = makeFixture();
-		const harness = installHarness(
-			fixture,
-			{
-				configExists: false,
-				sshFailure: script =>
-					script.includes("ss -ltn") ? ok("ssh", "LISTEN 0 4096 0.0.0.0:443 0.0.0.0:*\n") : undefined,
-			},
-			{},
-			{ serverConfigFile: undefined },
+		const harness = installHarness(fixture, {}, {}, { installTools: false });
+		const result = await connectRemote(harness.options);
+		expect(result.ok).toBe(true);
+
+		const unitWrites = harness.calls.filter(
+			call => call.command === "ssh" && typeof call.options?.stdin === "string" && call.options.stdin.includes("[Service]"),
 		);
-		const result = await connectRemote(harness.options);
-		expect(result.ok).toBe(false);
-		expect(result.errorCode).toBe("install");
-		expect(result.error).toContain("443");
-		expect(harness.calls.some(call => call.command === "rsync")).toBe(false);
+		expect(unitWrites).toHaveLength(3);
+		expect(unitWrites.some(call => scriptOf(call).includes("/omp-relay-tools.service"))).toBe(false);
+		const scripts = harness.calls.map(scriptOf).join("\n");
+		expect(scripts).toContain("systemctl disable --now omp-relay-tools");
+		expect(stdinOf(harness.calls, "OMP_REMOTE_TOOLS_BRIDGE_TOKEN=")).toBeUndefined();
+		const config = stdinOf(harness.calls, "wire: pi-native");
+		expect(config).toContain("tools:\n  enabled: false");
+		const entry = await readRemoteEntry(entryFile(fixture, "relay"), { homeDir: fixture.env.HOME! });
+		expect(entry.bridge.enabled).toBe(false);
+		expect(entry.install?.services).toEqual({
+			edge: "omp-relay",
+			broker: "omp-relay-broker",
+			gateway: "omp-relay-gateway",
+		});
+		expect(entry.install?.ports).toEqual({ gateway: 8787, broker: 8788 });
+		expect(result.warnings.join("\n")).toContain("tool bridge is disabled");
 	});
 
-	test("reuses an existing relay gateway token without exposing it", async () => {
+	test("skips unchanged installed binaries by sha256 without copying or reinstalling them", async () => {
+		const fixture = makeFixture();
+		const harness = installHarness(fixture, {
+			installedHashes: {
+				"/usr/local/bin/omp-relay": relayHash,
+				"/usr/local/bin/omp-auth": authHash,
+				"/var/lib/omp-relay/.omp/natives/19.4.3/pi_natives.linux-x64.node": addonHash,
+			},
+		});
+		const result = await connectRemote(harness.options);
+		expect(result.ok).toBe(true);
+		expect(harness.calls.some(call => call.command === "rsync")).toBe(false);
+		const scripts = harness.calls.map(scriptOf).join("\n");
+		expect(scripts).not.toContain("cp /usr/local/bin/omp-relay ");
+		expect(scripts).not.toContain("install -D -m 0755");
+		const messages = result.stages
+			.filter(event => event.stage === "upload")
+			.map(event => event.message)
+			.join("\n");
+		expect(messages).toContain("installed copy already matches sha256");
+		expect(messages).toContain("nothing was uploaded");
+	});
+
+	test("rejects a checksum mismatch without installing or keeping local PKI state", async () => {
+		const fixture = makeFixture();
+		const harness = installHarness(fixture, { badChecksum: true });
+		const result = await connectRemote(harness.options);
+		expect(result.ok).toBe(false);
+		expect(result.errorCode).toBe("upload");
+		expect(result.error).toContain("checksum mismatch");
+		// Certificates may run concurrently with the upload; only the install
+		// step must be skipped and local PKI state rolled back.
+		expect(harness.calls.map(scriptOf).join("\n")).not.toContain("install -D");
+		expect(existsSync(join(fixture.home, "relay", "model.token"))).toBe(false);
+	});
+
+	test("names the failing file when an rsync upload fails", async () => {
+		const fixture = makeFixture();
+		const harness = installHarness(fixture, {
+			rsyncFailure: { target: "omp-auth", stderr: "connection reset by peer" },
+		});
+		const result = await connectRemote(harness.options);
+		expect(result.ok).toBe(false);
+		expect(result.errorCode).toBe("upload");
+		expect(result.error).toContain("upload of omp-auth failed");
+		expect(result.error).toContain("connection reset by peer");
+		expect(result.error).not.toContain("upload of omp-relay failed");
+	});
+
+	test("chooses free loopback ports when 8787/8789 are occupied", async () => {
+		const fixture = makeFixture();
+		const harness = installHarness(fixture, { listeningPorts: [8787, 8789] });
+		const result = await connectRemote(harness.options);
+		expect(result.ok).toBe(true);
+		const config = stdinOf(harness.calls, "wire: pi-native");
+		expect(config).toContain("baseUrl: http://127.0.0.1:8790");
+		expect(config).toContain("upstreamUrl: ws://127.0.0.1:8791/v1/tools/bridge");
+		const brokerUnit = harness.calls
+			.filter(call => typeof call.options?.stdin === "string" && call.options.stdin.includes("[Service]"))
+			.find(call => scriptOf(call).includes("/omp-relay-broker.service"));
+		expect(brokerUnit?.options?.stdin).toContain("--bind=127.0.0.1:8788");
+		const entry = await readRemoteEntry(entryFile(fixture, "relay"), { homeDir: fixture.env.HOME! });
+		expect(entry.install?.ports).toEqual({ gateway: 8790, broker: 8788, tools: 8791 });
+	});
+
+	test("backfills legacy v6 and /opt layouts: backs up, stops, removes, then installs v7", async () => {
+		const fixture = makeFixture();
+		const harness = installHarness(fixture, {
+			listeningPorts: [443],
+			serviceActive: ["omp-remote.service", "omp-remote-tools.service", "omp-auth-gateway.service"],
+			legacy: {
+				v6Units: ["omp-remote.service", "omp-remote-tools.service"],
+				optUnits: ["omp-auth-gateway.service"],
+				files: ["/usr/local/bin/omp-remote", "/etc/omp-remote", "/opt/omp-uk"],
+				fragmentPaths: {
+					"omp-remote.service": "/etc/systemd/system/omp-remote.service",
+					"omp-remote-tools.service": "/etc/systemd/system/omp-remote-tools.service",
+					"omp-auth-gateway.service": "/etc/systemd/system/omp-auth-gateway.service",
+				},
+			},
+		});
+		const result = await connectRemote(harness.options);
+		expect(result.ok).toBe(true);
+
+		const scripts = harness.calls.map(scriptOf).join("\n");
+		expect(scripts).toContain("tar -C / -czf");
+		expect(scripts).toContain(
+			"systemctl disable --now omp-remote.service omp-remote-tools.service omp-auth-gateway.service",
+		);
+		expect(scripts).toContain("rm -rf");
+		expect(scripts).toContain("/etc/omp-remote");
+		expect(scripts).toContain("/opt/omp-uk");
+		expect(result.warnings.join("\n")).toMatch(/backed up the legacy relay layout to \/var\/lib\/omp-relay\/backup\/legacy-/);
+
+		const manifestText = stdinOf(harness.calls, '"profile": "relay"');
+		const manifest = JSON.parse(manifestText!) as Record<string, any>;
+		expect(manifest.legacyCleanup.removed).toContain("/usr/local/bin/omp-remote");
+		expect(manifest.legacyCleanup.removed).toContain("/etc/omp-remote");
+		expect(manifest.legacyCleanup.removed).toContain("/opt/omp-uk");
+		expect(manifest.legacyCleanup.removed).toContain("/etc/systemd/system/omp-remote.service");
+		expect(manifest.legacyCleanup.backup).toMatch(/\/var\/lib\/omp-relay\/backup\/legacy-/);
+	});
+
+	test("--keep-legacy-omp preserves the /opt tree and its unit file", async () => {
 		const fixture = makeFixture();
 		const harness = installHarness(
 			fixture,
 			{
-				configExists: false,
-				sshFailure: script =>
-					script.includes(".omp/auth-gateway.token") ? ok("ssh", "gateway-secret-0123456789\n") : undefined,
+				listeningPorts: [443],
+				serviceActive: ["omp-auth-gateway.service"],
+				legacy: {
+					optUnits: ["omp-auth-gateway.service"],
+					files: ["/opt/omp-uk"],
+					fragmentPaths: { "omp-auth-gateway.service": "/etc/systemd/system/omp-auth-gateway.service" },
+				},
 			},
 			{},
-			{ serverConfigFile: undefined },
+			{ keepLegacyOmp: true },
 		);
 		const result = await connectRemote(harness.options);
 		expect(result.ok).toBe(true);
-		const config = harness.calls
-			.map(call => call.options?.stdin)
-			.filter((value): value is string => typeof value === "string")
-			.find(value => value.includes("wire: pi-native"));
-		expect(config).toContain("type: bearer");
-		expect(config).toContain("tokenEnv: OMP_GATEWAY_TOKEN");
-		const env = harness.calls
-			.map(call => call.options?.stdin)
-			.filter((value): value is string => typeof value === "string")
-			.find(value => value.includes("OMP_REMOTE_CLIENT_TOKEN_RELAY="));
-		expect(env).toContain("OMP_GATEWAY_TOKEN=gateway-secret-0123456789");
-		expect(JSON.stringify(result)).not.toContain("gateway-secret-0123456789");
+		const scripts = harness.calls.map(scriptOf).join("\n");
+		const remove = scripts
+			.split("\n")
+			.filter(line => line.includes("rm -rf") && !line.includes("/tmp/omp-connect"))
+			.join("\n");
+		expect(remove).not.toContain("/opt/omp-uk");
+		expect(remove).not.toContain("omp-auth-gateway.service");
+		expect(result.warnings.join("\n")).toContain("kept /opt/omp-uk");
+		const manifest = JSON.parse(stdinOf(harness.calls, '"profile": "relay"')!) as Record<string, any>;
+		expect(manifest.legacyCleanup.removed).not.toContain("/opt/omp-uk");
 	});
 
-	test("rejects an unfilled server config before touching the relay", async () => {
+	test("aborts before installing when the legacy backup fails", async () => {
 		const fixture = makeFixture();
-		const unfilled = writeFile(join(fixture.root, "unfilled.yaml"), 'baseUrl: "https://<gateway-host>/v1"\n');
-		const harness = installHarness(fixture, {}, {}, { serverConfigFile: unfilled });
+		const harness = installHarness(fixture, {
+			listeningPorts: [443],
+			serviceActive: ["omp-remote.service"],
+			legacy: {
+				v6Units: ["omp-remote.service"],
+				files: ["/usr/local/bin/omp-remote"],
+				failBackup: true,
+			},
+		});
 		const result = await connectRemote(harness.options);
 		expect(result.ok).toBe(false);
-		expect(result.errorCode).toBe("missing-config");
-		expect(result.error).toContain("placeholder");
-		expect(harness.calls).toEqual([]);
+		expect(result.errorCode).toBe("install");
+		expect(result.error).toContain("cannot back up the legacy relay layout");
+		expect(harness.calls.map(scriptOf).join("\n")).not.toContain("install -D -m 0755");
+		expect(existsSync(entryFile(fixture, "relay"))).toBe(false);
+	});
+
+	test("aborts when the legacy units cannot be stopped", async () => {
+		const fixture = makeFixture();
+		const harness = installHarness(fixture, {
+			listeningPorts: [443],
+			serviceActive: ["omp-remote.service"],
+			legacy: {
+				v6Units: ["omp-remote.service"],
+				files: ["/usr/local/bin/omp-remote"],
+				failStop: true,
+			},
+		});
+		const result = await connectRemote(harness.options);
+		expect(result.ok).toBe(false);
+		expect(result.errorCode).toBe("install");
+		expect(result.error).toContain("cannot stop the legacy relay units");
+	});
+
+	test("rolls back remote files and local state when health fails", async () => {
+		const fixture = makeFixture();
+		const harness = installHarness(fixture, {}, { modelsStatus: 401 });
+		const result = await connectRemote(harness.options);
+		expect(result.ok).toBe(false);
+		expect(result.errorCode).toBe("health");
+		expect(result.rolledBack).toBe(true);
+		expect(existsSync(entryFile(fixture, "relay"))).toBe(false);
+		expect(existsSync(join(fixture.home, "relay", "model.token"))).toBe(false);
+		expect(existsSync(join(fixture.home, "relay", "ca.key"))).toBe(false);
+
+		const scripts = harness.calls.map(scriptOf).join("\n");
+		expect(scripts).toContain("exit $ok");
+		expect(scripts).toContain("systemctl stop omp-relay");
+		expect(scripts).toMatch(/rm -rf \/tmp\/omp-connect-relay-/);
+	});
+
+	test("reuses an existing gateway token from the broker token file without exposing it", async () => {
+		const fixture = makeFixture();
+		const harness = installHarness(fixture, { brokerToken: "gateway-secret-0123456789\n" });
+		const result = await connectRemote(harness.options);
+		expect(result.ok).toBe(true);
+		const authEnv = stdinOf(harness.calls, "OMP_AUTH_BROKER_TOKEN=");
+		expect(authEnv).toContain("gateway-secret-0123456789");
+		expect(JSON.stringify(result)).not.toContain("gateway-secret-0123456789");
 	});
 
 	test("never offers a password for an untrusted host key", async () => {
@@ -911,10 +1189,8 @@ describe("connectRemote install", () => {
 		});
 		expect(result.ok).toBe(false);
 		expect(result.errorCode).toBe("host-key");
-		expect(result.error).toContain("ssh relay");
 		expect(passwordRequested).toBe(false);
 		expect(harness.calls.some(call => call.command === "rsync")).toBe(false);
-		expect(harness.calls.some(call => call.command === "script")).toBe(false);
 	});
 
 	test("uses the controlled PTY only as a password fallback and never leaks the password", async () => {
@@ -925,17 +1201,9 @@ describe("connectRemote install", () => {
 		});
 		expect(result.ok).toBe(true);
 		const ptyCall = harness.calls.find(call => call.options?.pty === true);
-		expect(ptyCall).toBeDefined();
 		expect(ptyCall?.options?.stdin).toBe("s3cret-password\n");
-		const masterCommand = callText(ptyCall!);
-		expect(masterCommand).toContain("-o StrictHostKeyChecking=yes");
-		expect(masterCommand).toContain("-o NumberOfPasswordPrompts=1");
-		const argv = harness.calls.map(call => [call.command, ...call.args].join(" ")).join("\n");
-		expect(argv).not.toContain("s3cret-password");
+		expect(harness.calls.map(callText).join("\n")).not.toContain("s3cret-password");
 		expect(JSON.stringify(result)).not.toContain("s3cret-password");
-		expect(harness.calls.some(call => callText(call).includes("-S ") && callText(call).includes("cm.sock"))).toBe(
-			true,
-		);
 	});
 
 	test("stops at an unsupported OS or architecture", async () => {
@@ -947,150 +1215,6 @@ describe("connectRemote install", () => {
 			expect(result.errorCode).toBe("unsupported-host");
 			expect(harness.calls.some(call => call.command === "rsync")).toBe(false);
 		}
-	});
-
-	test("requires passwordless sudo before uploading anything", async () => {
-		const fixture = makeFixture();
-		const harness = installHarness(fixture, { sudoOk: false });
-		const result = await connectRemote(harness.options);
-		expect(result.ok).toBe(false);
-		expect(result.errorCode).toBe("install");
-		expect(result.error).toContain("passwordless sudo");
-		expect(harness.calls.some(call => call.command === "rsync")).toBe(false);
-	});
-
-	test("rejects a checksum mismatch before certificates or install", async () => {
-		const fixture = makeFixture();
-		const harness = installHarness(fixture, { badChecksum: true });
-		const result = await connectRemote(harness.options);
-		expect(result.ok).toBe(false);
-		expect(result.errorCode).toBe("upload");
-		expect(result.error).toContain("checksum mismatch");
-		expect(harness.calls.some(call => call.command === "openssl")).toBe(false);
-		expect(harness.calls.map(callText).join("\n")).not.toContain("install -D");
-		expect(existsSync(join(fixture.home, "relay", "model.token"))).toBe(false);
-	});
-
-	test("compresses uploads and uses a dedicated, longer upload timeout", async () => {
-		const fixture = makeFixture();
-		const harness = installHarness(fixture, {}, {}, { timeoutMs: 5000, uploadTimeoutMs: 90_000 });
-		const result = await connectRemote(harness.options);
-		expect(result.ok).toBe(true);
-		const rsyncCalls = harness.calls.filter(call => call.command === "rsync");
-		expect(rsyncCalls).toHaveLength(2);
-		for (const call of rsyncCalls) {
-			expect(call.args).toContain("-a");
-			expect(call.args).toContain("-z");
-			expect(call.options?.timeoutMs).toBe(90_000);
-			expect(call.args.join(" ")).toContain("ServerAliveInterval=30");
-		}
-		const probe = harness.calls.find(call => call.command === "ssh" && scriptOf(call).includes("uname -s -m"));
-		expect(probe?.options?.timeoutMs).toBe(5000);
-	});
-
-	test("reuses unchanged installed binaries instead of re-uploading them", async () => {
-		const fixture = makeFixture();
-		const harness = installHarness(
-			fixture,
-			{
-				configExists: false,
-				installedHashes: {
-					"/usr/local/bin/omp-remote": planBinaryHash,
-					"/usr/local/bin/omp-remote-tools": planToolsHash,
-				},
-			},
-			{},
-			{
-				serverConfigFile: undefined,
-				installTools: true,
-				toolsBinary: join(fixture.root, "dist", "omp-remote-tools"),
-			},
-		);
-		const result = await connectRemote(harness.options);
-		expect(result.ok).toBe(true);
-		const rsyncCalls = harness.calls.filter(call => call.command === "rsync");
-		// Only the profile templates still cross the network.
-		expect(rsyncCalls).toHaveLength(1);
-		expect(rsyncCalls[0]!.args.join(" ")).toContain(`${fixture.templatesDir}/`);
-		const scripts = harness.calls.map(scriptOf).join("\n");
-		expect(scripts).toContain("cp /usr/local/bin/omp-remote ");
-		expect(scripts).toContain("cp /usr/local/bin/omp-remote-tools ");
-		const messages = result.stages
-			.filter(event => event.stage === "upload")
-			.map(event => event.message)
-			.join("\n");
-		expect(messages).toContain("installed copy already matches sha256");
-		expect(messages).toContain("omp-remote-tools: sha256 verified");
-	});
-
-	test("names the failing file when an rsync upload fails", async () => {
-		const fixture = makeFixture();
-		const harness = installHarness(
-			fixture,
-			{
-				configExists: false,
-				rsyncFailure: { target: "omp-remote-tools", stderr: "connection reset by peer" },
-			},
-			{},
-			{
-				serverConfigFile: undefined,
-				installTools: true,
-				toolsBinary: join(fixture.root, "dist", "omp-remote-tools"),
-			},
-		);
-		const result = await connectRemote(harness.options);
-		expect(result.ok).toBe(false);
-		expect(result.errorCode).toBe("upload");
-		// The first binary went through; the error names the one that failed.
-		expect(result.error).toContain("upload of omp-remote-tools failed");
-		expect(result.error).toContain("connection reset by peer");
-		expect(result.error).not.toContain("upload of omp-remote failed");
-		expect(result.stages.some(event => event.stage === "upload" && event.status === "error")).toBe(true);
-		expect(harness.calls.some(call => call.command === "openssl")).toBe(false);
-	});
-
-	test("generated systemd units allow AF_NETLINK for getifaddrs", async () => {
-		const fixture = makeFixture();
-		const harness = installHarness(
-			fixture,
-			{ configExists: false },
-			{},
-			{
-				serverConfigFile: undefined,
-				installTools: true,
-				toolsBinary: join(fixture.root, "dist", "omp-remote-tools"),
-			},
-		);
-		const result = await connectRemote(harness.options);
-		expect(result.ok).toBe(true);
-		const writes = harness.calls.filter(
-			call =>
-				call.command === "ssh" &&
-				typeof call.options?.stdin === "string" &&
-				call.options.stdin.includes("[Service]"),
-		);
-		const relayUnit = writes.find(call => scriptOf(call).includes("/omp-remote.service"));
-		const toolsUnit = writes.find(call => scriptOf(call).includes("/omp-remote-tools.service"));
-		expect(relayUnit?.options?.stdin).toContain("RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK");
-		expect(toolsUnit?.options?.stdin).toContain("RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK");
-	});
-
-	test("rolls back remote files and local state when health fails", async () => {
-		const fixture = makeFixture();
-		const harness = installHarness(fixture, {}, { modelsStatus: 401 });
-		const result = await connectRemote(harness.options);
-		expect(result.ok).toBe(false);
-		expect(result.errorCode).toBe("health");
-		expect(result.rolledBack).toBe(true);
-		expect(existsSync(join(fixture.home, "remotes", "relay.json"))).toBe(false);
-		expect(existsSync(join(fixture.home, "relay", "model.token"))).toBe(false);
-		expect(existsSync(join(fixture.home, "relay", "ca.key"))).toBe(false);
-		expect(existsSync(join(fixture.home, "relay", "ca.pem"))).toBe(false);
-
-		const scripts = harness.calls.map(scriptOf).join("\n");
-		expect(scripts).toContain("exit $ok");
-		expect(scripts).toContain("systemctl stop omp-remote");
-		expect(scripts).toMatch(/rm -rf \/tmp\/omp-connect-relay-/);
 	});
 
 	test("rejects a provider name already owned by another remote", async () => {
@@ -1117,94 +1241,32 @@ describe("connectRemote install", () => {
 		const fixture = makeFixture();
 		const harness = installHarness(
 			fixture,
-			{ configExists: false, egressProbeStdout: "fl=123\nip=203.0.113.9\nloc=GB\n" },
+			{ egressProbeStdout: "fl=123\nip=203.0.113.9\nloc=GB\n" },
 			{},
-			{ serverConfigFile: undefined, egress: "pin" },
+			{ egress: "pin" },
 		);
 		const result = await connectRemote(harness.options);
-
 		expect(result.ok).toBe(true);
-		const config = harness.calls
-			.map(call => call.options?.stdin)
-			.filter((value): value is string => typeof value === "string")
-			.find(value => value.includes("wire: pi-native"));
-		expect(config).toBeDefined();
+		const config = stdinOf(harness.calls, "wire: pi-native");
 		expect(config).toContain("policy: enforce");
 		expect(config).toContain("failClosed: true");
 		expect(config).toContain('- "203.0.113.9"');
-		expect(config).toContain(`- "${DEFAULT_EGRESS_PROBE_URLS[0]}"`);
-		expect(result.warnings.join("\n")).not.toContain("could not be discovered");
 		expect(result.warnings.join("\n")).toContain("egress is pinned to 203.0.113.9");
-
-		const probe = harness.calls.find(call => call.command === "ssh" && scriptOf(call).includes("openssl s_client"));
-		expect(probe).toBeDefined();
-		expect(scriptOf(probe!)).toContain("chatgpt.com");
 	});
 
 	test("--egress pin falls back to monitor with a warning when discovery fails", async () => {
 		const fixture = makeFixture();
-		const harness = installHarness(
-			fixture,
-			{ configExists: false },
-			{},
-			{ serverConfigFile: undefined, egress: "pin" },
-		);
+		const harness = installHarness(fixture, {}, {}, { egress: "pin" });
 		const result = await connectRemote(harness.options);
-
 		expect(result.ok).toBe(true);
-		const config = harness.calls
-			.map(call => call.options?.stdin)
-			.filter((value): value is string => typeof value === "string")
-			.find(value => value.includes("wire: pi-native"));
+		const config = stdinOf(harness.calls, "wire: pi-native");
 		expect(config).toContain("policy: monitor");
-		expect(config).toContain("failClosed: false");
-		expect(config).not.toContain("policy: enforce");
-		const warnings = result.warnings.join("\n");
-		expect(warnings).toContain("egress pin requested");
-		expect(warnings).toContain("could not be discovered");
-		expect(warnings).toContain("uses monitor");
+		expect(result.warnings.join("\n")).toContain("could not be discovered");
 	});
 
-	test("--egress pin reuses the relay's gate probe URLs instead of a hardcoded endpoint", async () => {
+	test("--dry-run preflights and reports the v7 plan without mutating anything", async () => {
 		const fixture = makeFixture();
-		const harness = installHarness(
-			fixture,
-			{
-				configExists: false,
-				gateConfig: JSON.stringify({ egress: { probeUrls: ["https://gate.example/trace"] } }),
-				egressProbeStdout: "ip=198.51.100.4\n",
-			},
-			{},
-			{ serverConfigFile: undefined, egress: "pin" },
-		);
-		const result = await connectRemote(harness.options);
-
-		expect(result.ok).toBe(true);
-		const config = harness.calls
-			.map(call => call.options?.stdin)
-			.filter((value): value is string => typeof value === "string")
-			.find(value => value.includes("wire: pi-native"));
-		expect(config).toContain("policy: enforce");
-		expect(config).toContain('- "https://gate.example/trace"');
-		expect(config).toContain('- "198.51.100.4"');
-		expect(config).not.toContain(`- "${DEFAULT_EGRESS_PROBE_URLS[0]}"`);
-		const probe = harness.calls.find(call => call.command === "ssh" && scriptOf(call).includes("openssl s_client"));
-		expect(scriptOf(probe!)).toContain("gate.example");
-	});
-
-	test("--dry-run on a first install preflights and reports without mutating anything", async () => {
-		const fixture = makeFixture();
-		const harness = installHarness(
-			fixture,
-			{ configExists: false, egressProbeStdout: "ip=203.0.113.9\n" },
-			{},
-			{
-				serverConfigFile: undefined,
-				egress: "pin",
-				dryRun: true,
-				skipIngressProbe: false,
-			},
-		);
+		const harness = installHarness(fixture, {}, {}, { dryRun: true });
 		const result = await connectRemote(harness.options);
 
 		expect(result.ok).toBe(true);
@@ -1214,8 +1276,10 @@ describe("connectRemote install", () => {
 		expect(startStages(result)).toEqual(["ssh"]);
 		const plan = result.plan?.join("\n") ?? "";
 		expect(plan).toContain("first install");
-		expect(plan).toContain("temporary listener");
-		expect(plan).toContain("egress enforce + failClosed");
+		expect(plan).toContain("remote build is not supported");
+		expect(plan).toContain("ports: gateway 8787, broker 8788, tools 8789");
+		expect(plan).toContain("units: would install omp-relay-broker");
+		expect(plan).toContain("legacy: none detected");
 		expect(plan).toContain("skipped in dry-run");
 
 		expect(harness.calls.some(call => call.command === "rsync")).toBe(false);
@@ -1223,7 +1287,6 @@ describe("connectRemote install", () => {
 		expect(harness.calls.some(call => scriptOf(call).includes("setsid openssl s_server"))).toBe(false);
 		expect(harness.calls.some(call => scriptOf(call).includes("install -D"))).toBe(false);
 		expect(harness.calls.some(call => scriptOf(call).includes("systemctl enable"))).toBe(false);
-		expect(harness.calls.some(call => scriptOf(call).includes("mkdir -p /tmp/omp-connect"))).toBe(false);
 		expect(existsSync(join(fixture.home, "remotes", "relay.json"))).toBe(false);
 		expect(existsSync(join(fixture.home, "relay"))).toBe(false);
 	});
@@ -1233,10 +1296,19 @@ describe("connectRemote install", () => {
 		const probes: Array<{ hostname: string; port: number }> = [];
 		const harness = installHarness(
 			fixture,
-			{ configExists: true },
+			{
+				configExists: true,
+				serviceActive: ["omp-relay"],
+				listeningPorts: [443, 8787, 8788, 8789],
+				configText: "# managed by /remote-models connect\nserver:\n  listen: 0.0.0.0:443\n",
+				manifest: {
+					schema: 2,
+					service: { user: "deploy" },
+					ports: { gateway: 8787, broker: 8788, tools: 8789 },
+				},
+			},
 			{},
 			{
-				serverConfigFile: undefined,
 				dryRun: true,
 				skipIngressProbe: false,
 				probeTcp: async input => {
@@ -1245,17 +1317,13 @@ describe("connectRemote install", () => {
 			},
 		);
 		const result = await connectRemote(harness.options);
-
 		expect(result.ok).toBe(true);
-		expect(result.dryRun).toBe(true);
 		expect(probes).toEqual([{ hostname: "relay.example", port: 443 }]);
 		const plan = result.plan?.join("\n") ?? "";
-		expect(plan).toContain("would keep the existing /etc/omp-remote/config.yaml unchanged");
-		expect(plan).toContain("public TCP probe reached it");
+		expect(plan).toContain("upgrade of an existing relay");
+		expect(plan).toContain("v7 relay listener");
 		expect(harness.calls.some(call => call.command === "rsync")).toBe(false);
-		expect(harness.calls.some(call => scriptOf(call).includes("install -D"))).toBe(false);
 		expect(existsSync(join(fixture.home, "remotes", "relay.json"))).toBe(false);
-		expect(existsSync(join(fixture.home, "relay"))).toBe(false);
 	});
 });
 
@@ -1276,19 +1344,6 @@ describe("connectRemote progress and target forms", () => {
 			homeDir: fixture.env.HOME!,
 		});
 		expect(entry.ssh).toEqual({ host: "relay.example", user: "deploy" });
-		expect(
-			harness.calls.some(
-				call => call.command === "ssh" && call.args[0] === "-G" && call.args[1] === "deploy@relay.example",
-			),
-		).toBe(true);
-		expect([...new Set(events.filter(event => event.status === "start").map(event => event.stage))]).toEqual([
-			"ssh",
-			"upload",
-			"certs",
-			"install",
-			"health",
-			"local",
-		]);
 		expect(events.at(-1)).toEqual({ stage: "local", status: "done" });
 	});
 

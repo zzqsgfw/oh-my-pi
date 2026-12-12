@@ -2,7 +2,7 @@
  * Same-process multi-session behavior.
  *
  * One OMP process (main session, subagents and parallel sessions) shares a
- * single process-level runtime keyed by remote home + legacy config path: one
+ * single process-level runtime keyed by remote home: one
  * inventory load, one watcher, one set of provider owners and one RemoteBridge
  * per full bridge config. These tests drive RemoteRuntime directly with fake
  * WebSockets and injected discovery fetches; no gateway or broker is touched.
@@ -17,7 +17,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ProviderConfig } from "@oh-my-pi/pi-coding-agent";
-import { ConcurrencyLimiter, TokenBucketLimiter } from "../../../../packages/remote-models/src/server/limits";
+import { ConcurrencyLimiter, TokenBucketLimiter } from "../../../../packages/remote-models/src/relay/limits";
 import { DEFAULT_SERVER_LIMITS } from "../../../../packages/remote-models/src/shared/config";
 import remoteModelsExtension from "../index";
 import { BridgeManager } from "../src/bridge/manager";
@@ -30,7 +30,6 @@ type Frame = Record<string, any>;
 const BRIDGE_TOKEN_ENV = "OMP_MULTI_SESSION_BRIDGE_TOKEN";
 const originalWebSocket = globalThis.WebSocket;
 const originalRemoteHome = process.env.OMP_REMOTE_HOME;
-const originalRemoteConfig = process.env.OMP_REMOTE_CONFIG;
 const originalBridgeToken = process.env[BRIDGE_TOKEN_ENV];
 
 const homes: string[] = [];
@@ -110,8 +109,6 @@ afterEach(async () => {
 	FakeWebSocket.instances = [];
 	if (originalRemoteHome === undefined) delete process.env.OMP_REMOTE_HOME;
 	else process.env.OMP_REMOTE_HOME = originalRemoteHome;
-	if (originalRemoteConfig === undefined) delete process.env.OMP_REMOTE_CONFIG;
-	else process.env.OMP_REMOTE_CONFIG = originalRemoteConfig;
 	if (originalBridgeToken === undefined) delete process.env[BRIDGE_TOKEN_ENV];
 	else process.env[BRIDGE_TOKEN_ENV] = originalBridgeToken;
 });
@@ -140,7 +137,7 @@ function remote(id: string, overrides: Record<string, unknown> = {}): Record<str
 	return {
 		id,
 		provider: id,
-		baseUrl: "https://gateway.example/v1",
+		baseUrl: "https://gateway.example",
 		bridge: { enabled: false },
 		...overrides,
 	};
@@ -188,7 +185,6 @@ function makeRuntime(home: string, options: Partial<RemoteRuntimeOptions> = {}):
 		proxies: registry,
 		bridgeManager: new BridgeManager(),
 		discovery: new ModelDiscovery({ fetchImpl: offlineFetch }),
-		geminiDiscovery: new ModelDiscovery({ flavor: "gemini", fetchImpl: offlineFetch }),
 		...options,
 	});
 	runtimes.push(runtime);
@@ -514,8 +510,8 @@ describe("RemoteRuntime multi-session lifecycle", () => {
 
 	test("provider discovery from two session bindings runs concurrently; one provider dedups in flight", async () => {
 		const home = tempHome();
-		writeRemote(home, "alpha.json", remote("alpha", { baseUrl: "https://alpha.example/v1" }));
-		writeRemote(home, "beta.json", remote("beta", { baseUrl: "https://beta.example/v1" }));
+		writeRemote(home, "alpha.json", remote("alpha", { baseUrl: "https://alpha.example" }));
+		writeRemote(home, "beta.json", remote("beta", { baseUrl: "https://beta.example" }));
 
 		let active = 0;
 		let maxActive = 0;
@@ -528,7 +524,7 @@ describe("RemoteRuntime multi-session lifecycle", () => {
 			try {
 				await Bun.sleep(25);
 				return Response.json({
-					data: [{ id: url.includes("alpha") ? "alpha-live" : "beta-live" }],
+					models: [{ id: url.includes("alpha") ? "alpha-live" : "beta-live" }],
 				});
 			} finally {
 				active--;
@@ -598,12 +594,11 @@ describe("extension-level sharing", () => {
 	test("two concurrent extension factories share one runtime, provider spec and bridge", async () => {
 		const home = tempHome();
 		process.env.OMP_REMOTE_HOME = home;
-		delete process.env.OMP_REMOTE_CONFIG;
 		process.env[BRIDGE_TOKEN_ENV] = "shared-token";
 		writeRemote(home, "shared.json", {
 			id: "shared",
 			provider: "shared-provider",
-			baseUrl: "https://gateway.example/v1",
+			baseUrl: "https://gateway.example",
 			bridge: bridgeSection(),
 		});
 		(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;

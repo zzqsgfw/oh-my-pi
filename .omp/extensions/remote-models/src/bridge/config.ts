@@ -119,62 +119,8 @@ export interface BridgeConfig {
 	allowInsecureWs: boolean;
 }
 
-export interface ParsedBridgeSection {
-	present: boolean;
-	enabled: boolean;
-	config?: BridgeConfig;
-	error?: string;
-}
-
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const BRIDGE_ID = /^[A-Za-z0-9._-]{1,64}$/;
-/** Fields that make a legacy section an actual bridge definition. */
-const CONFIG_FIELDS = ["url", "tokenEnv", "tokenFile"] as const;
-
-/**
- * Parse the optional legacy `bridge` object. A missing section or a bare
- * `{ "enabled": false }` marker is a clean "disabled" state; malformed
- * sections report an error without failing the provider registration.
- * A configured section defaults to enabled, matching inventory entries.
- */
-export function parseBridgeSection(section: unknown, fallbackTls?: BridgeTlsFallback): ParsedBridgeSection {
-	if (section === undefined) return { present: false, enabled: false };
-	if (!isRecord(section)) return { present: true, enabled: false, error: "bridge must be a JSON object" };
-
-	const enabledExplicit = section.enabled !== undefined;
-	let enabled: boolean;
-	try {
-		enabled = optionalBool(section, "enabled", true);
-	} catch (error) {
-		return {
-			present: true,
-			enabled: false,
-			error: error instanceof Error ? error.message : String(error),
-		};
-	}
-
-	if (!CONFIG_FIELDS.some(field => section[field] !== undefined)) {
-		if (enabledExplicit && enabled) {
-			return {
-				present: true,
-				enabled,
-				error: "bridge.enabled is true but url and a token source are missing",
-			};
-		}
-		// Nothing to connect: a bare marker (or an empty object) is inert.
-		return { present: true, enabled: false, config: undefined };
-	}
-
-	try {
-		return { present: true, enabled, config: parseBridgeConfig(section, fallbackTls) };
-	} catch (error) {
-		return {
-			present: true,
-			enabled,
-			error: error instanceof Error ? error.message : String(error),
-		};
-	}
-}
 
 /**
  * Parse the per-remote bridge definition. `url` and one token source are

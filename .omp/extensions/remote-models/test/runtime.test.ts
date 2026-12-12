@@ -45,7 +45,7 @@ function remote(id: string, overrides: Record<string, unknown> = {}): Record<str
 	return {
 		id,
 		provider: id,
-		baseUrl: "http://127.0.0.1:1/v1",
+		baseUrl: "http://127.0.0.1:1",
 		bridge: { enabled: false },
 		...overrides,
 	};
@@ -93,8 +93,6 @@ function makeRuntime(home: string, options: Partial<RemoteRuntimeOptions> = {}):
 		proxies: registry,
 		bridgeManager: new BridgeManager(),
 		discovery: new ModelDiscovery({ fetchImpl: offlineFetch }),
-		geminiDiscovery: new ModelDiscovery({ flavor: "gemini", fetchImpl: offlineFetch }),
-		piNativeDiscovery: new ModelDiscovery({ flavor: "pi-native", fetchImpl: offlineFetch }),
 		...options,
 	});
 	runtimes.push(runtime);
@@ -111,43 +109,30 @@ async function waitFor(check: () => boolean, timeoutMs = 20_000): Promise<void> 
 }
 
 describe("RemoteRuntime provider registration", () => {
-	test("registers the OpenAI and native Gemini provider of every remote", async () => {
+	test("registers one pi-native provider per remote", async () => {
 		const home = tempHome();
 		writeRemote(home, "alpha.json", remote("alpha"));
-		writeRemote(
-			home,
-			"beta.json",
-			remote("beta", {
-				gemini: {
-					enabled: true,
-					provider: "beta-gemini",
-					baseUrl: "http://127.0.0.1:1/v1beta",
-					models: [{ id: "gemini-static" }],
-				},
-			}),
-		);
+		writeRemote(home, "beta.json", remote("beta", { baseUrl: "https://gateway.example/gw" }));
 
 		const runtime = makeRuntime(home);
 		await runtime.ensureLoaded();
 		const binding = recordingBinding();
 		runtime.bind(binding.api);
 
-		expect([...binding.providers.keys()]).toEqual(["alpha", "beta", "beta-gemini"]);
+		expect([...binding.providers.keys()]).toEqual(["alpha", "beta"]);
 
-		const openai = binding.providers.get("alpha")!;
-		expect(openai.api).toBe("openai-completions");
-		expect(openai.authHeader).toBe(true);
-		expect(openai.baseUrl).toBe("http://127.0.0.1:1/v1");
-		expect(typeof openai.fetchDynamicModels).toBe("function");
-
-		const gemini = binding.providers.get("beta-gemini")!;
-		expect(gemini.api).toBe("google-generative-ai");
-		expect(gemini.authHeader).toBe(false);
-		expect(gemini.models?.map(model => model.id)).toEqual(["gemini-static"]);
+		for (const name of ["alpha", "beta"]) {
+			const provider = binding.providers.get(name)!;
+			expect(provider.api).toBe("remote-models-pi-native");
+			expect(provider.authHeader).toBe(true);
+			expect(typeof provider.streamSimple).toBe("function");
+			expect(typeof provider.fetchDynamicModels).toBe("function");
+		}
+		expect(binding.providers.get("alpha")!.baseUrl).toBe("http://127.0.0.1:1");
+		expect(binding.providers.get("beta")!.baseUrl).toBe("https://gateway.example/gw");
 
 		const view = runtime.statusView();
 		expect(view.remotes.map(item => item.provider)).toEqual(["alpha", "beta"]);
-		expect(view.remotes[1]!.gemini?.provider).toBe("beta-gemini");
 	});
 
 	test("registers a root-based remote as a pi-native provider and preserves gateway model ids", async () => {
@@ -180,8 +165,8 @@ describe("RemoteRuntime provider registration", () => {
 			}
 			return Response.json({ error: { message: "test stop" } }, { status: 401 });
 		}) as unknown as typeof fetch;
-		const piNativeDiscovery = new ModelDiscovery({ flavor: "pi-native", fetchImpl });
-		const runtime = makeRuntime(home, { piNativeDiscovery });
+		const discovery = new ModelDiscovery({ fetchImpl });
+		const runtime = makeRuntime(home, { discovery });
 		await runtime.ensureLoaded();
 		const binding = recordingBinding();
 		runtime.bind(binding.api);
@@ -196,7 +181,7 @@ describe("RemoteRuntime provider registration", () => {
 			id: "openai-codex/gpt-6",
 			provider: "pi",
 			name: "GPT-6",
-			api: "openai-completions",
+			api: "openai-codex-responses",
 			baseUrl: "http://127.0.0.1:1",
 			headers: {},
 			input: ["text"],
@@ -215,47 +200,6 @@ describe("RemoteRuntime provider registration", () => {
 		expect(streamRequest?.body).toMatchObject({ modelId: "openai-codex/gpt-6" });
 	});
 
-	test("keeps the legacy single OMP_REMOTE_CONFIG working as one remote", async () => {
-		const configDir = mkdtempSync(join(tmpdir(), "remote-models-legacy-"));
-		homes.push(configDir);
-		const configPath = join(configDir, "config.json");
-		writeFileSync(
-			configPath,
-			JSON.stringify({
-				baseUrl: "http://127.0.0.1:1/v1",
-				tokenEnv: "LEGACY_TOKEN",
-				discovery: false,
-				models: [{ id: "legacy-static" }],
-				gemini: {
-					enabled: true,
-					baseUrl: "http://127.0.0.1:1/v1beta",
-					tokenEnv: "LEGACY_GEMINI_TOKEN",
-					models: [{ id: "legacy-gemini-static" }],
-				},
-			}),
-		);
-
-		const home = tempHome();
-		const runtime = makeRuntime(home, { env: { HOME: home, OMP_REMOTE_CONFIG: configPath } });
-		await runtime.ensureLoaded();
-		const binding = recordingBinding();
-		runtime.bind(binding.api);
-
-		expect([...binding.providers.keys()]).toEqual(["remote-models", "remote-gemini"]);
-		// discovery:false + static models must behave exactly as before.
-		const openai = binding.providers.get("remote-models")!;
-		expect(openai.models?.map(model => model.id)).toEqual(["legacy-static"]);
-		expect(openai.fetchDynamicModels).toBeUndefined();
-		// Gemini discovery was always installed regardless of the flag.
-		const gemini = binding.providers.get("remote-gemini")!;
-		expect(typeof gemini.fetchDynamicModels).toBe("function");
-		expect(gemini.models?.map(model => model.id)).toEqual(["legacy-gemini-static"]);
-
-		const view = runtime.statusView();
-		expect(view.legacy).toBe(true);
-		expect(view.remotes[0]?.source).toBe("legacy");
-		expect(view.remotes[0]?.models).toMatchObject({ discovery: false, static: 1 });
-	});
 });
 
 describe("RemoteRuntime apply diff", () => {
@@ -271,13 +215,13 @@ describe("RemoteRuntime apply diff", () => {
 		expect([...binding.providers.keys()]).toEqual(["alpha"]);
 		expect(binding.events).toEqual(["register:alpha"]);
 
-		const changed = remote("alpha", { baseUrl: "http://127.0.0.1:2/v1" }) as never;
+		const changed = remote("alpha", { baseUrl: "http://127.0.0.1:2" }) as never;
 		const beta = remote("beta") as never;
 		const outcome = await runtime.apply([changed, beta], "test");
 		expect(outcome.ok).toBe(true);
 		expect(outcome.added).toEqual(["beta"]);
 		expect(outcome.changed).toEqual(["alpha"]);
-		expect(binding.providers.get("alpha")!.baseUrl).toBe("http://127.0.0.1:2/v1");
+		expect(binding.providers.get("alpha")!.baseUrl).toBe("http://127.0.0.1:2");
 		expect(binding.events.slice(1).sort()).toEqual(["register:alpha", "register:beta", "unregister:alpha"]);
 
 		const removed = await runtime.apply([beta], "test");
@@ -312,6 +256,14 @@ describe("RemoteRuntime apply diff", () => {
 
 		const invalidUrl = await runtime.apply([remote("bad", { baseUrl: "ftp://gateway.example" }) as never], "test");
 		expect(invalidUrl.ok).toBe(false);
+		expect([...binding.providers.keys()]).toEqual(["alpha"]);
+
+		const legacyOpenAi = await runtime.apply(
+			[remote("legacy", { baseUrl: "https://gateway.example/v1" }) as never],
+			"test",
+		);
+		expect(legacyOpenAi.ok).toBe(false);
+		expect(legacyOpenAi.rejected).toMatch(/legacy OpenAI/);
 		expect([...binding.providers.keys()]).toEqual(["alpha"]);
 	});
 
@@ -415,14 +367,13 @@ describe("RemoteRuntime TLS proxies", () => {
 			proxies: registry,
 			bridgeManager: new BridgeManager(),
 			discovery: new ModelDiscovery({ fetchImpl: offlineFetch }),
-			geminiDiscovery: new ModelDiscovery({ flavor: "gemini", fetchImpl: offlineFetch }),
 		});
 		runtimes.push(runtime);
 		await runtime.ensureLoaded();
 		const binding = recordingBinding();
 		runtime.bind(binding.api);
 
-		const entry = remote("uk", { baseUrl: "https://gateway.example/v1", tls: { caFile } }) as never;
+		const entry = remote("uk", { baseUrl: "https://gateway.example", tls: { caFile } }) as never;
 		await runtime.apply([entry], "test");
 		const first = binding.providers.get("uk")!.baseUrl!;
 		expect(first.startsWith("http://127.0.0.1:")).toBe(true);
@@ -448,7 +399,7 @@ describe("RemoteRuntime TLS proxies", () => {
 		runtime.bind(binding.api);
 
 		const entry = remote("uk", {
-			baseUrl: "https://gateway.example/v1",
+			baseUrl: "https://gateway.example",
 			tls: { caFile: join(home, "uk", "absent.pem") },
 		}) as never;
 		const outcome = await runtime.apply([entry], "test");
@@ -602,8 +553,8 @@ describe("RemoteRuntime status formatting", () => {
 		await runtime.ensureLoaded();
 
 		const detail = formatRuntimeStatus(runtime.statusView(), { remote: "alpha" }).lines.join("\n");
-		expect(detail).toContain("remote: alpha (inventory)");
-		expect(detail).toContain("endpoint: http://127.0.0.1:1/v1");
+		expect(detail).toContain("remote: alpha");
+		expect(detail).toContain("endpoint: http://127.0.0.1:1");
 		expect(detail).toContain("models:");
 		expect(detail).toContain("bridge:");
 		expect(detail).toContain("needs bridge.url and a tools token");
@@ -703,98 +654,6 @@ describe("RemoteRuntime bridge secrets", () => {
 		expect(restricted.bridge.permissive).toBe(false);
 		const text = formatRuntimeStatus(view, { detail: true }).lines.join("\n");
 		expect(text).toContain("policy: permissive (no allowlist, no cwdRoot)");
-	});
-});
-
-describe("RemoteRuntime legacy notices", () => {
-	test("flags the legacy config as ignored while remotes/*.json exists", async () => {
-		const home = tempHome();
-		const legacyPath = join(home, "legacy.json");
-		writeFileSync(
-			legacyPath,
-			JSON.stringify({ provider: "legacy", baseUrl: "https://legacy.example/v1", tokenEnv: "LEGACY" }),
-		);
-		writeRemote(home, "alpha.json", remote("alpha"));
-		const logs: string[] = [];
-		const runtime = makeRuntime(home, {
-			env: { HOME: home, OMP_REMOTE_CONFIG: legacyPath },
-			logger: { info: message => logs.push(message), error: message => logs.push(message) },
-		});
-		await runtime.ensureLoaded();
-
-		const view = runtime.statusView();
-		expect(view.legacy).toBe(false);
-		expect(view.legacyIgnoredPath).toBe(legacyPath);
-		expect(logs.join("\n")).toContain("legacy OMP_REMOTE_CONFIG is ignored");
-		expect(view.remotes.map(item => item.id)).toEqual(["alpha"]);
-		const text = formatRuntimeStatus(view).lines.join("\n");
-		expect(text).toContain("legacy OMP_REMOTE_CONFIG");
-		expect(text).toContain("is ignored because remotes/*.json exists");
-		expect(text).toContain("delete the legacy file");
-	});
-
-	test("warns when removing the last remotes file falls back to the legacy config", async () => {
-		const home = tempHome();
-		const legacyPath = join(home, "legacy.json");
-		writeFileSync(
-			legacyPath,
-			JSON.stringify({ provider: "legacy", baseUrl: "https://legacy.example/v1", tokenEnv: "LEGACY" }),
-		);
-		writeRemote(home, "alpha.json", remote("alpha"));
-		const runtime = makeRuntime(home, {
-			env: { HOME: home, OMP_REMOTE_CONFIG: legacyPath },
-		});
-		await runtime.ensureLoaded();
-		expect(runtime.statusView().legacy).toBe(false);
-
-		const removed = await runtime.remove("alpha");
-		expect(removed.ok).toBe(true);
-		expect(removed.warning).toMatch(/falling back to the legacy OMP_REMOTE_CONFIG/);
-		const view = runtime.statusView();
-		expect(view.legacy).toBe(true);
-		expect(view.remotes.map(item => item.id)).toEqual(["legacy"]);
-		expect(view.legacyFallbackWarning).toMatch(/falling back to the legacy OMP_REMOTE_CONFIG/);
-		const text = formatRuntimeStatus(view).lines.join("\n");
-		expect(text).toContain("WARN");
-		expect(text).toContain("falling back to the legacy OMP_REMOTE_CONFIG");
-		expect(text).toContain("Migrate it to remotes/<id>.json or delete it");
-	});
-
-	test("keeps the main legacy provider when optional gemini/bridge sections are broken", async () => {
-		const home = tempHome();
-		const legacyPath = join(home, "legacy.json");
-		writeFileSync(
-			legacyPath,
-			JSON.stringify({
-				provider: "legacy",
-				baseUrl: "https://legacy.example/v1",
-				tokenEnv: "LEGACY",
-				gemini: { enabled: true },
-				bridge: { enabled: true, url: "ws://broker.example/bridge" },
-			}),
-		);
-		const runtime = makeRuntime(home, {
-			env: { HOME: home, OMP_REMOTE_CONFIG: legacyPath, LEGACY: "legacy-token-value" },
-		});
-		await runtime.ensureLoaded();
-		const binding = recordingBinding();
-		runtime.bind(binding.api);
-
-		expect([...binding.providers.keys()]).toEqual(["legacy"]);
-		const view = runtime.statusView();
-		expect(view.legacy).toBe(true);
-		expect(view.issues).toHaveLength(2);
-		expect(view.issues.every(issue => issue.severity === "warning")).toBe(true);
-		expect(view.remotes[0]!.bridge.error).toBeUndefined();
-		expect(view.remotes[0]!.bridge.configured).toBe(false);
-
-		const report = formatRuntimeStatus(view);
-		const text = report.lines.join("\n");
-		expect(report.ok).toBe(true);
-		expect(text).toContain("WARN inventory");
-		expect(text).toMatch(/WARN inventory .*gemini/);
-		expect(text).toMatch(/WARN inventory .*bridge/);
-		expect(text).not.toContain("FAIL inventory");
 	});
 });
 

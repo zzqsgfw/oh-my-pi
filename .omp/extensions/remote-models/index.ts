@@ -2,12 +2,12 @@
  * remote-models — OMP client extension for the remote-models gateway.
  *
  * Per-remote inventory drives everything: one `remotes/<id>.json` file per
- * relay under the remote home (`OMP_REMOTE_HOME`, or `~/.omp/remote-models`),
- * with the legacy single `OMP_REMOTE_CONFIG` file loaded as one remote when no
- * inventory file exists. Each remote registers its own OpenAI-compatible
- * provider and optional native Gemini provider, gets a loopback TLS proxy when
- * CA/client-certificate files are configured, model discovery with static
- * fallbacks, and an independent default-on tool bridge.
+ * relay under the remote home (`OMP_REMOTE_HOME`, or `~/.omp/remote-models`).
+ * Each remote registers one pi-native provider (catalog from `/v1/pi/models`,
+ * streaming through `/v1/pi/stream`), gets a loopback TLS proxy when
+ * CA/client-certificate files are configured, and an independent default-on
+ * tool bridge. There is no single-file config fallback and no separate
+ * Gemini provider: Gemini models arrive as normal pi-native catalog models.
  *
  * The process-level `RemoteRuntime` owns the live state: a file watcher
  * re-applies inventory, token and certificate changes automatically (no reload
@@ -22,11 +22,12 @@
  *                                      install/upgrade a relay over ssh or
  *                                      attach to an existing https relay, then
  *                                      apply the written inventory entry
- *   /remote-models login [remote] [provider]
- *                                      run `omp auth-broker login <provider>`
- *                                      on the relay over ssh, then refresh its
- *                                      model roster; credentials stay on the
- *                                      relay (no local OAuth)
+ *   /remote-models login [remote] [provider] [--remote-login <path>]
+ *                                      run the relay's login command
+ *                                      (`install.login.command <provider>` from
+ *                                      the inventory manifest) over ssh, then
+ *                                      refresh its model roster; credentials
+ *                                      stay on the relay (no local OAuth)
  *   /remote-models remove <remote>     delete the remote file and unregister
  *   /remote-models bridge pause|resume|status [remote]
  *
@@ -45,14 +46,16 @@ import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@oh-my-pi/pi-coding-agent";
-import { getOAuthProviders } from "@oh-my-pi/pi-ai";
+import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai";
 import {
+	ConnectError,
 	connectRemote,
 	type ConnectCallbacks,
 	type ConnectCertFiles,
 	type ConnectOptions,
 	type ConnectProgress,
 	type ConnectResult,
+	type TransferProgress,
 } from "./src/connect";
 import { sanitizeRelayText } from "./src/bridge/sanitize";
 import { remoteHome, type RemoteEntry } from "./src/inventory";
@@ -62,6 +65,7 @@ import {
 	loginRemote,
 	type LoginCallbacks,
 	type LoginRemoteOptions,
+	type LoginStdin,
 	type LoginResult,
 } from "./src/login";
 import { RemoteRuntime, type RuntimeLogger } from "./src/runtime";
@@ -79,16 +83,19 @@ export interface RemoteModelsExtensionOptions {
 }
 
 const USAGE =
-	"Usage: /remote-models [status [remote] | discovery [remote] | connect <ssh-alias|user@host|https://host> [--provider <name>] [--public-host <host>] | login [remote] [provider] | remove <remote> | bridge [status|pause|resume] [remote]]";
+	"Usage: /remote-models [status [remote] | discovery [remote] | connect <ssh-alias|user@host|https://host> [--provider <name>] [--public-host <host>] | login [remote] [provider] [--remote-login <path>] | remove <remote> | bridge [status|pause|resume] [remote]]";
 const CONNECT_USAGE =
-	"Usage: /remote-models connect <ssh-alias|user@host|https://host> [--provider <name>] [--public-host <host>] [--egress pin|monitor] [--dry-run]\n" +
+	"Usage: /remote-models connect <ssh-alias|user@host|https://host> [--provider <name>] [--public-host <host>] [--bridge on|off] [--egress pin|monitor] [--dry-run]\n" +
 	"  attach over https also needs: --token-file <path> --ca <path> --cert <path> --key <path>\n" +
-	"  first install generates its config; advanced override: --server-config <path> [--service-user <user>] [--force-provider]\n" +
+	"  install uploads precompiled omp-relay/omp-auth and the pi_natives addon (no remote build); options: [--service-user <user>] [--keep-legacy-omp] [--force-provider]\n" +
+	"  --bridge off skips omp-relay-tools, tools.json/tools.env and the edge tools section; default is on\n" +
+	"  --keep-legacy-omp keeps the /opt/omp-uk tree and its unit files (stopped/disabled) instead of deleting them\n" +
 	"  --egress pin generates an enforce/failClosed egress gate from the relay's observed public IP (falls back to monitor with a warning); default is monitor\n" +
 	"  --dry-run runs the SSH/443/config preflight and reports the plan without uploading, installing, or writing local state";
 const LOGIN_USAGE =
-	"Usage: /remote-models login [remote] [provider]\n" +
-	"  provider defaults to the remote's provider namespace; pass the relay's auth-broker provider id when they differ";
+	"Usage: /remote-models login [remote] [provider] [--remote-login <path>]\n" +
+	"  provider defaults to the remote's provider namespace; pass the relay's auth-broker provider id when they differ\n" +
+	"  --remote-login overrides the installed login command with `<path> login` (escape hatch)";
 
 /** How many relay output lines are echoed into the transcript as they arrive. */
 const LOGIN_TRANSCRIPT_LINE_LIMIT = 24;
@@ -98,9 +105,9 @@ const LOGIN_CAPTURE_CHARS = 4_000;
 type ReportType = "info" | "warning" | "error";
 
 /**
- * One runtime per remote configuration space (remote home + legacy config
- * path). Sessions and subagents inherit the same environment and therefore
- * share one runtime, its watcher, proxies and bridges.
+ * One runtime per remote home. Sessions and subagents inherit the same
+ * environment and therefore share one runtime, its watcher, proxies and
+ * bridges.
  */
 const runtimes = new Map<string, RemoteRuntime>();
 
@@ -111,7 +118,7 @@ function runtimeKey(env: Record<string, string | undefined>): string {
 	} catch {
 		home = env.OMP_REMOTE_HOME?.trim() ?? "<invalid-remote-home>";
 	}
-	return `${home}\n${env.OMP_REMOTE_CONFIG?.trim() ?? ""}`;
+	return home;
 }
 
 function sharedRuntime(env: Record<string, string | undefined>, logger: RuntimeLogger): RemoteRuntime {
@@ -138,8 +145,8 @@ interface ParsedConnectArgs {
 	forceProvider: boolean;
 	tokenFile?: string;
 	certFiles: ConnectCertFiles;
-	serverConfigFile?: string;
 	serviceUser?: string;
+	keepLegacyOmp: boolean;
 	publicHost?: string;
 	bridge?: "on" | "off";
 	egress?: "pin" | "monitor";
@@ -149,7 +156,7 @@ interface ParsedConnectArgs {
 
 /** Parse `connect <target> [--provider <name>] [attach/install flags]`. */
 function parseConnectArgs(tokens: readonly string[]): ParsedConnectArgs {
-	const parsed: ParsedConnectArgs = { forceProvider: false, certFiles: {}, dryRun: false };
+	const parsed: ParsedConnectArgs = { forceProvider: false, certFiles: {}, dryRun: false, keepLegacyOmp: false };
 	const certFiles: ConnectCertFiles = {};
 	for (let index = 0; index < tokens.length; index++) {
 		const token = tokens[index]!;
@@ -159,6 +166,10 @@ function parseConnectArgs(tokens: readonly string[]): ParsedConnectArgs {
 		}
 		if (token === "--dry-run") {
 			parsed.dryRun = true;
+			continue;
+		}
+		if (token === "--keep-legacy-omp") {
+			parsed.keepLegacyOmp = true;
 			continue;
 		}
 		if (!token.startsWith("--") || token === "--") {
@@ -204,9 +215,6 @@ function parseConnectArgs(tokens: readonly string[]): ParsedConnectArgs {
 			case "--key-file":
 				certFiles.keyFile = value;
 				break;
-			case "--server-config":
-				parsed.serverConfigFile = value;
-				break;
 			case "--service-user":
 				parsed.serviceUser = value;
 				break;
@@ -241,11 +249,282 @@ function parseConnectArgs(tokens: readonly string[]): ParsedConnectArgs {
 	return parsed;
 }
 
-/** Compact `ssh done; upload done; ...` summary of the last event per stage. */
-function summarizeStages(stages: readonly ConnectProgress[]): string {
-	const last = new Map<string, ConnectProgress>();
-	for (const event of stages) last.set(event.stage, event);
-	return [...last.values()].map(event => `${event.stage} ${event.status}`).join("; ");
+/** Canonical connect stage order for the final task tree. */
+const STAGE_ORDER: readonly ConnectProgress["stage"][] = [
+	"ssh",
+	"upload",
+	"certs",
+	"install",
+	"health",
+	"local",
+];
+
+const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const ANSI = {
+	reset: "\x1b[0m",
+	dim: "\x1b[2m",
+	bold: "\x1b[1m",
+	red: "\x1b[31m",
+	green: "\x1b[32m",
+	yellow: "\x1b[33m",
+	cyan: "\x1b[36m",
+};
+
+function compactStageMessage(message: string, limit = 96): string {
+	return sanitizeRelayText(message.replace(/\s+/g, " ").trim(), limit);
+}
+
+function formatTransferBytes(bytes: number): string {
+	return `${(bytes / 1_000_000).toFixed(1)} MB`;
+}
+
+/** Artifact labels seen in upload-stage events, in first-seen order. */
+function uploadArtifacts(stages: readonly ConnectProgress[]): string[] {
+	const labels = new Set<string>();
+	for (const event of stages) {
+		if (event.stage !== "upload") continue;
+		const match = /^(?:uploading )?(.+?)(?::| \()/.exec(event.message);
+		if (match?.[1] !== undefined && !match[1].includes(":")) labels.add(match[1].trim());
+	}
+	return [...labels];
+}
+
+/** Source sizes advertised by `uploading <label> (<size>)` events. */
+function uploadSizes(stages: readonly ConnectProgress[]): Map<string, string> {
+	const sizes = new Map<string, string>();
+	for (const event of stages) {
+		if (event.stage !== "upload") continue;
+		const match = /^uploading (.+?) \(([^)]+)\)/.exec(event.message);
+		if (match?.[1] !== undefined && match[2] !== undefined) sizes.set(match[1].trim(), match[2]);
+	}
+	return sizes;
+}
+
+type TaskState = "done" | "active" | "error" | "pending";
+interface TaskChild {
+	message: string;
+	state: TaskState;
+}
+
+const ACTIVE_FALLBACK: Record<ConnectProgress["stage"], string> = {
+	ssh: "connect to relay",
+	upload: "upload artifacts",
+	certs: "prepare certificates",
+	install: "install relay units",
+	health: "verify relay health",
+	local: "write local state",
+};
+
+function paint(text: string, color: string, live: boolean): string {
+	return live ? `${color}${text}${ANSI.reset}` : text;
+}
+
+function taskMark(state: TaskState, live: boolean, frame: number): string {
+	if (state === "done") return paint("✓", ANSI.green, live);
+	if (state === "error") return paint("✗", ANSI.red, live);
+	if (state === "pending") return paint("·", ANSI.dim, live);
+	return paint(live ? SPINNER_FRAMES[frame % SPINNER_FRAMES.length]! : "…", ANSI.yellow, live);
+}
+
+const STAGE_TOTAL: Record<ConnectProgress["stage"], number> = {
+	ssh: 4,
+	upload: 0,
+	certs: 6,
+	install: 6,
+	health: 3,
+	local: 4,
+};
+
+function uploadProgress(stages: readonly ConnectProgress[]): { done: number; total: number } {
+	const artifacts = uploadArtifacts(stages);
+	const done = artifacts.filter(label =>
+		stages.some(
+			event =>
+				event.stage === "upload" &&
+				event.message.startsWith(`${label}:`) &&
+				/(?:verif|already match)/i.test(event.message),
+		),
+	).length;
+	return { done, total: artifacts.length };
+}
+
+/** Completed/active step count. Upload keeps a byte bar only while transferring. */
+function stageProgressLabel(
+	stage: ConnectProgress["stage"],
+	stages: readonly ConnectProgress[],
+	state: TaskState,
+	live: boolean,
+	transfers?: ReadonlyMap<string, TransferProgress>,
+): string {
+	if (state === "pending") return "";
+	const events = stages.filter(event => event.stage === stage);
+	const activeTransfers = stage === "upload" && state === "active" ? [...(transfers?.values() ?? [])] : [];
+	const transferred = activeTransfers.reduce((sum, item) => sum + item.transferred, 0);
+	const transferTotal = activeTransfers.reduce((sum, item) => sum + item.total, 0);
+	if (transferTotal > 0) {
+		const width = 8;
+		const filled = Math.round((transferred / transferTotal) * width);
+		const bar = `${"█".repeat(filled)}${"░".repeat(width - filled)}`;
+		return `${paint(bar, ANSI.yellow, live)} ${paint(
+			`${formatTransferBytes(transferred)}/${formatTransferBytes(transferTotal)}`,
+			ANSI.dim,
+			live,
+		)}`;
+	}
+	const total = stage === "upload" ? uploadProgress(stages).total : STAGE_TOTAL[stage];
+	if (total <= 0) return "";
+	let done: number;
+	if (state === "done") done = total;
+	else if (stage === "upload") done = uploadProgress(stages).done;
+	else done = Math.min(total, Math.max(0, events.length - (state === "active" ? 1 : 0)));
+	const color = state === "done" ? ANSI.green : state === "error" ? ANSI.red : ANSI.yellow;
+	return paint(`${done}/${total}`, color, live);
+}
+
+function stageChildren(stages: readonly ConnectProgress[], stage: ConnectProgress["stage"]): TaskChild[] {
+	const events = stages.filter(event => event.stage === stage);
+	if (stage === "upload") {
+		const sizes = uploadSizes(stages);
+		return uploadArtifacts(stages).map(label => {
+			const verified = events.some(
+				event => event.message.startsWith(`${label}:`) && /(?:verif|already match)/i.test(event.message),
+			);
+			const size = sizes.get(label);
+			return { message: size === undefined ? label : `${label} · ${size}`, state: verified ? "done" : "active" };
+		});
+	}
+	// Prior events are completed checkpoints; the latest event supplies the
+	// stage line's current detail.
+	const seen = new Set<string>();
+	const children: TaskChild[] = [];
+	for (const event of events.slice(0, -1)) {
+		const message = compactStageMessage(event.label ?? event.message, 64);
+		if (message.length === 0 || seen.has(message)) continue;
+		seen.add(message);
+		children.push({ message, state: event.status === "error" ? "error" : "done" });
+	}
+	return children;
+}
+
+function formatTaskTree(
+	stages: readonly ConnectProgress[],
+	options: { live?: boolean; includePending?: boolean; frame?: number } = {},
+): string[] {
+	const live = options.live === true;
+	const frame = options.frame ?? 0;
+	const latest = new Map<ConnectProgress["stage"], ConnectProgress>();
+	for (const event of stages) latest.set(event.stage, event);
+	const present = options.includePending
+		? STAGE_ORDER
+		: STAGE_ORDER.filter(stage => latest.has(stage));
+	const artifacts = uploadArtifacts(stages);
+	const lines: string[] = [];
+	for (const [index, stage] of present.entries()) {
+		const event = latest.get(stage);
+		const lastStage = index === present.length - 1;
+		const branch = lastStage ? "└─" : "├─";
+		const state: TaskState =
+			event === undefined ? "pending" : event.status === "start" ? "active" : event.status;
+		const detail =
+			event === undefined
+				? ""
+				: stage === "upload" && artifacts.length > 0 && state !== "error"
+					? `${artifacts.length} artifact${artifacts.length === 1 ? "" : "s"}`
+					: compactStageMessage(event.message);
+		const name = paint(stage.padEnd(7), live ? ANSI.cyan : "", live);
+		const progress = stageProgressLabel(stage, stages, state, live);
+		lines.push(
+			`  ${branch} ${name} ${taskMark(state, live, frame)}${progress.length === 0 ? "" : ` ${progress}`}${detail.length === 0 ? "" : ` ${paint(detail, ANSI.dim, live)}`}`,
+		);
+		if (event === undefined) continue;
+		const children = stageChildren(stages, stage);
+		const prefix = lastStage ? "   " : "│  ";
+		for (const [childIndex, child] of children.entries()) {
+			const childBranch = childIndex === children.length - 1 ? "└─" : "├─";
+			lines.push(
+				`  ${prefix}${childBranch} ${taskMark(child.state, live, frame)} ${paint(compactStageMessage(child.message), ANSI.dim, live)}`,
+			);
+		}
+	}
+	return lines;
+}
+
+/**
+ * Live viewport: complete stages collapse to one row, the active stage shows
+ * only its most recent checkpoints. This keeps the widget bounded (no host
+ * truncation) while acting as an auto-scrolling log tail.
+ */
+function formatLiveTaskTree(
+	stages: readonly ConnectProgress[],
+	elapsedSeconds: number,
+	frame: number,
+	transfers?: ReadonlyMap<string, TransferProgress>,
+): string[] {
+	const latest = new Map<ConnectProgress["stage"], ConnectProgress>();
+	for (const event of stages) latest.set(event.stage, event);
+	const current = stages.at(-1)?.stage ?? "ssh";
+	const artifacts = uploadArtifacts(stages);
+	const header = `${ANSI.bold}${ANSI.cyan}${SPINNER_FRAMES[frame % SPINNER_FRAMES.length]} connect${ANSI.reset} ${ANSI.dim}${current} · ${elapsedSeconds}s${ANSI.reset}`;
+	const lines = [header];
+	for (const [index, stage] of STAGE_ORDER.entries()) {
+		const event = latest.get(stage);
+		const lastStage = index === STAGE_ORDER.length - 1;
+		const branch = lastStage ? "└─" : "├─";
+		const state: TaskState =
+			event === undefined ? "pending" : event.status === "start" ? "active" : event.status;
+		const detail =
+			event === undefined
+				? ""
+				: stage === "upload" && state !== "active" && artifacts.length > 0 && state !== "error"
+					? `${artifacts.length} artifact${artifacts.length === 1 ? "" : "s"}`
+					: compactStageMessage(event.message, 56);
+		const name = paint(stage.padEnd(7), ANSI.cyan, true);
+		const progress = stageProgressLabel(stage, stages, state, true, transfers);
+		lines.push(
+			`  ${branch} ${name} ${taskMark(state, true, frame)}${progress.length === 0 ? "" : ` ${progress}`}${detail.length === 0 ? "" : ` ${paint(detail, ANSI.dim, true)}`}`,
+		);
+		// Only the current stage expands its checkpoints; other active stages
+		// (parallel upload/certs) keep a spinner in their stage row so the
+		// widget stays within the host's row cap.
+		if (event === undefined || (state !== "active" && state !== "error") || stage !== current) continue;
+		const completed = stageChildren(stages, stage);
+		const activeChild: TaskChild | undefined =
+			state === "active" && stage !== "upload"
+				? { message: event.label ?? ACTIVE_FALLBACK[stage], state: "active" }
+				: undefined;
+		// The host caps widgets at ~10 rows. Reserve one row for the stage
+		// header, six for the stage tree and at most three for the active
+		// stage's recent operations; older operations collapse into a count.
+		const MAX_CHILD_ROWS = 3;
+		const reserved = activeChild === undefined ? 0 : 1;
+		let shownCount = Math.min(completed.length, MAX_CHILD_ROWS - reserved);
+		let hidden = completed.length - shownCount;
+		if (hidden > 0) {
+			shownCount = Math.max(0, MAX_CHILD_ROWS - reserved - 1);
+			hidden = completed.length - shownCount;
+		}
+		const shown = completed.slice(-shownCount);
+		const prefix = lastStage ? "   " : "│  ";
+		if (hidden > 0) {
+			lines.push(`  ${prefix}├─ ${paint(`… ${hidden} earlier`, ANSI.dim, true)}`);
+		}
+		const children = activeChild === undefined ? shown : [...shown, activeChild];
+		for (const [childIndex, child] of children.entries()) {
+			const childBranch = childIndex === children.length - 1 ? "└─" : "├─";
+			lines.push(
+				`  ${prefix}${childBranch} ${taskMark(child.state, true, frame)} ${paint(compactStageMessage(child.message, 64), ANSI.dim, true)}`,
+			);
+		}
+	}
+	return lines;
+}
+
+/** Append the final task tree after a connect result, if any stage ran. */
+function appendStageTree(lines: string[], stages: readonly ConnectProgress[]): void {
+	const tree = formatTaskTree(stages);
+	if (tree.length === 0) return;
+	lines.push("  tasks:");
+	lines.push(...tree);
 }
 
 // ---------------------------------------------------------------------------
@@ -319,6 +598,7 @@ export default async function remoteModelsExtension(
 			process.stderr.write(`[remote-models ${label}] ${text}\n`);
 		}
 	};
+	const CONNECT_WIDGET_KEY = "remote-models-connect";
 	const clearProgress = (ctx: ExtensionCommandContext): void => {
 		if (!ctx.hasUI) return;
 		try {
@@ -326,23 +606,44 @@ export default async function remoteModelsExtension(
 		} catch {
 			// Status bar not available.
 		}
+		if (typeof ctx.ui.setWidget === "function") {
+			try {
+				ctx.ui.setWidget(CONNECT_WIDGET_KEY, undefined);
+			} catch {
+				// Widget surface not available.
+			}
+		}
+	};
+	/** Live colored task tree above the editor; final tree stays in the command result. */
+	const updateConnectWidget = (
+		ctx: ExtensionCommandContext,
+		stages: readonly ConnectProgress[],
+		elapsedSeconds: number,
+		frame: number,
+		transfers?: ReadonlyMap<string, TransferProgress>,
+	): void => {
+		if (!ctx.hasUI || typeof ctx.ui.setWidget !== "function") return;
+		try {
+			ctx.ui.setWidget(CONNECT_WIDGET_KEY, formatLiveTaskTree(stages, elapsedSeconds, frame, transfers), {
+				placement: "aboveEditor",
+			});
+		} catch {
+			// Widget surface not available.
+		}
 	};
 
-	/** Append a connect stage to the transcript without feeding it to the model. */
-	const logConnectEvent = (ctx: ExtensionCommandContext, event: ConnectProgress): void => {
+	/**
+	 * After a live connect/login changes an extension provider's TLS/identity,
+	 * OMP's model registry must re-run runtime discovery. The extension's own
+	 * ModelDiscovery cache is not the registry the `/switch` picker reads.
+	 */
+	const refreshOmpModelCatalog = async (ctx: ExtensionCommandContext): Promise<void> => {
+		const registry = ctx.modelRegistry;
+		if (registry === undefined || typeof registry.refreshRuntimeProviders !== "function") return;
 		try {
-			pi.sendMessage(
-				{
-					customType: "remote-models-connect-progress",
-					content: `connect [${event.stage}] ${event.status}${event.message.length > 0 ? `: ${event.message}` : ""}`,
-					display: true,
-					attribution: "user",
-					excludeFromContext: true,
-				},
-				{ triggerTurn: false },
-			);
-		} catch {
-			// Headless/UI-less hosts may not expose a message queue.
+			await registry.refreshRuntimeProviders("online");
+		} catch (error) {
+			pi.logger.error(`[remote-models] model registry refresh failed: ${errorMessage(error)}`);
 		}
 	};
 
@@ -351,6 +652,9 @@ export default async function remoteModelsExtension(
 		// Status refreshes the model rosters (cache-respecting); `discovery`
 		// forces a probe. Neither prints token or certificate material.
 		await runtime.refreshModels(filter, { force });
+		// `discovery` is also the manual repair path for `/switch`: refresh
+		// OMP's own registry after the extension cache has the new roster.
+		if (force) await refreshOmpModelCatalog(ctx);
 		const result = formatRuntimeStatus(runtime.statusView(), {
 			...(filter === undefined ? {} : { remote: filter }),
 			detail: force || filter !== undefined,
@@ -375,32 +679,47 @@ export default async function remoteModelsExtension(
 		await runtime.ensureLoaded();
 
 		const stages: ConnectProgress[] = [];
-		let currentStage: ConnectProgress["stage"] = "ssh";
+		const transfers = new Map<string, TransferProgress>();
 		const startedAt = Date.now();
+		const elapsedSeconds = (): number => Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+		const animationFrame = (): number => Math.floor(Date.now() / 100);
+		const renderWidget = (): void => updateConnectWidget(ctx, stages, elapsedSeconds(), animationFrame(), transfers);
+		renderWidget();
 		const onProgress = (event: ConnectProgress): void => {
 			stages.push(event);
-			currentStage = event.stage;
-			const detail = event.message.length > 0 ? ` — ${event.message}` : "";
-			progress(ctx, "connect", `${event.stage}: ${event.status}${detail}`);
-			logConnectEvent(ctx, event);
-		};
-		const heartbeat = setInterval(() => {
-			const seconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
-			progress(ctx, "connect", `${currentStage} still running (${seconds}s)`);
-			if (seconds > 0 && seconds % 10 === 0) {
-				logConnectEvent(ctx, { stage: currentStage, status: "start", message: `still running (${seconds}s)` });
+			renderWidget();
+			if (!ctx.hasUI) {
+				const detail = event.message.length > 0 ? ` — ${event.message}` : "";
+				progress(ctx, "connect", `${event.stage}: ${event.status}${detail}`);
 			}
-		}, 1000);
+		};
+		const spinnerTimer = ctx.hasUI
+			? setInterval(() => {
+					renderWidget();
+				}, 100)
+			: undefined;
 
+		const controller = new AbortController();
+		const unsubscribeInput =
+			ctx.hasUI && typeof ctx.ui.onTerminalInput === "function"
+				? ctx.ui.onTerminalInput(data => {
+						if (data.includes("\x03") || data === "\x1b") {
+							controller.abort();
+							return { consume: true };
+						}
+						return undefined;
+					})
+				: undefined;
 		const connectOptions: ConnectOptions = {
 			target: parsed.target,
 			env: process.env,
+			signal: controller.signal,
 			...(parsed.provider === undefined ? {} : { provider: parsed.provider }),
 			...(parsed.forceProvider ? { forceProvider: true } : {}),
 			...(parsed.tokenFile === undefined ? {} : { tokenFile: parsed.tokenFile }),
 			...(Object.keys(parsed.certFiles).length === 0 ? {} : { certFiles: parsed.certFiles }),
-			...(parsed.serverConfigFile === undefined ? {} : { serverConfigFile: parsed.serverConfigFile }),
 			...(parsed.serviceUser === undefined ? {} : { serviceUser: parsed.serviceUser }),
+			...(parsed.keepLegacyOmp ? { keepLegacyOmp: true } : {}),
 			...(parsed.publicHost === undefined ? {} : { publicHost: parsed.publicHost }),
 			...(parsed.bridge === undefined ? {} : { installTools: parsed.bridge === "on" }),
 			...(parsed.egress === undefined ? {} : { egress: parsed.egress }),
@@ -412,30 +731,36 @@ export default async function remoteModelsExtension(
 			// No requestPassword callback: OMP input is never used to collect a
 			// password. The connect module then fails with an ssh-copy-id hint,
 			// or the user's own ssh client handles the prompt outside OMP.
-			result = await connect(connectOptions, { onProgress });
+			result = await connect(connectOptions, {
+				onProgress,
+				onTransfer: progress => {
+					transfers.set(progress.label, progress);
+					renderWidget();
+				},
+			});
 		} catch (error) {
-			clearInterval(heartbeat);
-			clearProgress(ctx);
 			const message = errorMessage(error);
-			pi.logger.error(`[remote-models] connect failed: ${message}`);
-			report(ctx, `remote-models connect: FAILED\n  ${message}`, "error");
+			const cancelled = controller.signal.aborted || (error instanceof ConnectError && error.code === "cancelled");
+			pi.logger.error(`[remote-models] connect ${cancelled ? "cancelled" : "failed"}: ${message}`);
+			report(ctx, `remote-models connect: ${cancelled ? "CANCELLED" : "FAILED"}\n  ${message}`, cancelled ? "warning" : "error");
 			return;
+		} finally {
+			if (spinnerTimer !== undefined) clearInterval(spinnerTimer);
+			clearProgress(ctx);
+			unsubscribeInput?.();
 		}
-		clearInterval(heartbeat);
-		clearProgress(ctx);
 		// The module returns the authoritative history even when the callback
 		// was never invoked for the failing stage.
 		const history = result.stages.length > 0 ? result.stages : stages;
 
 		if (!result.ok) {
+			const cancelled = controller.signal.aborted || result.errorCode === "cancelled";
 			const lines = [
-				`remote-models connect: FAILED${result.errorCode === undefined ? "" : ` (${result.errorCode})`}`,
+				`remote-models connect: ${cancelled ? "CANCELLED" : "FAILED"}${result.errorCode === undefined ? "" : ` (${result.errorCode})`}`,
 				`  ${result.error ?? "unknown error"}`,
 			];
 			if (result.rolledBack === true) lines.push("  rolled back: previous local/remote state restored");
-			for (const event of history) {
-				lines.push(`  ${event.stage} ${event.status}: ${event.message}`);
-			}
+			appendStageTree(lines, history);
 			pi.logger.error(`[remote-models] connect failed: ${result.error ?? "unknown error"}`);
 			// Nothing was written and nothing is applied on this path.
 			report(ctx, lines.join("\n"), "error");
@@ -447,8 +772,7 @@ export default async function remoteModelsExtension(
 			lines.push(`  remote: ${result.remoteId} (provider ${result.provider})`);
 			if (result.baseUrl.length > 0) lines.push(`  endpoint: ${result.baseUrl}`);
 			for (const item of result.plan ?? []) lines.push(`  ${item}`);
-			const stageSummary = summarizeStages(history);
-			if (stageSummary.length > 0) lines.push(`  stages: ${stageSummary}`);
+			appendStageTree(lines, history);
 			for (const warning of result.warnings) lines.push(`  warning: ${warning}`);
 			// No inventory was written and nothing is applied in a dry run.
 			report(ctx, lines.join("\n"), result.warnings.length === 0 ? "info" : "warning");
@@ -472,15 +796,10 @@ export default async function remoteModelsExtension(
 			warnings.push(`inventory reload failed: ${errorMessage(error)}`);
 		}
 		await runtime.refreshModels(result.remoteId, { force: true }).catch(() => {});
+		await refreshOmpModelCatalog(ctx);
 
 		const view = runtime.statusView().remotes.find(remote => remote.id === result.remoteId);
-		for (const failure of [
-			view?.providerError,
-			view?.proxyError,
-			view?.staleError,
-			view?.gemini?.error,
-			view?.gemini?.proxyError,
-		]) {
+		for (const failure of [view?.providerError, view?.proxyError, view?.staleError]) {
 			if (failure !== undefined) {
 				applied = false;
 				warnings.push(failure);
@@ -496,8 +815,7 @@ export default async function remoteModelsExtension(
 				`  health: healthz ok; ${result.health.ready ? "upstreams ready" : "upstreams not ready"}; ${result.health.models} model(s) reported`,
 			);
 		}
-		const stageSummary = summarizeStages(history);
-		if (stageSummary.length > 0) lines.push(`  stages: ${stageSummary}`);
+		appendStageTree(lines, history);
 		lines.push(`  models: ${models} available`);
 		for (const warning of warnings) lines.push(`  warning: ${warning}`);
 		report(ctx, lines.join("\n"), applied && warnings.length === 0 ? "info" : "warning");
@@ -523,33 +841,163 @@ export default async function remoteModelsExtension(
 		}
 		if (first !== undefined) {
 			const entry = runtime.remoteEntry(first);
-			if (entry !== undefined) return { entry, provider: entry.provider };
+			// `/remote-models login <remote>` -> the caller opens the provider picker.
+			if (entry !== undefined) return { entry };
 			if (entries.length === 0) return { error: "no remotes configured; run /remote-models connect first" };
 			if (entries.length === 1) return { entry: entries[0], provider: first };
 			return {
 				error: `remote "${first}" does not exist (remotes: ${ids}); pass <remote> <provider> explicitly`,
 			};
 		}
-		if (entries.length === 0) return { error: "no remotes configured; run /remote-models connect first" };
-		if (entries.length > 1) {
-			return { error: `multiple remotes configured (${ids}); specify one: /remote-models login <remote> [provider]` };
+		return { error: LOGIN_USAGE };
+	};
+
+	/** Interactive picker over local OAuth provider metadata, labelled per remote. */
+	const pickLoginProvider = async (
+		ctx: ExtensionCommandContext,
+		remoteHint: string | undefined,
+	): Promise<{ entry: RemoteEntry; provider: string } | undefined> => {
+		const entries = runtime.remoteEntries();
+		const ids = entries.map(entry => entry.id).join(", ");
+		if (entries.length === 0) {
+			report(ctx, "no remotes configured; run /remote-models connect first", "warning");
+			return undefined;
 		}
-		return { entry: entries[0], provider: entries[0]!.provider };
+		const remotes = remoteHint === undefined ? entries : entries.filter(entry => entry.id === remoteHint);
+		if (remotes.length === 0) {
+			report(ctx, `remote "${remoteHint}" does not exist (remotes: ${ids})`, "warning");
+			return undefined;
+		}
+		if (!ctx.hasUI) {
+			if (remoteHint !== undefined) {
+				report(ctx, `provider is required: /remote-models login ${remoteHint} <provider>`, "warning");
+			} else if (entries.length > 1) {
+				report(
+					ctx,
+					`multiple remotes configured (${ids}); specify one: /remote-models login <remote> <provider>`,
+					"warning",
+				);
+			} else {
+				report(ctx, `provider is required: /remote-models login ${entries[0]!.id} <provider>`, "warning");
+			}
+			return undefined;
+		}
+		const providers = getOAuthProviders().filter(provider => provider.available && isLoginListed(provider));
+		if (providers.length === 0) {
+			report(ctx, "no OAuth providers available to log in", "warning");
+			return undefined;
+		}
+		const options = remotes.flatMap(entry =>
+			providers.map(provider => ({
+				label: `${entry.id}/${provider.name}`,
+				description: provider.id,
+				entry,
+				provider: provider.id,
+			})),
+		);
+		// Labels are unique for the common case; disambiguate collisions.
+		const seen = new Set<string>();
+		for (const option of options) {
+			while (seen.has(option.label)) option.label = `${option.label} [${option.provider}]`;
+			seen.add(option.label);
+		}
+		const title = remoteHint === undefined ? "Select provider to login" : `Select provider to login on ${remoteHint}`;
+		const chosen = await ctx.ui.select(
+			title,
+			options.map(option => ({ label: option.label, description: option.description })),
+		);
+		if (chosen === undefined) {
+			report(ctx, "login cancelled", "warning");
+			return undefined;
+		}
+		const picked = options.find(option => option.label === chosen);
+		if (picked === undefined) {
+			report(ctx, `unknown provider selection ${JSON.stringify(chosen)}`, "warning");
+			return undefined;
+		}
+		return { entry: picked.entry, provider: picked.provider };
+	};
+
+	/**
+	 * Split `login [remote] [provider] [--remote-login <path>]` without
+	 * feeding the flag to the remote/provider target resolution. The flag is a
+	 * v7 escape hatch: it wins over `install.login.command` from the inventory.
+	 */
+	const parseLoginArgs = (
+		tokens: readonly string[],
+	): { tokens: string[]; remoteLoginCommand?: string[]; error?: string } => {
+		const rest: string[] = [];
+		let loginPath: string | undefined;
+		for (let index = 0; index < tokens.length; index++) {
+			const token = tokens[index]!;
+			if (token === "--remote-login") {
+				const value = tokens[index + 1];
+				if (value === undefined || value.length === 0) {
+					return { tokens: rest, error: "--remote-login requires a path" };
+				}
+				loginPath = value;
+				index++;
+				continue;
+			}
+			if (token.startsWith("--remote-login=")) {
+				const value = token.slice("--remote-login=".length);
+				if (value.length === 0) return { tokens: rest, error: "--remote-login requires a path" };
+				loginPath = value;
+				continue;
+			}
+			rest.push(token);
+		}
+		return loginPath === undefined
+			? { tokens: rest }
+			: { tokens: rest, remoteLoginCommand: [loginPath, "login"] };
 	};
 
 	const handleLogin = async (tokens: readonly string[], ctx: ExtensionCommandContext): Promise<void> => {
 		await runtime.ensureLoaded();
-		const target = resolveLoginTarget(tokens);
-		if (target.error !== undefined || target.entry === undefined) {
-			report(ctx, target.error ?? LOGIN_USAGE, "warning");
+		const parsed = parseLoginArgs(tokens);
+		if (parsed.error !== undefined) {
+			report(ctx, `${parsed.error}\n${LOGIN_USAGE}`, "warning");
 			return;
 		}
-		const entry = target.entry;
-		const provider = target.provider ?? entry.provider;
+		const first = parsed.tokens[0];
+		const pickerNeeded =
+			parsed.tokens.length === 0 ||
+			(parsed.tokens.length === 1 && first !== undefined && runtime.remoteEntry(first) !== undefined);
+		let entry: RemoteEntry;
+		let provider: string;
+		if (pickerNeeded) {
+			const picked = await pickLoginProvider(ctx, parsed.tokens.length === 1 ? first : undefined);
+			if (picked === undefined) return;
+			entry = picked.entry;
+			provider = picked.provider;
+		} else {
+			const target = resolveLoginTarget(parsed.tokens);
+			if (target.error !== undefined || target.entry === undefined || target.provider === undefined) {
+				report(ctx, target.error ?? LOGIN_USAGE, "warning");
+				return;
+			}
+			entry = target.entry;
+			provider = target.provider;
+		}
+		let stdinWriter: LoginStdin | undefined;
+		const controller = new AbortController();
+		const loginOptions = {
+			remote: entry,
+			provider,
+			// A pipe lets the extension answer relay prompts locally. `inherit`
+			// would share a terminal the TUI already owns; `ignore` closes the
+			// readline and aborts browser logins with "stdin closed".
+			stdin: ctx.hasUI ? ("pipe" as const) : ("ignore" as const),
+			onStdinReady: (writer: LoginStdin) => {
+				stdinWriter = writer;
+			},
+			signal: controller.signal,
+			...(parsed.remoteLoginCommand === undefined ? {} : { remoteLoginCommand: parsed.remoteLoginCommand }),
+		};
 
 		let displayCommand: string;
 		try {
-			displayCommand = buildLoginInvocation({ remote: entry, provider }).displayCommand;
+			displayCommand = buildLoginInvocation(loginOptions).displayCommand;
 		} catch (error) {
 			report(ctx, `remote-models login: ${errorMessage(error)}`, "error");
 			return;
@@ -577,6 +1025,34 @@ export default async function remoteModelsExtension(
 				report(ctx, clean);
 			}
 		};
+		const prompted = new Set<string>();
+		/**
+		 * Relay-side readline prompts are written without a trailing newline, so
+		 * the line-splitting forwarder would swallow them. Surface API-key
+		 * prompts (for example Google/OpenRouter API keys) as a local dialog and write the
+		 * answer back to the ssh child's stdin. Browser callback prompts are
+		 * left to the relay VNC browser.
+		 */
+		const surfacePrompt = (text: string): boolean => {
+			const clean = sanitizeRelayText(
+				text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/\x1b\][^\x07]*\x07/g, ""),
+				400,
+			).trim();
+			if (clean.length === 0) return false;
+			if (!/(paste|enter).*(api[\s-]?key|\bkey\b)/i.test(clean)) return false;
+			if (prompted.has(clean)) return true;
+			prompted.add(clean);
+			emit(clean);
+			void (async () => {
+				const answer = await ctx.ui.input(clean, "Paste the value");
+				if (answer === undefined || answer.trim().length === 0) {
+					controller.abort();
+					return;
+				}
+				stdinWriter?.write(`${answer.trim()}\n`);
+			})();
+			return true;
+		};
 		const forward = (stream: "stdout" | "stderr") => {
 			let rest = "";
 			return {
@@ -587,8 +1063,13 @@ export default async function remoteModelsExtension(
 						if (line.trim().length === 0) continue;
 						emit(stream === "stderr" ? `stderr: ${line}` : line);
 					}
+					if (surfacePrompt(rest)) rest = "";
 				},
 				flush(): void {
+					if (surfacePrompt(rest)) {
+						rest = "";
+						return;
+					}
 					if (rest.trim().length > 0) emit(stream === "stderr" ? `stderr: ${rest}` : rest);
 					rest = "";
 				},
@@ -598,17 +1079,29 @@ export default async function remoteModelsExtension(
 		const stderr = forward("stderr");
 
 		report(ctx, `remote-models login: running ${displayCommand}`);
+		const unsubscribeInput =
+			ctx.hasUI && typeof ctx.ui.onTerminalInput === "function"
+				? ctx.ui.onTerminalInput(data => {
+						if (data.includes("\x03") || data === "\x1b") {
+							controller.abort();
+							return { consume: true };
+						}
+						return undefined;
+					})
+				: undefined;
 		let result: LoginResult;
 		try {
 			result = await login(
-				{ remote: entry, provider },
+				loginOptions,
 				{
 					onStdout: chunk => stdout.push(chunk),
 					onStderr: chunk => stderr.push(chunk),
 					onSuccess: async loginResult => {
 						// Model catalog may have changed with the new relay login;
-						// refresh it now so this remote's status is current.
+						// refresh both the extension cache and OMP's model registry so
+						// `/switch` sees the new provider roster.
 						await runtime.refreshModels(loginResult.remoteId, { force: true });
+						await refreshOmpModelCatalog(ctx);
 					},
 				},
 			);
@@ -626,6 +1119,8 @@ export default async function remoteModelsExtension(
 			}
 			report(ctx, lines.join("\n"), cancelled ? "warning" : "error");
 			return;
+		} finally {
+			unsubscribeInput?.();
 		}
 		clearProgress(ctx);
 		stdout.flush();
@@ -683,11 +1178,7 @@ export default async function remoteModelsExtension(
 		await runtime.ensureLoaded();
 		const result = await runtime.remove(remoteId);
 		if (result.ok) {
-			const text =
-				result.warning === undefined
-					? `remote-models: removed "${remoteId}" and unregistered its providers`
-					: `remote-models: removed "${remoteId}" and unregistered its providers\n  WARNING: ${result.warning}`;
-			report(ctx, text, result.warning === undefined ? "info" : "warning");
+			report(ctx, `remote-models: removed "${remoteId}" and unregistered its providers`);
 			return;
 		}
 		report(ctx, `remote-models remove: ${result.error}`, "warning");

@@ -3,8 +3,12 @@
  *
  * This module never runs the local OAuth flow and never reads or writes the
  * local `AuthStorage`: it opens a system `ssh` session to the relay described
- * by `RemoteEntry.ssh` and runs that host's own
- * `omp auth-broker login <provider>`. Relay-side output (verification URL,
+ * by `RemoteEntry.ssh` and runs the login command from the inventory's v7
+ * install manifest (`install.login.command`, for example
+ * `["/usr/local/bin/omp-relay", "login"]`, with `<provider>` appended).
+ * Inventories written before v7 keep the legacy
+ * `omp auth-broker login <provider>` fallback; the remote filesystem is never
+ * probed for a binary. Relay-side output (verification URL,
  * device code, prompts) is streamed to the caller so the user can finish the
  * login where the browser is; the resulting credentials stay on the relay and
  * never cross this channel.
@@ -49,18 +53,24 @@ export class LoginCancelledError extends LoginError {
 /** Signals this module sends to a cancelled SSH child. */
 export type LoginKillSignal = "SIGTERM" | "SIGKILL";
 
+/** Writable end of the ssh child's stdin (used to answer relay prompts). */
+export interface LoginStdin {
+	write(chunk: string): void;
+}
+
 /** Minimal child-process surface, also implemented by test fakes. */
 export interface LoginChildProcess {
 	stdout: ReadableStream<Uint8Array> | null;
 	stderr: ReadableStream<Uint8Array> | null;
 	exited: Promise<number>;
 	kill(signal?: LoginKillSignal): void;
+	stdin?: LoginStdin | null;
 }
 
 /** Arguments passed to the spawn seam. */
 export interface LoginSpawnSpec {
 	cmd: string[];
-	stdin: "ignore" | "inherit";
+	stdin: "ignore" | "inherit" | "pipe";
 	stdout: "pipe";
 	stderr: "pipe";
 }
@@ -81,8 +91,18 @@ export interface ResolvedRemoteSshTarget {
 export interface LoginCommandOptions {
 	remote: RemoteEntry;
 	provider: string;
-	/** Remote OMP executable; defaults to `omp`. */
+	/**
+	 * Remote OMP executable used by the pre-v7 fallback
+	 * (`<remoteOmpPath> auth-broker login <provider>`); defaults to `omp`.
+	 * Ignored when `install.login.command` or `remoteLoginCommand` is set.
+	 */
 	remoteOmpPath?: string;
+	/**
+	 * Explicit login argv prefix, for example `["/opt/omp-relay", "login"]`.
+	 * Advanced escape hatch that wins over `remote.install.login.command`;
+	 * the provider id is appended.
+	 */
+	remoteLoginCommand?: readonly string[];
 	/** Local SSH client; defaults to `ssh`. */
 	sshPath?: string;
 }
@@ -122,10 +142,13 @@ export interface LoginRemoteOptions extends LoginCommandOptions {
 	/** Test seam; defaults to Bun.spawn with piped stdout/stderr. */
 	spawn?: LoginSpawn;
 	/**
-	 * How ssh gets stdin. Defaults to `ignore`: the relay login is expected to
-	 * use a device-code or URL flow, and the OMP TUI must keep its input.
+	 * How ssh gets stdin. Defaults to `ignore`. Interactive TUI logins use
+	 * `pipe` so the extension can answer relay prompts (API key / manual code);
+	 * `inherit` shares the caller's terminal, which the TUI already owns.
 	 */
-	stdin?: "ignore" | "inherit";
+	stdin?: "ignore" | "inherit" | "pipe";
+	/** Called once the ssh child is running; use it to answer relay prompts. */
+	onStdinReady?: (stdin: LoginStdin) => void;
 }
 
 /** Successful login result. */
@@ -201,6 +224,31 @@ function normalizeExecutable(value: string | undefined, fallback: string, field:
 	return value;
 }
 
+/**
+ * Validate an explicit login argv prefix (`install.login.command` from the
+ * inventory or the `remoteLoginCommand` override). Each word is shell-quoted
+ * later, so only empty words and control characters are rejected; inventory
+ * parsing applies the same rules, and this second pass covers callers that
+ * built a {@link RemoteEntry} without going through the parser.
+ */
+function normalizeLoginCommand(value: readonly unknown[], field: string): string[] {
+	if (!Array.isArray(value) || value.length === 0) {
+		throw new LoginError(`${field} must be a non-empty array of strings`);
+	}
+	const command: string[] = [];
+	for (let index = 0; index < value.length; index++) {
+		const word: unknown = value[index];
+		if (typeof word !== "string" || word.length === 0) {
+			throw new LoginError(`${field}[${index}] must be a non-empty string`);
+		}
+		if (CONTROL_CHARS.test(word)) {
+			throw new LoginError(`${field}[${index}] must not contain control characters`);
+		}
+		command.push(word);
+	}
+	return command;
+}
+
 /** Quote one word for a POSIX remote shell (ssh joins command words itself). */
 function quoteShellWord(word: string): string {
 	if (SHELL_WORD.test(word)) return word;
@@ -214,12 +262,26 @@ function quoteShellWord(word: string): string {
 export function buildLoginInvocation(options: LoginCommandOptions): LoginInvocation {
 	const target = resolveRemoteSshTarget(options.remote);
 	const provider = normalizeProvider(options.provider);
-	const remoteOmpPath = normalizeExecutable(options.remoteOmpPath, DEFAULT_REMOTE_OMP_PATH, "remoteOmpPath");
 	const sshPath = normalizeExecutable(options.sshPath, DEFAULT_SSH_PATH, "sshPath");
 
+	// v7: login reads the install manifest cached in the inventory and appends
+	// the provider to its command; an explicit override wins for emergencies.
+	// Inventories written before v7 have no `install` block and keep the legacy
+	// `omp auth-broker login` fallback. No remote path is ever probed.
+	const installed = options.remote.install?.login?.command;
+	let login: string[];
+	if (options.remoteLoginCommand !== undefined) {
+		login = normalizeLoginCommand(options.remoteLoginCommand, "remoteLoginCommand");
+	} else if (installed !== undefined) {
+		login = normalizeLoginCommand(installed, "install.login.command");
+	} else {
+		const remoteOmpPath = normalizeExecutable(options.remoteOmpPath, DEFAULT_REMOTE_OMP_PATH, "remoteOmpPath");
+		login = [remoteOmpPath, "auth-broker", "login"];
+	}
+
 	// ssh concatenates the command words with spaces and lets the remote shell
-	// split them again, so pre-quote the executable if it needs it.
-	const remoteCommand = [remoteOmpPath, "auth-broker", "login", provider].map(quoteShellWord).join(" ");
+	// split them again, so pre-quote each word if it needs it.
+	const remoteCommand = [...login, provider].map(quoteShellWord).join(" ");
 
 	// Login reuses key authentication (agent / ~/.ssh/config identity); it must
 	// never fall back to an interactive password or hang on a dead host.
@@ -243,6 +305,15 @@ function defaultSpawn(spec: LoginSpawnSpec): LoginChildProcess {
 		stdout: "pipe",
 		stderr: "pipe",
 	});
+	const stdin =
+		proc.stdin === undefined
+			? null
+			: {
+					write(chunk: string) {
+						proc.stdin!.write(chunk);
+						proc.stdin!.flush();
+					},
+				};
 	return {
 		stdout: proc.stdout as ReadableStream<Uint8Array>,
 		stderr: proc.stderr as ReadableStream<Uint8Array>,
@@ -250,6 +321,7 @@ function defaultSpawn(spec: LoginSpawnSpec): LoginChildProcess {
 		kill: signal => {
 			proc.kill(signal);
 		},
+		stdin,
 	};
 }
 
@@ -289,7 +361,8 @@ function isAborted(signal: AbortSignal | undefined): boolean {
 }
 
 /**
- * Run `omp auth-broker login <provider>` on the relay through system ssh.
+ * Run the relay's login command (`install.login.command <provider>`, or the
+ * legacy `omp auth-broker login <provider>` fallback) through system ssh.
  *
  * stdout/stderr are decoded and forwarded as they arrive. The promise resolves
  * after ssh exits 0 and `onSuccess` (if any) finished; it rejects with
@@ -318,6 +391,7 @@ export async function loginRemote(options: LoginRemoteOptions, callbacks: LoginC
 			cause: error,
 		});
 	}
+	if (child.stdin !== undefined && child.stdin !== null) options.onStdinReady?.(child.stdin);
 
 	let cancelled = false;
 	let exited = false;

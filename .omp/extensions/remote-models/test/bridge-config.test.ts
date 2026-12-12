@@ -3,7 +3,7 @@
  * token (env or file), TLS transport floor and the reserved guard shape.
  */
 import { describe, expect, test } from "bun:test";
-import { parseBridgeConfig, parseBridgeSection } from "../src/bridge/config";
+import { parseBridgeConfig } from "../src/bridge/config";
 
 const TOOLS = {
 	url: "wss://edge.example/v1/tools/bridge",
@@ -132,19 +132,5 @@ describe("bridge transport floor", () => {
 				},
 			}),
 		).toThrow(/wss when tls/);
-	});
-});
-
-describe("legacy parseBridgeSection", () => {
-	test("a configured section is enabled by default, a bare marker is inert", () => {
-		const configured = parseBridgeSection({ ...TOOLS });
-		expect(configured.present).toBe(true);
-		expect(configured.enabled).toBe(true);
-		expect(configured.config?.enabled).toBe(true);
-
-		const disabled = parseBridgeSection({ enabled: false });
-		expect(disabled).toEqual({ present: true, enabled: false, config: undefined });
-
-		expect(parseBridgeSection({ enabled: true }).error).toMatch(/missing/);
 	});
 });

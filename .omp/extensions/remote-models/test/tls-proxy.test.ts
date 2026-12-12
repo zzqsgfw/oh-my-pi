@@ -120,7 +120,7 @@ describeTls("TLS CA proxy", () => {
 			async fetch(request) {
 				const url = new URL(request.url);
 				if (url.pathname === "/healthz") return new Response("ok");
-				if (url.pathname === "/v1/models") {
+				if (url.pathname === "/v1/pi/models") {
 					return Response.json({ data: [{ id: "proxied-model" }] }, { headers: { "x-upstream": "yes" } });
 				}
 				if (url.pathname === "/v1/echo") {
@@ -131,7 +131,7 @@ describeTls("TLS CA proxy", () => {
 					});
 				}
 				if (url.pathname === "/v1/redirect") {
-					return new Response(null, { status: 302, headers: { location: "/v1/models" } });
+					return new Response(null, { status: 302, headers: { location: "/v1/pi/models" } });
 				}
 				if (url.pathname === "/v1/gzip") {
 					const body = gzipSync(encoder.encode("hello-gzip"));
@@ -172,7 +172,7 @@ describeTls("TLS CA proxy", () => {
 	});
 
 	test("forwards GET and preserves upstream headers", async () => {
-		const response = await fetch(`${handle!.baseUrl}/models`);
+		const response = await fetch(`${handle!.baseUrl}/pi/models`);
 		expect(response.status).toBe(200);
 		expect(response.headers.get("x-upstream")).toBe("yes");
 		const payload = (await response.json()) as { data: Array<{ id: string }> };
@@ -211,7 +211,7 @@ describeTls("TLS CA proxy", () => {
 	test("does not follow upstream redirects", async () => {
 		const response = await fetch(`${handle!.baseUrl}/redirect`, { redirect: "manual" });
 		expect(response.status).toBe(302);
-		expect(response.headers.get("location")).toBe("/v1/models");
+		expect(response.headers.get("location")).toBe("/v1/pi/models");
 	});
 
 	test("rejects a missing CA file", async () => {
@@ -240,7 +240,7 @@ describeTls("TLS CA proxy", () => {
 			expect(registry.count()).toBe(1);
 			first.release();
 			expect(registry.count()).toBe(1);
-			const response = await fetch(`${second.handle.baseUrl}/models`);
+			const response = await fetch(`${second.handle.baseUrl}/pi/models`);
 			expect(response.status).toBe(200);
 			second.release();
 			expect(registry.count()).toBe(0);

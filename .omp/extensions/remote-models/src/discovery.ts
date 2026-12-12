@@ -1,15 +1,14 @@
 /**
  * Model discovery for the remote-models gateway.
  *
- * OpenAI flavor (default): `GET <baseUrl>/v1/models` (or `<baseUrl>/models`
- * when baseUrl already ends in `/v1`) is reduced to ProviderModelConfig rows.
- * Gemini flavor: `GET <baseUrl>/models` where baseUrl ends in `/v1beta`, read
- * from the Gemini `{ models: [...] }` shape. Optional omp metadata —
- * `contextWindow`, `maxTokens`, `reasoning`, `input`, `cost`, either on the
- * entry or nested under `entry.omp` — fills capabilities; missing metadata
- * falls back to conservative defaults. Failures return the last successful
- * cache (or an empty list) and never throw, so OMP discovery cannot crash a
- * session when the gateway is down.
+ * The client is pi-native only: `GET <baseUrl>/v1/pi/models` returns the
+ * gateway's `{ models: [...] }` roster. Entries carry provider and id
+ * separately; the exposed/local id is provider-qualified. Optional omp
+ * metadata — `contextWindow`, `maxTokens`, `reasoning`, `input`, `cost`,
+ * either on the entry or nested under `entry.omp` — fills capabilities;
+ * missing metadata falls back to conservative defaults. Failures return the
+ * last successful cache (or an empty list) and never throw, so OMP discovery
+ * cannot crash a session when the gateway is down.
  */
 import type { ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
 
@@ -29,22 +28,7 @@ export function zeroCost(): ZeroCost {
 	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 }
 
-/** `/v1/models` URL without duplicating a `/v1` the base already carries. */
-export function modelsUrlFor(baseUrl: string): string {
-	let url: URL;
-	try {
-		url = new URL(baseUrl);
-	} catch {
-		throw new Error("baseUrl is not an absolute URL");
-	}
-	const pathname = url.pathname.replace(/\/+$/, "");
-	url.pathname = pathname.endsWith("/v1") ? `${pathname}/models` : `${pathname}/v1/models`;
-	url.search = "";
-	url.hash = "";
-	return url.toString();
-}
-
-/** pi-native `GET /v1/pi/models` URL, adding `/v1` once when missing. */
+/** pi-native `GET /v1/pi/models` URL, adding `/v1` once after the base path. */
 export function piNativeModelsUrlFor(baseUrl: string): string {
 	let url: URL;
 	try {
@@ -53,158 +37,10 @@ export function piNativeModelsUrlFor(baseUrl: string): string {
 		throw new Error("baseUrl is not an absolute URL");
 	}
 	const pathname = url.pathname.replace(/\/+$/, "");
-	url.pathname = pathname.endsWith("/v1") ? `${pathname}/pi/models` : `${pathname}/v1/pi/models`;
+	url.pathname = `${pathname}/v1/pi/models`;
 	url.search = "";
 	url.hash = "";
 	return url.toString();
-}
-
-/** Gemini `/v1beta/models` URL, adding the version segment once when missing. */
-export function geminiModelsUrlFor(baseUrl: string): string {
-	let url: URL;
-	try {
-		url = new URL(baseUrl);
-	} catch {
-		throw new Error("baseUrl is not an absolute URL");
-	}
-	const pathname = url.pathname.replace(/\/+$/, "");
-	url.pathname = pathname.endsWith("/v1beta") ? `${pathname}/models` : `${pathname}/v1beta/models`;
-	url.search = "";
-	url.hash = "";
-	return url.toString();
-}
-
-/**
- * Normalize one `/v1/models` entry (or one static config model) into the
- * ProviderModelConfig OMP expects. Returns undefined when there is no usable id.
- */
-export function normalizeModelEntry(raw: unknown): ProviderModelConfig | undefined {
-	if (!isRecord(raw)) return undefined;
-	const id = firstString(raw.id);
-	if (!id) return undefined;
-
-	const omp = isRecord(raw.omp) ? raw.omp : undefined;
-	const name = firstString(omp?.name) ?? firstString(raw.name) ?? id;
-
-	const contextWindow =
-		firstPositiveInt([
-			omp?.contextWindow,
-			omp?.context_window,
-			raw.contextWindow,
-			raw.context_window,
-			raw.context_length,
-			raw.max_model_len,
-		]) ?? DEFAULT_CONTEXT_WINDOW;
-
-	const maxTokens =
-		firstPositiveInt([
-			omp?.maxTokens,
-			omp?.max_tokens,
-			omp?.max_output_tokens,
-			raw.maxTokens,
-			raw.max_tokens,
-			raw.max_output_tokens,
-			raw.max_completion_tokens,
-		]) ?? Math.min(contextWindow, DEFAULT_MAX_TOKENS);
-
-	const reasoning = firstBool([omp?.reasoning, omp?.supports_reasoning, raw.reasoning, raw.supports_reasoning]);
-
-	const input = normalizeInput(omp?.input ?? raw.input ?? omp?.input_modalities ?? raw.input_modalities);
-
-	const costSource = isRecord(omp?.cost)
-		? omp.cost
-		: isRecord(raw.cost)
-			? raw.cost
-			: isRecord(raw.pricing)
-				? raw.pricing
-				: undefined;
-	const cost = normalizeCost(costSource);
-
-	const model: ProviderModelConfig = { id, name, input, cost, contextWindow, maxTokens };
-	if (reasoning !== undefined) model.reasoning = reasoning;
-	return model;
-}
-
-/** Generation methods a chat-capable Gemini model must advertise. */
-const GEMINI_CHAT_METHODS = new Set(["generateContent", "streamGenerateContent"]);
-
-/**
- * Normalize one Gemini `models[].` entry. Gemini names the model `models/<id>`;
- * OMP appends `/models/<id>:streamGenerateContent` to the base URL, so the
- * `models/` prefix is stripped. Embedding-only entries are dropped.
- */
-export function normalizeGeminiModelEntry(raw: unknown): ProviderModelConfig | undefined {
-	if (!isRecord(raw)) return undefined;
-
-	const methods = raw.supportedGenerationMethods;
-	if (Array.isArray(methods) && methods.length > 0) {
-		const usable = methods.some(method => typeof method === "string" && GEMINI_CHAT_METHODS.has(method));
-		if (!usable) return undefined;
-	}
-
-	const omp = isRecord(raw.omp) ? raw.omp : undefined;
-	const id = firstString(raw.id) ?? firstString(raw.baseModelId) ?? stripModelsPrefix(firstString(raw.name));
-	if (!id) return undefined;
-	const name = firstString(omp?.name) ?? firstString(raw.displayName) ?? id;
-
-	const contextWindow =
-		firstPositiveInt([
-			omp?.contextWindow,
-			omp?.context_window,
-			raw.inputTokenLimit,
-			raw.contextWindow,
-			raw.context_window,
-		]) ?? DEFAULT_CONTEXT_WINDOW;
-
-	const maxTokens =
-		firstPositiveInt([
-			omp?.maxTokens,
-			omp?.max_tokens,
-			omp?.max_output_tokens,
-			raw.outputTokenLimit,
-			raw.maxTokens,
-			raw.max_tokens,
-		]) ?? Math.min(contextWindow, DEFAULT_MAX_TOKENS);
-
-	const reasoning = firstBool([omp?.reasoning, omp?.supports_reasoning, raw.reasoning, raw.supports_reasoning]);
-	const input = normalizeInput(omp?.input ?? raw.input ?? omp?.input_modalities ?? raw.input_modalities);
-	const cost = normalizeCost(isRecord(omp?.cost) ? omp.cost : isRecord(raw.cost) ? raw.cost : undefined);
-
-	const model: ProviderModelConfig = { id, name, input, cost, contextWindow, maxTokens };
-	if (reasoning !== undefined) model.reasoning = reasoning;
-	return model;
-}
-
-/** Parse an OpenAI `{ data: [...] }` body; undefined when the shape is wrong. */
-export function parseModelList(payload: unknown): ProviderModelConfig[] | undefined {
-	if (!isRecord(payload)) return undefined;
-	const data = payload.data;
-	if (!Array.isArray(data)) return undefined;
-	const models: ProviderModelConfig[] = [];
-	const seen = new Set<string>();
-	for (const entry of data) {
-		const model = normalizeModelEntry(entry);
-		if (!model || seen.has(model.id)) continue;
-		seen.add(model.id);
-		models.push(model);
-	}
-	return models;
-}
-
-/** Parse a Gemini `{ models: [...] }` body; undefined when the shape is wrong. */
-export function parseGeminiModelList(payload: unknown): ProviderModelConfig[] | undefined {
-	if (!isRecord(payload)) return undefined;
-	const data = payload.models;
-	if (!Array.isArray(data)) return undefined;
-	const models: ProviderModelConfig[] = [];
-	const seen = new Set<string>();
-	for (const entry of data) {
-		const model = normalizeGeminiModelEntry(entry);
-		if (!model || seen.has(model.id)) continue;
-		seen.add(model.id);
-		models.push(model);
-	}
-	return models;
 }
 
 /**
@@ -272,15 +108,11 @@ export function resolveDiscoveryKey(
 	return env[tokenEnv]?.trim() || undefined;
 }
 
-export type DiscoveryFlavor = "openai" | "gemini" | "pi-native";
-
 export interface DiscoveryOptions {
 	fetchImpl?: typeof fetch;
 	timeoutMs?: number;
 	cacheTtlMs?: number;
 	now?: () => number;
-	/** Wire shape of the model roster: OpenAI `{data}` (default) or Gemini `{models}`. */
-	flavor?: DiscoveryFlavor;
 }
 
 export interface DiscoveryRequest {
@@ -307,15 +139,14 @@ const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_CACHE_TTL_MS = 5 * 60_000;
 
 /**
- * Process-wide discovery cache with in-flight de-duplication. One instance is
- * shared by the provider factory and the status command.
+ * Process-wide pi-native discovery cache with in-flight de-duplication. One
+ * instance is shared by the provider factory and the status command.
  */
 export class ModelDiscovery {
 	readonly #fetch: typeof fetch;
 	readonly #timeoutMs: number;
 	readonly #cacheTtlMs: number;
 	readonly #now: () => number;
-	readonly #flavor: DiscoveryFlavor;
 	readonly #cache = new Map<string, CacheEntry>();
 	readonly #inflight = new Map<string, Promise<DiscoveryResult>>();
 
@@ -328,7 +159,6 @@ export class ModelDiscovery {
 		this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		this.#cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
 		this.#now = options.now ?? (() => Date.now());
-		this.#flavor = options.flavor ?? "openai";
 	}
 
 	/** Last successful roster for a cache key, without a network check. */
@@ -372,16 +202,10 @@ export class ModelDiscovery {
 
 		try {
 			const token = request.apiKey?.trim();
-			const gemini = this.#flavor === "gemini";
-			const piNative = this.#flavor === "pi-native";
-			const url = gemini
-				? geminiModelsUrlFor(request.baseUrl)
-				: piNative
-					? piNativeModelsUrlFor(request.baseUrl)
-					: modelsUrlFor(request.baseUrl);
+			const url = piNativeModelsUrlFor(request.baseUrl);
 			const response = await this.#fetch(url, {
 				method: "GET",
-				headers: gemini ? geminiRequestHeaders(token) : openaiRequestHeaders(token),
+				headers: requestHeaders(token),
 				redirect: "manual",
 				signal: AbortSignal.timeout(this.#timeoutMs),
 			});
@@ -399,11 +223,7 @@ export class ModelDiscovery {
 			} catch {
 				return fallback("response is not JSON");
 			}
-			const models = gemini
-				? parseGeminiModelList(payload)
-				: piNative
-					? parsePiNativeModelList(payload)
-					: parseModelList(payload);
+			const models = parsePiNativeModelList(payload);
 			if (!models) return fallback("response has no model list");
 			const fetchedAt = this.#now();
 			this.#cache.set(cacheKey, { models, fetchedAt });
@@ -414,45 +234,9 @@ export class ModelDiscovery {
 	}
 }
 
-export interface GeminiCatalogOptions {
-	discovery: ModelDiscovery;
-	baseUrl: string;
-	apiKey?: string | undefined;
-	cacheKey: string;
-	/** Static configured models returned when discovery fails without a cache. */
-	fallback?: readonly ProviderModelConfig[];
-	force?: boolean;
-}
-
-/**
- * Resolve the Gemini roster for `fetchDynamicModels`: live/cached discovery
- * first, then the static configured models. Never rejects.
- */
-export async function fetchGeminiModelCatalog(options: GeminiCatalogOptions): Promise<ProviderModelConfig[]> {
-	const fallback = options.fallback ? [...options.fallback] : [];
-	try {
-		const result = await options.discovery.fetch({
-			baseUrl: options.baseUrl,
-			apiKey: options.apiKey,
-			cacheKey: options.cacheKey,
-			force: options.force,
-		});
-		if (result.models.length > 0) return result.models;
-		return result.error === undefined ? [] : fallback;
-	} catch {
-		return fallback;
-	}
-}
-
-function openaiRequestHeaders(token: string | undefined): Record<string, string> {
+function requestHeaders(token: string | undefined): Record<string, string> {
 	const headers: Record<string, string> = { accept: "application/json" };
 	if (token) headers.authorization = `Bearer ${token}`;
-	return headers;
-}
-
-function geminiRequestHeaders(token: string | undefined): Record<string, string> {
-	const headers: Record<string, string> = { accept: "application/json" };
-	if (token) headers["x-goog-api-key"] = token;
 	return headers;
 }
 
@@ -462,12 +246,6 @@ function failureReason(error: unknown): string {
 	if (candidate?.name === "TimeoutError" || candidate?.name === "AbortError") return "timeout";
 	const code = candidate?.cause?.code;
 	return code ? `unreachable (${code})` : "request failed";
-}
-
-function stripModelsPrefix(value: string | undefined): string | undefined {
-	if (!value) return undefined;
-	const stripped = value.startsWith("models/") ? value.slice("models/".length) : value;
-	return stripped.trim().length > 0 ? stripped : undefined;
 }
 
 function normalizeInput(value: unknown): ("text" | "image")[] {

@@ -16,7 +16,7 @@
  * shared-bridge/multi-bridge alternatives.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { ToolBroker, type Ws, type WsData } from "../../../../packages/remote-models/src/tools-broker/broker";
+import { ToolBroker, type Ws, type WsData } from "../../../../packages/remote-models/src/adapters/tools-broker/broker";
 
 let sequence = 0;
 type Frame = Record<string, any>;

@@ -5,9 +5,8 @@
  * extension scans that directory instead of asking users to maintain an array.
  * `OMP_REMOTE_HOME` overrides the remote home; otherwise it is derived from
  * the parent of `PI_CODING_AGENT_DIR` (agent dir `~/.omp/agent` ⇒ `~/.omp`)
- * and finally from `$HOME/.omp/remote-models`. When no `remotes/*.json` file
- * exists, the legacy single-file `OMP_REMOTE_CONFIG` is loaded as one entry so
- * existing single-gateway setups keep working.
+ * and finally from `$HOME/.omp/remote-models`. There is no single-file
+ * config fallback: no `remotes/*.json` files means an empty inventory.
  *
  * Everything here is local: files are mode 600 and written atomically (temp
  * file + rename) so a watcher never observes a half-written entry. Token
@@ -17,8 +16,9 @@
  * Provider names are user-defined namespaces (`<provider>/<model-id>`); they
  * must be unique across every remote and must not shadow a built-in provider
  * unless the caller explicitly passes `forceProvider` (the `--force-provider`
- * CLI flag). Gemini defaults to `<provider>-gemini`, and its native `/v1beta`
- * base URL is normalized like the legacy config parser does.
+ * CLI flag). Every remote is served through the pi-native gateway API; a
+ * `baseUrl` that still ends in `/v1` is a legacy OpenAI remote and is
+ * rejected.
  *
  * SSH data (`ssh.alias/host/user/port`) is used only by connect/login and is
  * never part of a model endpoint or the base URL.
@@ -27,18 +27,8 @@ import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
-import {
-	assertBaseUrlTransport,
-	isLoopbackHostname,
-	isRecord,
-	loadRemoteConfig,
-	normalizeBaseUrl,
-	normalizeGeminiBaseUrl,
-	type RemoteConfig,
-	type RemoteTlsConfig,
-} from "./config";
-import { normalizeModelEntry } from "./discovery";
+import { assertBaseUrlTransport, isLoopbackHostname, normalizeBaseUrl, type RemoteTlsConfig } from "./config";
+import { isRecord } from "./discovery";
 
 /** File mode for one remote JSON entry. */
 export const REMOTE_FILE_MODE = 0o600;
@@ -106,19 +96,6 @@ export const BUILTIN_PROVIDER_NAMES: ReadonlySet<string> = new Set([
 	"zhipu-coding-plan",
 ]);
 
-/** One optional native Gemini provider served by the same relay. */
-export interface RemoteGeminiEntry {
-	enabled: boolean;
-	/** Defaults to `<provider>-gemini`. */
-	provider: string;
-	/** Normalized `<origin>[/path]/v1beta`. */
-	baseUrl: string;
-	tokenEnv?: string;
-	tokenFile?: string;
-	/** Optional static roster; live discovery may extend it at runtime. */
-	models?: ProviderModelConfig[];
-}
-
 /** Bridge TLS files plus the development-only certificate check toggle. */
 export interface RemoteBridgeTls extends RemoteTlsConfig {
 	rejectUnauthorized?: boolean;
@@ -148,6 +125,22 @@ export interface RemoteSshEntry {
 	port?: number;
 }
 
+/**
+ * v7 install manifest cached in the inventory from the relay's
+ * `/etc/omp-relay/install.json` (the remote manifest is authoritative).
+ * `login.command` is the full argv prefix for remote login; the provider id is
+ * appended at invocation time. Every field is optional so inventories written
+ * before v7 keep loading, and the informational fields are parsed leniently.
+ */
+export interface RemoteInstallEntry {
+	schema?: number;
+	binaries?: { relay?: string; auth?: string };
+	login?: { command?: string[] };
+	service?: { user?: string; home?: string };
+	services?: Record<string, string>;
+	ports?: Record<string, number>;
+}
+
 /** One remote in the inventory, as stored in `remotes/<id>.json`. */
 export interface RemoteEntry {
 	id: string;
@@ -156,9 +149,9 @@ export interface RemoteEntry {
 	tokenEnv?: string;
 	tokenFile?: string;
 	tls?: RemoteTlsConfig;
-	gemini?: RemoteGeminiEntry;
 	bridge: RemoteBridgeEntry;
 	ssh?: RemoteSshEntry;
+	install?: RemoteInstallEntry;
 }
 
 export class RemoteInventoryError extends Error {
@@ -179,8 +172,6 @@ export interface LoadAllRemotesOptions {
 	env?: Record<string, string | undefined>;
 	/** Explicit remote home (tests/embedders); defaults to {@link remoteHome}. */
 	home?: string;
-	/** Legacy single config; defaults to `env.OMP_REMOTE_CONFIG`. */
-	configPath?: string;
 	forceProvider?: boolean;
 }
 
@@ -190,8 +181,8 @@ export interface RemoteLoadIssue {
 	error: string;
 	/**
 	 * `warning` for an optional section that was ignored (for example a broken
-	 * legacy gemini/bridge block); the rest of the remote still applies.
-	 * Omitted means `error`.
+	 * bridge block); the rest of the remote still applies. Omitted means
+	 * `error`.
 	 */
 	severity?: "error" | "warning";
 }
@@ -202,11 +193,6 @@ export interface RemoteInventory {
 	dir: string;
 	entries: RemoteEntry[];
 	issues: RemoteLoadIssue[];
-	/** True when the entries came from the legacy `OMP_REMOTE_CONFIG` file. */
-	legacy: boolean;
-	legacyConfigPath?: string;
-	/** Set when remotes/*.json exists and the legacy config is being ignored. */
-	legacyIgnoredPath?: string;
 	/** True when every discovered file parsed and cross-file checks passed. */
 	ok: boolean;
 }
@@ -218,13 +204,6 @@ export interface RemoteFileOptions {
 
 export interface WriteRemoteEntryOptions extends RemoteFileOptions {
 	forceProvider?: boolean;
-}
-
-export interface LegacyEntryOptions {
-	/** Entry id; defaults to the legacy provider name. */
-	id?: string;
-	forceProvider?: boolean;
-	homeDir?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -432,17 +411,6 @@ function tlsConfigured(tls: RemoteTlsConfig | undefined): boolean {
 	return tls !== undefined && (tls.caFile !== undefined || tls.certFile !== undefined || tls.keyFile !== undefined);
 }
 
-function parseModelArray(raw: unknown, label: string): ProviderModelConfig[] {
-	if (!Array.isArray(raw)) throw new RemoteInventoryError(`${label} must be an array`);
-	const models: ProviderModelConfig[] = [];
-	for (let index = 0; index < raw.length; index++) {
-		const model = normalizeModelEntry(raw[index]);
-		if (!model) throw new RemoteInventoryError(`${label}[${index}] must be an object with a non-empty string id`);
-		models.push(model);
-	}
-	return models;
-}
-
 // ---------------------------------------------------------------------------
 // Parsing
 // ---------------------------------------------------------------------------
@@ -464,65 +432,32 @@ export function parseRemoteEntry(raw: unknown, options: ParseRemoteEntryOptions 
 	assertProviderName(provider, "provider", forceProvider);
 
 	const baseUrl = normalizeBaseUrl(requireString(raw, "baseUrl", "baseUrl"));
+	const urlPath = new URL(baseUrl).pathname;
+	if (urlPath === "/v1" || urlPath.endsWith("/v1")) {
+		throw new RemoteInventoryError(
+			"baseUrl ends in /v1, which is a legacy OpenAI remote; this client is pi-native only, so use the relay origin without /v1",
+		);
+	}
+	if (raw.gemini !== undefined) {
+		throw new RemoteInventoryError(
+			"gemini is no longer a separate provider; Gemini models are served as normal pi-native catalog models (for example google/...)",
+		);
+	}
 
 	const tls = parseTlsValue(raw.tls, "", { home });
 	assertBaseUrlTransport(baseUrl, tls);
 
 	const tokens = parseTokenSource(raw, "", home);
-	const gemini = parseGeminiEntry(raw.gemini, {
-		parentProvider: provider,
-		parentTls: tls,
-		home,
-		forceProvider,
-	});
 	const bridge = parseBridgeEntry(raw.bridge, { home, fallbackTls: tls });
 	const ssh = parseSshEntry(raw.ssh);
+	const install = parseInstallEntry(raw.install);
 
 	const entry: RemoteEntry = { id, provider, baseUrl, bridge };
 	if (tokens.tokenEnv !== undefined) entry.tokenEnv = tokens.tokenEnv;
 	if (tokens.tokenFile !== undefined) entry.tokenFile = tokens.tokenFile;
 	if (tls !== undefined) entry.tls = tls;
-	if (gemini !== undefined) entry.gemini = gemini;
 	if (ssh !== undefined) entry.ssh = ssh;
-	return entry;
-}
-
-interface GeminiContext {
-	parentProvider: string;
-	parentTls?: RemoteTlsConfig;
-	home: string;
-	forceProvider: boolean;
-}
-
-function parseGeminiEntry(raw: unknown, context: GeminiContext): RemoteGeminiEntry | undefined {
-	if (raw === undefined) return undefined;
-	if (!isRecord(raw)) throw new RemoteInventoryError("gemini must be a JSON object");
-
-	const enabled = optionalBool(raw, "enabled", false, "gemini.enabled");
-	const hasSettings = ["baseUrl", "provider", "tokenEnv", "tokenFile", "models"].some(key => raw[key] !== undefined);
-	if (!hasSettings) {
-		// A bare `{ "enabled": false }` marker is a clean disabled state.
-		if (enabled) throw new RemoteInventoryError("gemini.enabled is true but gemini.baseUrl is missing");
-		return undefined;
-	}
-
-	const baseUrl = normalizeGeminiBaseUrl(requireString(raw, "baseUrl", "gemini.baseUrl"));
-	assertBaseUrlTransport(baseUrl, context.parentTls, "gemini.baseUrl");
-
-	let provider = `${context.parentProvider}-gemini`;
-	if (raw.provider !== undefined) provider = requireString(raw, "provider", "gemini.provider");
-	assertProviderName(provider, "gemini.provider", context.forceProvider);
-	if (provider.toLowerCase() === context.parentProvider.toLowerCase()) {
-		throw new RemoteInventoryError("gemini.provider must differ from provider");
-	}
-
-	const tokens = parseTokenSource(raw, "gemini.", context.home);
-	const models = raw.models === undefined ? undefined : parseModelArray(raw.models, "gemini.models");
-
-	const entry: RemoteGeminiEntry = { enabled, provider, baseUrl };
-	if (tokens.tokenEnv !== undefined) entry.tokenEnv = tokens.tokenEnv;
-	if (tokens.tokenFile !== undefined) entry.tokenFile = tokens.tokenFile;
-	if (models !== undefined) entry.models = models;
+	if (install !== undefined) entry.install = install;
 	return entry;
 }
 
@@ -612,6 +547,83 @@ function optionalSshToken(record: Record<string, unknown>, key: string): string 
 	return value;
 }
 
+/**
+ * Parse the v7 `install` block. `install.login.command` is the one field that
+ * affects execution, so it is validated strictly (non-empty string argv, no
+ * empty words, no control characters); the remaining layout fields are
+ * informative and drop malformed values instead of failing the whole entry.
+ */
+function parseInstallEntry(raw: unknown): RemoteInstallEntry | undefined {
+	if (raw === undefined) return undefined;
+	if (!isRecord(raw)) throw new RemoteInventoryError("install must be a JSON object");
+
+	const entry: RemoteInstallEntry = {};
+	if (typeof raw.schema === "number" && Number.isFinite(raw.schema)) entry.schema = raw.schema;
+
+	if (isRecord(raw.binaries)) {
+		const binaries: { relay?: string; auth?: string } = {};
+		if (typeof raw.binaries.relay === "string" && raw.binaries.relay.length > 0) {
+			binaries.relay = raw.binaries.relay;
+		}
+		if (typeof raw.binaries.auth === "string" && raw.binaries.auth.length > 0) {
+			binaries.auth = raw.binaries.auth;
+		}
+		if (binaries.relay !== undefined || binaries.auth !== undefined) entry.binaries = binaries;
+	}
+
+	if (raw.login !== undefined) {
+		if (!isRecord(raw.login)) throw new RemoteInventoryError("install.login must be a JSON object");
+		const command = parseInstallLoginCommand(raw.login.command);
+		if (command !== undefined) entry.login = { command };
+	}
+
+	if (isRecord(raw.service)) {
+		const service: { user?: string; home?: string } = {};
+		if (typeof raw.service.user === "string" && raw.service.user.length > 0) service.user = raw.service.user;
+		if (typeof raw.service.home === "string" && raw.service.home.length > 0) service.home = raw.service.home;
+		if (service.user !== undefined || service.home !== undefined) entry.service = service;
+	}
+
+	if (isRecord(raw.services)) {
+		const services: Record<string, string> = {};
+		for (const [key, value] of Object.entries(raw.services)) {
+			if (typeof value === "string" && value.length > 0) services[key] = value;
+		}
+		if (Object.keys(services).length > 0) entry.services = services;
+	}
+
+	if (isRecord(raw.ports)) {
+		const ports: Record<string, number> = {};
+		for (const [key, value] of Object.entries(raw.ports)) {
+			if (typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 65535) {
+				ports[key] = value;
+			}
+		}
+		if (Object.keys(ports).length > 0) entry.ports = ports;
+	}
+
+	return Object.keys(entry).length === 0 ? undefined : entry;
+}
+
+function parseInstallLoginCommand(raw: unknown): string[] | undefined {
+	if (raw === undefined) return undefined;
+	if (!Array.isArray(raw) || raw.length === 0) {
+		throw new RemoteInventoryError("install.login.command must be a non-empty array of strings");
+	}
+	const command: string[] = [];
+	for (let index = 0; index < raw.length; index++) {
+		const word: unknown = raw[index];
+		if (typeof word !== "string" || word.length === 0) {
+			throw new RemoteInventoryError(`install.login.command[${index}] must be a non-empty string`);
+		}
+		if (CONTROL_CHARS.test(word)) {
+			throw new RemoteInventoryError(`install.login.command[${index}] must not contain control characters`);
+		}
+		command.push(word);
+	}
+	return command;
+}
+
 // ---------------------------------------------------------------------------
 // Inventory loading
 // ---------------------------------------------------------------------------
@@ -656,10 +668,11 @@ async function listRemoteFiles(dir: string): Promise<{ files: string[]; readable
 }
 
 /**
- * Scan `remotes/*.json` (or fall back to the legacy `OMP_REMOTE_CONFIG` when
- * no remote file exists). Per-file parse failures and cross-file duplicate
- * ids/providers become `issues`; the first definition wins and `ok` is false,
- * leaving the caller free to reject the whole batch (watcher rollback).
+ * Scan `remotes/*.json`. An empty or missing directory is an empty inventory;
+ * there is no single-file config fallback. Per-file parse failures and
+ * cross-file duplicate ids/providers become `issues`; the first definition
+ * wins and `ok` is false, leaving the caller free to reject the whole batch
+ * (watcher rollback).
  */
 export async function loadAllRemotes(options: LoadAllRemotesOptions = {}): Promise<RemoteInventory> {
 	const env = options.env ?? process.env;
@@ -667,51 +680,14 @@ export async function loadAllRemotes(options: LoadAllRemotesOptions = {}): Promi
 	const dir = path.join(home, "remotes");
 	const issues: RemoteLoadIssue[] = [];
 	const entries: RemoteEntry[] = [];
-	const legacyConfigPath = options.configPath?.trim() || env.OMP_REMOTE_CONFIG?.trim();
-	const ignored = legacyConfigPath === undefined ? {} : { legacyIgnoredPath: legacyConfigPath };
 
 	const listing = await listRemoteFiles(dir);
 	if (!listing.readable) {
 		issues.push({ file: dir, error: "cannot read remotes directory" });
-		return { home, dir, entries, issues, legacy: false, ok: false };
+		return { home, dir, entries, issues, ok: false };
 	}
 
-	if (listing.files.length === 0) {
-		if (!legacyConfigPath) return { home, dir, entries, issues, legacy: false, ok: true };
-		try {
-			const config = await loadRemoteConfig(legacyConfigPath);
-			const legacy = legacyEntryFromConfig(config, {
-				forceProvider: options.forceProvider,
-				homeDir: homeFromEnv(env),
-			});
-			entries.push(legacy.entry);
-			// A broken optional gemini/bridge section is a warning: the main
-			// OpenAI provider still registers and the issue stays visible.
-			for (const error of legacy.issues) {
-				issues.push({ file: legacyConfigPath, error, severity: "warning" });
-			}
-			return {
-				home,
-				dir,
-				entries,
-				issues,
-				legacy: true,
-				legacyConfigPath,
-				ok: true,
-			};
-		} catch (error) {
-			issues.push({ file: legacyConfigPath, error: errorMessage(error) });
-			return {
-				home,
-				dir,
-				entries,
-				issues,
-				legacy: true,
-				legacyConfigPath,
-				ok: false,
-			};
-		}
-	}
+	if (listing.files.length === 0) return { home, dir, entries, issues, ok: true };
 
 	const seenIds = new Map<string, string>();
 	const seenProviders = new Map<string, string>();
@@ -735,18 +711,18 @@ export async function loadAllRemotes(options: LoadAllRemotesOptions = {}): Promi
 			continue;
 		}
 
-		const providers = entry.gemini === undefined ? [entry.provider] : [entry.provider, entry.gemini.provider];
-		const duplicate = providers.find(provider => seenProviders.has(provider.toLowerCase()));
-		if (duplicate !== undefined) {
+		const providerKey = entry.provider.toLowerCase();
+		const providerOwner = seenProviders.get(providerKey);
+		if (providerOwner !== undefined) {
 			issues.push({
 				file,
-				error: `duplicate provider "${duplicate}" (also defined by ${seenProviders.get(duplicate.toLowerCase())})`,
+				error: `duplicate provider "${entry.provider}" (also defined by ${providerOwner})`,
 			});
 			continue;
 		}
 
 		seenIds.set(idKey, source);
-		for (const provider of providers) seenProviders.set(provider.toLowerCase(), source);
+		seenProviders.set(providerKey, source);
 		entries.push(entry);
 	}
 
@@ -755,80 +731,8 @@ export async function loadAllRemotes(options: LoadAllRemotesOptions = {}): Promi
 		dir,
 		entries,
 		issues,
-		legacy: false,
-		...ignored,
 		ok: !issues.some(issue => issue.severity !== "warning"),
 	};
-}
-
-/**
- * Convert one legacy `OMP_REMOTE_CONFIG` config into a {@link RemoteEntry}.
- * An absent bridge section stays off (nothing to connect); a configured
- * section follows the same default-on rule as inventory entries and opts out
- * with an explicit `bridge.enabled: false`.
- */
-export interface LegacyEntryResult {
-	entry: RemoteEntry;
-	/** Warnings for optional sections that were ignored (not fatal). */
-	issues: string[];
-}
-
-/**
- * Convert one legacy `OMP_REMOTE_CONFIG` config into a {@link RemoteEntry}.
- * An absent bridge section stays off (nothing to connect); a configured
- * section follows the same default-on rule as inventory entries and opts out
- * with an explicit `bridge.enabled: false`.
- *
- * A malformed optional gemini/bridge section is downgraded to a warning: the
- * main OpenAI provider is still registered (with that optional face omitted)
- * instead of failing the whole legacy batch.
- */
-export function legacyEntryFromConfig(config: RemoteConfig, options: LegacyEntryOptions = {}): LegacyEntryResult {
-	const issues: string[] = [];
-	const gemini = config.gemini;
-	let geminiRaw: Record<string, unknown> | undefined;
-	if (gemini.present) {
-		if (gemini.error) {
-			issues.push(gemini.error.startsWith("gemini") ? gemini.error : `gemini: ${gemini.error}`);
-		} else if (gemini.config) {
-			geminiRaw = {
-				enabled: gemini.enabled,
-				provider: gemini.config.provider,
-				baseUrl: gemini.config.baseUrl,
-				tokenEnv: gemini.config.tokenEnv,
-				models: gemini.config.models,
-			};
-		} else if (gemini.enabled) {
-			issues.push("gemini: gemini.enabled is true but gemini.baseUrl is missing");
-		}
-	}
-
-	let bridgeRaw: Record<string, unknown> = { enabled: false };
-	if (config.bridge.present) {
-		if (config.bridge.error) {
-			issues.push(
-				config.bridge.error.startsWith("bridge") ? config.bridge.error : `bridge: ${config.bridge.error}`,
-			);
-		} else if (config.bridge.config) {
-			bridgeRaw = { ...config.bridge.config };
-		} else {
-			bridgeRaw = { enabled: config.bridge.enabled };
-		}
-	}
-
-	const entry = parseRemoteEntry(
-		{
-			id: options.id ?? config.provider,
-			provider: config.provider,
-			baseUrl: config.baseUrl,
-			tokenEnv: config.tokenEnv,
-			...(config.tls === undefined ? {} : { tls: config.tls }),
-			...(geminiRaw === undefined ? {} : { gemini: geminiRaw }),
-			bridge: bridgeRaw,
-		},
-		{ forceProvider: options.forceProvider, homeDir: options.homeDir },
-	);
-	return { entry, issues };
 }
 
 function errorMessage(error: unknown): string {

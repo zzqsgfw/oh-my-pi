@@ -2,9 +2,9 @@
  * Process-level runtime for the multi-remote inventory.
  *
  * One `RemoteRuntime` owns the live state for every remote on this machine:
- * the registered OpenAI-compatible and native Gemini providers, the per-remote
- * loopback TLS proxy (CA + client certificate), model discovery caches, the
- * shared tool bridge, and the status data the commands render.
+ * the registered pi-native providers, the per-remote loopback TLS proxy
+ * (CA + client certificate), model discovery caches, the shared tool bridge,
+ * and the status data the commands render.
  *
  * The runtime is shared by every OMP session in the process (subagents
  * included) and keeps the desired state derived from `loadAllRemotes()`.
@@ -32,9 +32,9 @@ import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
 import { parseBridgeConfig, type BridgeConfig } from "./bridge/config";
 import { BridgeManager, bridgeKey, type SharedBridge } from "./bridge/manager";
 import { sanitizeRelayText } from "./bridge/sanitize";
-import { GEMINI_API, loadRemoteConfig, tlsFilesConfigured, type RemoteConfig, type RemoteTlsConfig } from "./config";
+import { tlsFilesConfigured, type RemoteTlsConfig } from "./config";
 import { inspectSecretFile } from "./file-permissions";
-import { fetchGeminiModelCatalog, ModelDiscovery, resolveDiscoveryKey } from "./discovery";
+import { ModelDiscovery, resolveDiscoveryKey } from "./discovery";
 import {
 	loadAllRemotes,
 	parseRemoteEntry,
@@ -42,7 +42,6 @@ import {
 	removeRemoteEntry,
 	remotesDir,
 	type RemoteEntry,
-	type RemoteGeminiEntry,
 	type RemoteInventory,
 	type RemoteLoadIssue,
 } from "./inventory";
@@ -103,7 +102,6 @@ export interface RuntimeBridgeView {
 
 export interface RemoteStatusView {
 	id: string;
-	source: "inventory" | "legacy";
 	provider: string;
 	/** Configured remote base URL (not necessarily the provider base URL). */
 	endpoint: string;
@@ -115,16 +113,6 @@ export interface RemoteStatusView {
 	token: RuntimeTokenView;
 	models: RuntimeModelsView;
 	providerError?: string;
-	gemini?: {
-		provider: string;
-		endpoint: string;
-		effectiveEndpoint?: string;
-		proxy?: RuntimeProxyView;
-		proxyError?: string;
-		token: RuntimeTokenView;
-		models: RuntimeModelsView;
-		error?: string;
-	};
 	bridge: RuntimeBridgeView;
 	/** Advisory file-mode/symlink warnings; never change provider availability. */
 	permissionWarnings?: string[];
@@ -135,11 +123,6 @@ export interface RemoteStatusView {
 }
 
 export interface RuntimeStatusView {
-	legacy: boolean;
-	/** Set when remotes/*.json exists and the legacy OMP_REMOTE_CONFIG is ignored. */
-	legacyIgnoredPath?: string;
-	/** Set when the last inventory file disappeared and the legacy file is serving again. */
-	legacyFallbackWarning?: string;
 	remotes: RemoteStatusView[];
 	issues: RemoteLoadIssue[];
 	lastError?: string;
@@ -175,16 +158,12 @@ export interface RemoteRuntimeOptions {
 	env?: Record<string, string | undefined>;
 	/** Explicit remote home (tests/embedders); defaults to `remoteHome()`. */
 	home?: string;
-	/** Explicit legacy single-remote config path; defaults to `OMP_REMOTE_CONFIG`. */
-	configPath?: string;
 	/** Allow provider names that shadow built-ins (`--force-provider`). */
 	forceProvider?: boolean;
 	/** File watcher toggle; defaults to enabled. */
 	watch?: boolean;
 	debounceMs?: number;
 	discovery?: ModelDiscovery;
-	geminiDiscovery?: ModelDiscovery;
-	piNativeDiscovery?: ModelDiscovery;
 	proxies?: TlsProxyRegistry;
 	bridgeManager?: BridgeManager;
 	logger?: RuntimeLogger;
@@ -206,7 +185,6 @@ interface TokenState {
 
 interface ProviderSpec {
 	name: string;
-	kind: "openai" | "gemini" | "pi-native";
 	config: ProviderConfig;
 	fingerprint: string;
 	discovery: boolean;
@@ -233,18 +211,12 @@ interface BridgeState {
 interface RemoteState {
 	id: string;
 	entry: RemoteEntry;
-	source: "inventory" | "legacy";
 	token: TokenState;
-	geminiToken?: TokenState;
 	tlsSignature: string;
 	provider?: ProviderSpec;
-	gemini?: ProviderSpec;
 	providerError?: string;
-	geminiError?: string;
 	proxy?: ProxyState;
-	geminiProxy?: ProxyState;
 	proxyError?: string;
-	geminiProxyError?: string;
 	bridge?: BridgeState;
 	bridgeError?: string;
 	permissionWarnings?: string[];
@@ -263,10 +235,7 @@ interface PreparedBridge {
 }
 
 interface ApplyContext {
-	legacy: boolean;
 	issues: RemoteLoadIssue[];
-	/** Parsed legacy config, used to preserve its discovery/static model flags. */
-	legacyConfig?: RemoteConfig;
 }
 
 const silentLogger: RuntimeLogger = { info: () => {}, error: () => {} };
@@ -301,14 +270,6 @@ function tokenFingerprint(token: TokenState): string {
 	return "none";
 }
 
-function endsWithV1(baseUrl: string): boolean {
-	try {
-		return new URL(baseUrl).pathname.replace(/\/+$/, "").endsWith("/v1");
-	} catch {
-		return false;
-	}
-}
-
 function tokenApiKey(token: TokenState): string | undefined {
 	if (token.source === "env") return token.envName;
 	if (token.source === "file") return token.value;
@@ -341,7 +302,6 @@ function addFileDir(dirs: Set<string>, file: string | undefined): void {
 
 function addEntryWatchDirs(dirs: Set<string>, entry: RemoteEntry): void {
 	addFileDir(dirs, entry.tokenFile);
-	addFileDir(dirs, entry.gemini?.tokenFile);
 	addFileDir(dirs, entry.tls?.caFile);
 	addFileDir(dirs, entry.tls?.certFile);
 	addFileDir(dirs, entry.tls?.keyFile);
@@ -358,19 +318,16 @@ function addEntryWatchDirs(dirs: Set<string>, entry: RemoteEntry): void {
 /**
  * Process-level multi-remote state machine. Construct one per remote
  * configuration space (the extension keeps a module-level registry keyed by
- * remote home + legacy config path) and share it between sessions.
+ * remote home) and share it between sessions.
  */
 export class RemoteRuntime {
 	readonly #env: Record<string, string | undefined>;
 	readonly #home: string | undefined;
-	readonly #configPath: string | undefined;
 	readonly #forceProvider: boolean;
 	readonly #homeDir: string;
 	readonly #proxies: TlsProxyRegistry;
 	readonly #bridgeManager: BridgeManager;
 	readonly #discovery: ModelDiscovery;
-	readonly #geminiDiscovery: ModelDiscovery;
-	readonly #piNativeDiscovery: ModelDiscovery;
 	readonly #logger: RuntimeLogger;
 	readonly #readToken: (filePath: string) => Promise<string>;
 	readonly #watchEnabled: boolean;
@@ -385,11 +342,6 @@ export class RemoteRuntime {
 	#lastReason: string | undefined;
 	#appliedAt: number | undefined;
 	#reselect = new Map<string, string>();
-	#legacy = false;
-	#legacyIgnoredPath: string | undefined;
-	#legacyIgnoredLogged: string | undefined;
-	#legacyFallbackWarning: string | undefined;
-	#legacyFallbackLogged: string | undefined;
 	#loaded = false;
 	#refs = 0;
 	#watcher: RemoteWatcher | undefined;
@@ -400,14 +352,11 @@ export class RemoteRuntime {
 	constructor(options: RemoteRuntimeOptions = {}) {
 		this.#env = options.env ?? process.env;
 		this.#home = options.home;
-		this.#configPath = options.configPath;
 		this.#forceProvider = options.forceProvider === true;
 		this.#homeDir = options.home ?? homeDirFromEnv(this.#env);
 		this.#proxies = options.proxies ?? tlsProxies;
 		this.#bridgeManager = options.bridgeManager ?? new BridgeManager();
 		this.#discovery = options.discovery ?? new ModelDiscovery();
-		this.#geminiDiscovery = options.geminiDiscovery ?? new ModelDiscovery({ flavor: "gemini" });
-		this.#piNativeDiscovery = options.piNativeDiscovery ?? new ModelDiscovery({ flavor: "pi-native" });
 		this.#logger = options.logger ?? silentLogger;
 		this.#readToken = options.readTokenFile ?? (filePath => readTokenFile(filePath));
 		this.#watchEnabled = options.watch !== false;
@@ -515,7 +464,7 @@ export class RemoteRuntime {
 					issues: [],
 				};
 			}
-			return this.#applyNow(validation.entries, reason, { legacy: false, issues: [] });
+			return this.#applyNow(validation.entries, reason, { issues: [] });
 		});
 	}
 
@@ -526,27 +475,15 @@ export class RemoteRuntime {
 			for (const state of this.#states.values()) {
 				if (remoteId !== undefined && state.id !== remoteId) continue;
 				if (state.provider) tasks.push(this.#refreshSpec(state.provider, state.token, options.force === true));
-				if (state.gemini) {
-					tasks.push(this.#refreshSpec(state.gemini, state.geminiToken ?? state.token, options.force === true));
-				}
 			}
 			await Promise.allSettled(tasks);
 		});
 	}
 
-	/**
-	 * Delete one inventory file and apply the result. The legacy single
-	 * config is not removable from here.
-	 */
-	remove(remoteId: string): Promise<{ ok: boolean; error?: string; warning?: string }> {
+	/** Delete one inventory file and apply the result. */
+	remove(remoteId: string): Promise<{ ok: boolean; error?: string }> {
 		return this.#enqueue(async () => {
 			if (!this.#loaded) await this.#reloadNow("remove");
-			if (this.#legacy) {
-				return {
-					ok: false,
-					error: "this remote comes from the legacy OMP_REMOTE_CONFIG file; edit or delete that file instead",
-				};
-			}
 			try {
 				const removed = await removeRemoteEntry(remoteId, { env: this.#env, home: this.#home });
 				if (!removed) return { ok: false, error: `remote "${remoteId}" does not exist` };
@@ -569,9 +506,7 @@ export class RemoteRuntime {
 					error: `remote file "${remoteId}" was deleted, but the runtime kept its previous configuration: ${detail}`,
 				};
 			}
-			return this.#legacyFallbackWarning === undefined
-				? { ok: true }
-				: { ok: true, warning: this.#legacyFallbackWarning };
+			return { ok: true };
 		});
 	}
 
@@ -648,11 +583,6 @@ export class RemoteRuntime {
 	statusView(): RuntimeStatusView {
 		const remotes = [...this.#states.values()].map(state => this.#remoteView(state));
 		return {
-			legacy: this.#legacy,
-			...(this.#legacyIgnoredPath === undefined ? {} : { legacyIgnoredPath: this.#legacyIgnoredPath }),
-			...(this.#legacyFallbackWarning === undefined
-				? {}
-				: { legacyFallbackWarning: this.#legacyFallbackWarning }),
 			remotes,
 			issues: [...this.#issues],
 			lastError: this.#lastError,
@@ -686,27 +616,21 @@ export class RemoteRuntime {
 	#loadOptions(): {
 		env: Record<string, string | undefined>;
 		home?: string;
-		configPath?: string;
 		forceProvider: boolean;
 	} {
 		const options: {
 			env: Record<string, string | undefined>;
 			home?: string;
-			configPath?: string;
 			forceProvider: boolean;
 		} = {
 			env: this.#env,
 			forceProvider: this.#forceProvider,
 		};
 		if (this.#home !== undefined) options.home = this.#home;
-		if (this.#configPath !== undefined) options.configPath = this.#configPath;
 		return options;
 	}
 
 	async #reloadNow(reason: string): Promise<RuntimeApplyOutcome> {
-		// Captured before this reload flips #loaded, so an initial legacy load
-		// is not mistaken for a fallback after deleting the last remote file.
-		const wasInventory = this.#loaded && !this.#legacy;
 		let inventory: RemoteInventory;
 		try {
 			inventory = await loadAllRemotes(this.#loadOptions());
@@ -718,15 +642,6 @@ export class RemoteRuntime {
 			return { ok: false, reason, added: [], removed: [], changed: [], rejected: message, issues: [] };
 		}
 		this.#updateWatchTargets(inventory);
-		this.#legacyIgnoredPath = inventory.legacyIgnoredPath;
-		if (this.#legacyIgnoredPath === undefined) {
-			this.#legacyIgnoredLogged = undefined;
-		} else if (this.#legacyIgnoredLogged !== this.#legacyIgnoredPath) {
-			this.#legacyIgnoredLogged = this.#legacyIgnoredPath;
-			this.#logger.info(
-				`[remote-models] legacy OMP_REMOTE_CONFIG is ignored because remotes/*.json exists; migrate it to remotes/<id>.json or delete it`,
-			);
-		}
 		if (!inventory.ok) {
 			const issue = inventory.issues[0];
 			const message = issue ? `${issue.file}: ${issue.error}` : "remote inventory is invalid";
@@ -745,35 +660,7 @@ export class RemoteRuntime {
 			};
 		}
 		this.#loaded = true;
-		let legacyConfig: RemoteConfig | undefined;
-		if (inventory.legacy && inventory.legacyConfigPath !== undefined) {
-			// The legacy entry loses `discovery`/top-level `models` in the
-			// inventory adapter; read them back so a discovery-off static
-			// roster keeps working exactly as before.
-			try {
-				legacyConfig = await loadRemoteConfig(inventory.legacyConfigPath);
-			} catch {
-				legacyConfig = undefined;
-			}
-		}
-		const context: ApplyContext = { legacy: inventory.legacy, issues: inventory.issues };
-		if (legacyConfig !== undefined) context.legacyConfig = legacyConfig;
-		// Removing the last remotes/*.json file silently resurrects the
-		// legacy single config. Keep serving it, but say so loudly.
-		const outcome = await this.#applyNow(inventory.entries, reason, context);
-		this.#legacyFallbackWarning =
-			inventory.legacy && wasInventory && this.#legacy
-				? `all remotes/*.json entries are gone; falling back to the legacy OMP_REMOTE_CONFIG${
-						inventory.legacyConfigPath === undefined ? "" : ` (${inventory.legacyConfigPath})`
-					}. Migrate it to remotes/<id>.json or delete it to avoid a silent resurgence.`
-				: undefined;
-		if (this.#legacyFallbackWarning === undefined) {
-			this.#legacyFallbackLogged = undefined;
-		} else if (this.#legacyFallbackLogged !== this.#legacyFallbackWarning) {
-			this.#legacyFallbackLogged = this.#legacyFallbackWarning;
-			this.#logger.info(`[remote-models] ${this.#legacyFallbackWarning}`);
-		}
-		return outcome;
+		return this.#applyNow(inventory.entries, reason, { issues: inventory.issues });
 	}
 
 	#validateBatch(raw: readonly RemoteEntry[]): { ok: true; entries: RemoteEntry[] } | { ok: false; error: string } {
@@ -790,13 +677,9 @@ export class RemoteRuntime {
 			const idKey = `id:${entry.id.toLowerCase()}`;
 			if (seen.has(idKey)) return { ok: false, error: `duplicate remote id "${entry.id}"` };
 			seen.add(idKey);
-			const providers: string[] = [entry.provider];
-			if (entry.gemini !== undefined) providers.push(entry.gemini.provider);
-			for (const provider of providers) {
-				const key = `provider:${provider.toLowerCase()}`;
-				if (seen.has(key)) return { ok: false, error: `duplicate provider "${provider}"` };
-				seen.add(key);
-			}
+			const providerKey = `provider:${entry.provider.toLowerCase()}`;
+			if (seen.has(providerKey)) return { ok: false, error: `duplicate provider "${entry.provider}"` };
+			seen.add(providerKey);
 			entries.push(entry);
 		}
 		return { ok: true, entries };
@@ -810,10 +693,7 @@ export class RemoteRuntime {
 		const next = new Map<string, RemoteState>();
 		for (const entry of entries) {
 			const old = this.#states.get(entry.id);
-			next.set(
-				entry.id,
-				await this.#prepareRemote(entry, old, context.legacy ? "legacy" : "inventory", context.legacyConfig),
-			);
+			next.set(entry.id, await this.#prepareRemote(entry, old));
 		}
 
 		const previous = this.#states;
@@ -837,7 +717,6 @@ export class RemoteRuntime {
 		for (const [id, old] of previous) {
 			if (next.has(id)) continue;
 			if (old.proxy !== undefined) this.#retired.push(old.proxy.release);
-			if (old.geminiProxy !== undefined) this.#retired.push(old.geminiProxy.release);
 			old.bridge?.shared?.release();
 		}
 
@@ -846,9 +725,7 @@ export class RemoteRuntime {
 		for (const name of changed) this.#reselect.set(name, "provider configuration changed; reselect model");
 		for (const name of removed) this.#reselect.set(name, "provider removed; reselect model if it was selected");
 		for (const state of next.values()) {
-			state.reselect = [state.provider?.name, state.gemini?.name].some(
-				name => name !== undefined && this.#reselect.has(name),
-			);
+			state.reselect = state.provider !== undefined && this.#reselect.has(state.provider.name);
 		}
 
 		this.#reconcileBridges(previous, next);
@@ -857,7 +734,6 @@ export class RemoteRuntime {
 		// watcher); keep the watcher targets in step with the new state.
 		this.#refreshWatchTargetsFromStates(entries);
 
-		this.#legacy = context.legacy;
 		this.#issues = context.issues;
 		this.#lastReason = reason;
 		this.#appliedAt = Date.now();
@@ -874,21 +750,10 @@ export class RemoteRuntime {
 		};
 	}
 
-	async #prepareRemote(
-		entry: RemoteEntry,
-		old: RemoteState | undefined,
-		source: "inventory" | "legacy",
-		legacyConfig: RemoteConfig | undefined,
-	): Promise<RemoteState> {
+	async #prepareRemote(entry: RemoteEntry, old: RemoteState | undefined): Promise<RemoteState> {
 		const token = await this.#tokenState(entry.tokenEnv, entry.tokenFile);
-		const geminiEntry = entry.gemini;
-		const geminiEnabled = geminiEntry?.enabled === true;
-		const geminiToken = geminiEnabled
-			? await this.#tokenState(geminiEntry.tokenEnv, geminiEntry.tokenFile)
-			: undefined;
 		const tlsSignature = await this.#signature([entry.tls?.caFile, entry.tls?.certFile, entry.tls?.keyFile]);
 		const needProxy = tlsFilesConfigured(entry.tls);
-		const needGeminiProxy = geminiEnabled && needProxy;
 		// Advisory: insecure modes or symlinked token/cert files never block
 		// the provider; they are surfaced in status and connect warnings.
 		const permissionWarnings = await this.#permissionWarnings(entry);
@@ -906,9 +771,7 @@ export class RemoteRuntime {
 			return {
 				id: entry.id,
 				entry,
-				source,
 				token,
-				...(geminiToken === undefined ? {} : { geminiToken }),
 				tlsSignature,
 				providerError: why,
 				staleError: why,
@@ -918,23 +781,14 @@ export class RemoteRuntime {
 		};
 
 		if (token.error !== undefined) return keepOld(`model ${token.error}`);
-		if (geminiToken?.error !== undefined) return keepOld(`gemini ${geminiToken.error}`);
 
-		const reuseOpen =
+		let proxy =
 			needProxy &&
 			old?.proxy !== undefined &&
 			old.proxy.keyTag === tlsSignature &&
-			old.proxy.remoteBaseUrl === entry.baseUrl;
-		const reuseGemini =
-			needGeminiProxy &&
-			geminiEntry !== undefined &&
-			old?.geminiProxy !== undefined &&
-			old.geminiProxy.keyTag === tlsSignature &&
-			old.geminiProxy.remoteBaseUrl === geminiEntry.baseUrl;
-
-		let proxy = reuseOpen ? old?.proxy : undefined;
-		let geminiProxy = reuseGemini ? old?.geminiProxy : undefined;
-		const acquired: ProxyState[] = [];
+			old.proxy.remoteBaseUrl === entry.baseUrl
+				? old?.proxy
+				: undefined;
 
 		try {
 			if (needProxy && proxy === undefined) {
@@ -945,76 +799,35 @@ export class RemoteRuntime {
 					);
 				}
 				proxy = result.proxy;
-				acquired.push(result.proxy);
-			}
-			if (needGeminiProxy && geminiProxy === undefined && geminiEntry !== undefined) {
-				const result = await this.#acquireProxy(geminiEntry.baseUrl, entry.tls, tlsSignature);
-				if (result.proxy === undefined) {
-					for (const item of acquired) item.release();
-					return keepOld(
-						`TLS proxy unavailable (${result.error ?? "unknown error"}); Gemini provider not registered`,
-					);
-				}
-				geminiProxy = result.proxy;
-				acquired.push(result.proxy);
 			}
 		} catch (error) {
-			for (const item of acquired) item.release();
 			return keepOld(`TLS proxy unavailable (${errorMessage(error)})`);
 		}
 
 		// New listeners are up. The old ones keep serving in-flight streams
 		// until shutdown rather than being killed by the reload.
 		if (old?.proxy !== undefined && old.proxy !== proxy) this.#retired.push(old.proxy.release);
-		if (old?.geminiProxy !== undefined && old.geminiProxy !== geminiProxy) {
-			this.#retired.push(old.geminiProxy.release);
-		}
 
 		const openBase = needProxy ? proxy?.handle.baseUrl : entry.baseUrl;
-		const geminiBase =
-			geminiEnabled && geminiEntry !== undefined
-				? needGeminiProxy
-					? geminiProxy?.handle.baseUrl
-					: geminiEntry.baseUrl
-				: undefined;
-
 		const state: RemoteState = {
 			id: entry.id,
 			entry,
-			source,
 			token,
-			...(geminiToken === undefined ? {} : { geminiToken }),
 			tlsSignature,
 			...(proxy === undefined ? {} : { proxy }),
-			...(geminiProxy === undefined ? {} : { geminiProxy }),
 			...(permissionWarnings.length === 0 ? {} : { permissionWarnings }),
 			reselect: false,
 		};
 
 		if (openBase !== undefined) {
 			try {
-				const legacy = source === "legacy" ? legacyConfig : undefined;
-				// v6 inventory entries use the relay root and the pi-native face.
-				// Older v5 files ended in `/v1`; keep them on the OpenAI face so
-				// they keep working until connect rewrites them.
-				state.provider =
-					legacy === undefined && !endsWithV1(entry.baseUrl)
-						? this.#buildPiNative(entry, token, openBase)
-						: this.#buildOpenAI(entry, token, openBase, legacy);
+				state.provider = this.#buildPiNative(entry, token, openBase);
 			} catch (error) {
 				state.providerError = errorMessage(error);
 			}
 		} else {
 			state.proxyError = "TLS proxy is not running";
 			state.providerError = state.proxyError;
-		}
-
-		if (geminiEnabled && geminiEntry !== undefined && geminiToken !== undefined && geminiBase !== undefined) {
-			try {
-				state.gemini = this.#buildGemini(geminiEntry, geminiToken, geminiBase);
-			} catch (error) {
-				state.geminiError = errorMessage(error);
-			}
 		}
 
 		const preparedBridge = await this.#prepareBridge(entry, old);
@@ -1033,73 +846,15 @@ export class RemoteRuntime {
 	// Internals: provider specs
 	// -----------------------------------------------------------------------
 
-	#buildOpenAI(
-		entry: RemoteEntry,
-		token: TokenState,
-		baseUrl: string,
-		legacy: RemoteConfig | undefined,
-	): ProviderSpec {
-		const cacheKey = `${entry.baseUrl}\n${entry.tokenEnv ?? entry.tokenFile ?? ""}\nopenai`;
-		// Inventory remotes always refresh their roster from `/v1/models`. The
-		// legacy single config keeps its `discovery` flag and static `models`
-		// exactly as before.
-		const discovery = legacy === undefined || legacy.discovery;
-		const staticModels = legacy?.models ?? [];
-		const fingerprint = fingerprintParts({
-			name: entry.provider,
-			kind: "openai",
-			baseUrl,
-			remote: entry.baseUrl,
-			api: "openai-completions",
-			authHeader: true,
-			token: tokenFingerprint(token),
-			discovery,
-			models: staticModels,
-		});
-		const config: ProviderConfig = {
-			baseUrl,
-			apiKey: tokenApiKey(token),
-			api: "openai-completions",
-			authHeader: true,
-		};
-		if (staticModels.length > 0) config.models = staticModels;
-		if (discovery) {
-			config.fetchDynamicModels = async apiKey => {
-				// Never reject: OMP treats a rejection as a failed refresh; the
-				// discovery layer already falls back to its cache or an empty list.
-				try {
-					const key = this.#resolveModelKey(token, apiKey);
-					const result = await this.#discovery.fetch({ baseUrl, apiKey: key, cacheKey });
-					return result.models;
-				} catch {
-					return [];
-				}
-			};
-		}
-		return {
-			name: entry.provider,
-			kind: "openai",
-			config,
-			fingerprint,
-			discovery,
-			cacheKey,
-			baseUrl,
-			staticModels: staticModels.length,
-		};
-	}
-
 	#buildPiNative(entry: RemoteEntry, token: TokenState, baseUrl: string): ProviderSpec {
-		const staticModels: [] = [];
 		const cacheKey = `${entry.baseUrl}\n${entry.tokenEnv ?? entry.tokenFile ?? ""}\npi-native`;
 		const fingerprint = fingerprintParts({
 			name: entry.provider,
-			kind: "pi-native",
 			baseUrl,
 			remote: entry.baseUrl,
 			api: PI_NATIVE_API,
 			authHeader: true,
 			token: tokenFingerprint(token),
-			models: staticModels,
 		});
 		const config: ProviderConfig = {
 			baseUrl,
@@ -1114,23 +869,21 @@ export class RemoteRuntime {
 			fetchDynamicModels: async apiKey => {
 				try {
 					const key = this.#resolveModelKey(token, apiKey);
-					const result = await this.#piNativeDiscovery.fetch({ baseUrl, apiKey: key, cacheKey });
+					const result = await this.#discovery.fetch({ baseUrl, apiKey: key, cacheKey });
 					return result.models;
 				} catch {
 					return [];
 				}
 			},
 		};
-		if (staticModels.length > 0) config.models = staticModels;
 		return {
 			name: entry.provider,
-			kind: "pi-native",
 			config,
 			fingerprint,
 			discovery: true,
 			cacheKey,
 			baseUrl,
-			staticModels: staticModels.length,
+			staticModels: 0,
 		};
 	}
 
@@ -1146,48 +899,6 @@ export class RemoteRuntime {
 		return { ...model, provider, id, baseUrl } as Model;
 	}
 
-	#buildGemini(entry: RemoteGeminiEntry, token: TokenState, baseUrl: string): ProviderSpec {
-		const staticModels = entry.models ?? [];
-		const cacheKey = `${entry.baseUrl}\n${entry.tokenEnv ?? entry.tokenFile ?? ""}\ngemini`;
-		const fingerprint = fingerprintParts({
-			name: entry.provider,
-			kind: "gemini",
-			baseUrl,
-			remote: entry.baseUrl,
-			api: GEMINI_API,
-			authHeader: false,
-			token: tokenFingerprint(token),
-			models: staticModels,
-		});
-		const config: ProviderConfig = {
-			baseUrl,
-			apiKey: tokenApiKey(token),
-			api: GEMINI_API,
-			authHeader: false,
-			fetchDynamicModels: async apiKey => {
-				const key = this.#resolveModelKey(token, apiKey);
-				return fetchGeminiModelCatalog({
-					discovery: this.#geminiDiscovery,
-					baseUrl,
-					apiKey: key,
-					cacheKey,
-					fallback: staticModels,
-				});
-			},
-		};
-		if (staticModels.length > 0) config.models = staticModels;
-		return {
-			name: entry.provider,
-			kind: "gemini",
-			config,
-			fingerprint,
-			discovery: true,
-			cacheKey,
-			baseUrl,
-			staticModels: staticModels.length,
-		};
-	}
-
 	#resolveModelKey(token: TokenState, apiKey: string | undefined): string | undefined {
 		if (token.source === "env" && token.envName !== undefined) {
 			return resolveDiscoveryKey(apiKey, token.envName, this.#env);
@@ -1197,15 +908,9 @@ export class RemoteRuntime {
 	}
 
 	#refreshSpec(spec: ProviderSpec, token: TokenState, force: boolean): Promise<unknown> {
-		const discovery =
-			spec.kind === "gemini"
-				? this.#geminiDiscovery
-				: spec.kind === "pi-native"
-					? this.#piNativeDiscovery
-					: this.#discovery;
 		const tokenValue =
 			token.source === "env" && token.envName !== undefined ? this.#env[token.envName]?.trim() : token.value;
-		return discovery
+		return this.#discovery
 			.fetch({ baseUrl: spec.baseUrl, apiKey: tokenValue, cacheKey: spec.cacheKey, force })
 			.catch(() => undefined);
 	}
@@ -1218,7 +923,6 @@ export class RemoteRuntime {
 		const index = new Map<string, SpecOwner>();
 		for (const state of states.values()) {
 			if (state.provider !== undefined) index.set(state.provider.name, { spec: state.provider, state });
-			if (state.gemini !== undefined) index.set(state.gemini.name, { spec: state.gemini, state });
 		}
 		return index;
 	}
@@ -1247,9 +951,7 @@ export class RemoteRuntime {
 		try {
 			api.register(owner.spec.name, owner.spec.config);
 		} catch (error) {
-			const message = `provider registration failed: ${errorMessage(error)}`;
-			if (owner.spec.kind === "gemini") owner.state.geminiError = message;
-			else owner.state.providerError = message;
+			owner.state.providerError = `provider registration failed: ${errorMessage(error)}`;
 		}
 	}
 
@@ -1366,7 +1068,6 @@ export class RemoteRuntime {
 	async #permissionWarnings(entry: RemoteEntry): Promise<string[]> {
 		const checks: Array<[string | undefined, string]> = [
 			[entry.tokenFile, "tokenFile"],
-			[entry.gemini?.tokenFile, "gemini.tokenFile"],
 			[entry.bridge.tokenFile, "bridge.tokenFile"],
 			[entry.tls?.caFile, "tls.caFile"],
 			[entry.tls?.certFile, "tls.certFile"],
@@ -1412,13 +1113,10 @@ export class RemoteRuntime {
 	#releaseProxies(): void {
 		for (const state of this.#states.values()) {
 			state.proxy?.release();
-			state.geminiProxy?.release();
 			state.proxy = undefined;
-			state.geminiProxy = undefined;
-			// The provider specs point at the released loopback listener; the
-			// next session re-acquires proxies in its session-start reload.
+			// The provider spec points at the released loopback listener; the
+			// next session re-acquires the proxy in its session-start reload.
 			state.provider = undefined;
-			state.gemini = undefined;
 		}
 		for (const release of this.#retired.splice(0)) release();
 	}
@@ -1494,7 +1192,6 @@ export class RemoteRuntime {
 	#updateWatchTargets(inventory: RemoteInventory): void {
 		const dirs = new Set<string>();
 		dirs.add(inventory.dir);
-		if (inventory.legacyConfigPath !== undefined) dirs.add(path.dirname(inventory.legacyConfigPath));
 		for (const entry of inventory.entries) addEntryWatchDirs(dirs, entry);
 		for (const state of this.#states.values()) addEntryWatchDirs(dirs, state.entry);
 		this.#watchTargets = [...dirs];
@@ -1509,8 +1206,6 @@ export class RemoteRuntime {
 		} catch {
 			// Invalid remote home: keep the previous targets.
 		}
-		const legacyPath = this.#configPath ?? this.#env.OMP_REMOTE_CONFIG?.trim();
-		if (legacyPath !== undefined && legacyPath.length > 0) dirs.add(path.dirname(legacyPath));
 		for (const entry of entries) addEntryWatchDirs(dirs, entry);
 		for (const state of this.#states.values()) addEntryWatchDirs(dirs, state.entry);
 		if (dirs.size === 0) return;
@@ -1523,26 +1218,8 @@ export class RemoteRuntime {
 	// -----------------------------------------------------------------------
 
 	#remoteView(state: RemoteState): RemoteStatusView {
-		const geminiEntry = state.entry.gemini;
-		const geminiView =
-			geminiEntry !== undefined && geminiEntry.enabled
-				? {
-						provider: geminiEntry.provider,
-						endpoint: geminiEntry.baseUrl,
-						...(state.gemini === undefined ? {} : { effectiveEndpoint: state.gemini.baseUrl }),
-						...(state.geminiProxy === undefined ? {} : { proxy: proxyView(state.geminiProxy.handle) }),
-						...(state.geminiProxyError === undefined ? {} : { proxyError: state.geminiProxyError }),
-						token: tokenView(state.geminiToken ?? { source: "none", set: false }),
-						models: this.#modelsView(state.gemini),
-						...(state.geminiError === undefined
-							? {}
-							: { error: sanitizeRelayText(state.geminiError, 500) }),
-					}
-				: undefined;
-
 		const view: RemoteStatusView = {
 			id: state.id,
-			source: state.source,
 			provider: state.entry.provider,
 			endpoint: state.entry.baseUrl,
 			tls: state.entry.tls,
@@ -1555,7 +1232,6 @@ export class RemoteRuntime {
 		if (state.proxy !== undefined) view.proxy = proxyView(state.proxy.handle);
 		if (state.proxyError !== undefined) view.proxyError = sanitizeRelayText(state.proxyError, 500);
 		if (state.providerError !== undefined) view.providerError = sanitizeRelayText(state.providerError, 500);
-		if (geminiView !== undefined) view.gemini = geminiView;
 		if (state.staleError !== undefined) view.staleError = sanitizeRelayText(state.staleError, 500);
 		if (state.permissionWarnings !== undefined && state.permissionWarnings.length > 0) {
 			view.permissionWarnings = state.permissionWarnings;
@@ -1565,16 +1241,10 @@ export class RemoteRuntime {
 
 	#modelsView(spec: ProviderSpec | undefined): RuntimeModelsView {
 		if (spec === undefined) return { discovery: false, static: 0, cached: 0 };
-		const discovery =
-			spec.kind === "gemini"
-				? this.#geminiDiscovery
-				: spec.kind === "pi-native"
-					? this.#piNativeDiscovery
-					: this.#discovery;
 		return {
 			discovery: spec.discovery,
 			static: spec.staticModels,
-			cached: discovery.cached(spec.cacheKey).length,
+			cached: this.#discovery.cached(spec.cacheKey).length,
 		};
 	}
 

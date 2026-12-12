@@ -36,89 +36,68 @@ function fakePi(providers: RegisteredProvider[], capture?: Capture): ExtensionAP
 
 describe("remote-models extension registration", () => {
 	const dirs: string[] = [];
-	const originalConfig = process.env.OMP_REMOTE_CONFIG;
 	const originalHome = process.env.OMP_REMOTE_HOME;
 	const originalStatus = process.env.OMP_REMOTE_STATUS;
-	const originalGeminiToken = process.env.GEMINI_TEST_TOKEN;
 	const originalFetch = globalThis.fetch;
 
 	afterEach(() => {
-		if (originalConfig === undefined) delete process.env.OMP_REMOTE_CONFIG;
-		else process.env.OMP_REMOTE_CONFIG = originalConfig;
 		if (originalHome === undefined) delete process.env.OMP_REMOTE_HOME;
 		else process.env.OMP_REMOTE_HOME = originalHome;
 		if (originalStatus === undefined) delete process.env.OMP_REMOTE_STATUS;
 		else process.env.OMP_REMOTE_STATUS = originalStatus;
-		if (originalGeminiToken === undefined) delete process.env.GEMINI_TEST_TOKEN;
-		else process.env.GEMINI_TEST_TOKEN = originalGeminiToken;
 		globalThis.fetch = originalFetch;
 		for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 	});
 
-	function writeConfig(value: unknown): string {
+	function writeRemotes(entries: Record<string, unknown>[]): string {
 		const dir = mkdtempSync(join(tmpdir(), "remote-models-index-"));
 		dirs.push(dir);
-		const configPath = join(dir, "config.json");
-		writeFileSync(configPath, JSON.stringify(value));
-		process.env.OMP_REMOTE_CONFIG = configPath;
 		const home = join(dir, "remote-home");
-		mkdirSync(home, { recursive: true, mode: 0o700 });
+		mkdirSync(join(home, "remotes"), { recursive: true, mode: 0o700 });
+		for (const entry of entries) {
+			const id = entry.id as string;
+			writeFileSync(join(home, "remotes", `${id}.json`), JSON.stringify(entry));
+		}
 		process.env.OMP_REMOTE_HOME = home;
 		delete process.env.OMP_REMOTE_STATUS;
-		return configPath;
+		return home;
 	}
 
-	test("registers the OpenAI and native Gemini providers from one config", async () => {
-		writeConfig({
-			baseUrl: "https://gateway.example/v1",
-			tokenEnv: "OPENAI_TEST_TOKEN",
-			gemini: {
-				enabled: true,
-				baseUrl: "https://gateway.example/v1beta",
-				tokenEnv: "GEMINI_TEST_TOKEN",
-				models: [{ id: "gemini-static" }],
+	test("registers one pi-native provider from the inventory", async () => {
+		writeRemotes([
+			{
+				id: "remote-models",
+				baseUrl: "https://gateway.example",
+				tokenEnv: "OPENAI_TEST_TOKEN",
 			},
-		});
-		process.env.GEMINI_TEST_TOKEN = "test-gemini-secret";
+		]);
+
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const url = String(input);
+			if (url.endsWith("/v1/pi/models")) {
+				return Response.json({ models: [{ id: "gpt-6", provider: "openai-codex" }] });
+			}
+			return Response.json({ error: "unexpected" }, { status: 404 });
+		}) as unknown as typeof fetch;
 
 		const providers: RegisteredProvider[] = [];
 		await remoteModelsExtension(fakePi(providers));
 
-		expect(providers.map(provider => provider.name)).toEqual(["remote-models", "remote-gemini"]);
+		expect(providers.map(provider => provider.name)).toEqual(["remote-models"]);
+		const provider = providers[0]!.config;
+		expect(provider.api).toBe("remote-models-pi-native");
+		expect(provider.authHeader).toBe(true);
+		expect(provider.baseUrl).toBe("https://gateway.example");
+		expect(provider.apiKey).toBe("OPENAI_TEST_TOKEN");
+		expect(typeof provider.streamSimple).toBe("function");
+		expect(typeof provider.fetchDynamicModels).toBe("function");
 
-		const openai = providers[0]!.config;
-		expect(openai.api).toBe("openai-completions");
-		expect(openai.authHeader).toBe(true);
-		expect(openai.baseUrl).toBe("https://gateway.example/v1");
-		expect(openai.apiKey).toBe("OPENAI_TEST_TOKEN");
-
-		const gemini = providers[1]!.config;
-		expect(gemini.api).toBe("google-generative-ai");
-		expect(gemini.authHeader).toBe(false);
-		expect(gemini.apiKey).toBe("GEMINI_TEST_TOKEN");
-		expect(gemini.baseUrl).toBe("https://gateway.example/v1beta");
-		expect(gemini.models?.map(model => model.id)).toEqual(["gemini-static"]);
-		expect(typeof gemini.fetchDynamicModels).toBe("function");
-
-		// Discovery failure falls back to the static roster and never rejects.
-		globalThis.fetch = (async () => {
-			throw new TypeError("fetch failed");
-		}) as unknown as typeof fetch;
-		const fallback = await gemini.fetchDynamicModels!("GEMINI_TEST_TOKEN");
-		expect(fallback.map(model => model.id)).toEqual(["gemini-static"]);
-
-		// A later successful probe returns the live Gemini roster (native
-		// `{ models: [...] }` shape; no OpenAI translation involved).
-		globalThis.fetch = (async () =>
-			Response.json({
-				models: [{ name: "models/gemini-live", supportedGenerationMethods: ["generateContent"] }],
-			})) as unknown as typeof fetch;
-		const live = await gemini.fetchDynamicModels!("GEMINI_TEST_TOKEN");
-		expect(live.map(model => model.id)).toEqual(["gemini-live"]);
+		const models = await provider.fetchDynamicModels!("OPENAI_TEST_TOKEN");
+		expect(models.map(model => model.id)).toEqual(["openai-codex/gpt-6"]);
 	});
 
 	test("status reports stay out of the model context", async () => {
-		writeConfig({ baseUrl: "https://gateway.example/v1", tokenEnv: "OPENAI_TEST_TOKEN" });
+		writeRemotes([{ id: "uk", baseUrl: "https://gateway.example", tokenEnv: "OPENAI_TEST_TOKEN" }]);
 		globalThis.fetch = (async () => new Response("ok")) as unknown as typeof fetch;
 
 		const capture: Capture = { messages: [], commands: new Map() };
@@ -127,8 +106,8 @@ describe("remote-models extension registration", () => {
 		expect(handler).toBeDefined();
 		await handler!("status", { hasUI: false });
 
-		expect(capture.messages).toHaveLength(1);
-		const sent = capture.messages[0]!;
+		expect(capture.messages.length).toBeGreaterThanOrEqual(1);
+		const sent = capture.messages.at(-1)!;
 		expect(sent.message.customType).toBe("remote-models-status");
 		expect(sent.message.display).toBe(true);
 		expect(sent.message.excludeFromContext).toBe(true);
@@ -136,21 +115,33 @@ describe("remote-models extension registration", () => {
 	});
 
 	test("does not register providers when configured TLS files cannot start the proxy", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "remote-models-index-tls-"));
-		dirs.push(dir);
-		writeConfig({
-			baseUrl: "https://gateway.example/v1",
-			tokenEnv: "OPENAI_TEST_TOKEN",
-			tls: { caFile: join(dir, "absent-ca.pem") },
-			gemini: {
-				enabled: true,
-				baseUrl: "https://gateway.example/v1beta",
-				tokenEnv: "GEMINI_TEST_TOKEN",
+		const missingCa = join(tmpdir(), `remote-models-absent-${process.pid}-${Date.now()}.pem`);
+		writeRemotes([
+			{
+				id: "uk",
+				baseUrl: "https://gateway.example",
+				tokenEnv: "OPENAI_TEST_TOKEN",
+				tls: { caFile: missingCa },
 			},
-		});
+		]);
 
 		const providers: RegisteredProvider[] = [];
 		await remoteModelsExtension(fakePi(providers));
 		expect(providers).toEqual([]);
+	});
+
+	test("rejects a legacy /v1 remote instead of registering an OpenAI provider", async () => {
+		writeRemotes([{ id: "legacy", baseUrl: "https://gateway.example/v1", tokenEnv: "OPENAI_TEST_TOKEN" }]);
+
+		const capture: Capture = { messages: [], commands: new Map() };
+		const providers: RegisteredProvider[] = [];
+		await remoteModelsExtension(fakePi(providers, capture));
+		expect(providers).toEqual([]);
+
+		const handler = capture.commands.get("remote-models")!;
+		await handler("status", { hasUI: false });
+		const text = String(capture.messages.at(-1)?.message.content ?? "");
+		expect(text).toContain("legacy OpenAI");
+		expect(text).toContain("FAIL inventory");
 	});
 });

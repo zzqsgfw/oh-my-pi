@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ProviderConfig } from "@oh-my-pi/pi-coding-agent";
 import remoteModelsExtension, { type ConnectRemoteFn, type LoginRemoteFn } from "../index";
-import type { ConnectCallbacks, ConnectOptions, ConnectProgress, ConnectResult } from "../src/connect";
+import { ConnectError, type ConnectCallbacks, type ConnectOptions, type ConnectProgress, type ConnectResult } from "../src/connect";
 import { writeRemoteEntryAtomic, type RemoteEntry } from "../src/inventory";
 import { LoginError, buildLoginInvocation, type LoginRemoteOptions, type LoginResult } from "../src/login";
 
@@ -21,6 +21,11 @@ interface Capture {
 	messages: Array<{ message: Record<string, unknown>; options?: Record<string, unknown> }>;
 	notifications: Array<{ text: string; type?: string }>;
 	statuses: Array<[string, string | undefined]>;
+	widgets: Array<[string, unknown, Record<string, unknown> | undefined]>;
+	terminalInputs: Array<(data: string) => unknown>;
+	selects: Array<{ title: string; options: Array<{ label: string; description?: string }> }>;
+	inputs: Array<{ title: string; placeholder?: string }>;
+	registryRefreshes: string[];
 	commands: Map<string, CommandHandler>;
 	events: Map<string, (...args: unknown[]) => unknown>;
 }
@@ -33,6 +38,11 @@ function makeCapture(): Capture {
 		messages: [],
 		notifications: [],
 		statuses: [],
+		widgets: [],
+		terminalInputs: [],
+		selects: [],
+		inputs: [],
+		registryRefreshes: [],
 		commands: new Map(),
 		events: new Map(),
 	};
@@ -67,11 +77,36 @@ function fakePi(capture: Capture): ExtensionAPI {
 function fakeContext(capture: Capture, hasUI: boolean): ExtensionCommandContext {
 	return {
 		hasUI,
+		modelRegistry: {
+			refreshRuntimeProviders: async (strategy: string) => {
+				capture.registryRefreshes.push(strategy);
+			},
+		},
 		...(hasUI
 			? {
 					ui: {
 						notify: (text: string, type?: string) => capture.notifications.push({ text, type }),
 						setStatus: (key: string, text: string | undefined) => capture.statuses.push([key, text]),
+						setWidget: (key: string, content: unknown, options?: Record<string, unknown>) =>
+							capture.widgets.push([key, content, options]),
+						onTerminalInput: (handler: (data: string) => unknown) => {
+							capture.terminalInputs.push(handler);
+							return () => {
+								const index = capture.terminalInputs.indexOf(handler);
+								if (index >= 0) capture.terminalInputs.splice(index, 1);
+							};
+						},
+						select: async (
+							title: string,
+							options: Array<{ label: string; description?: string }>,
+						): Promise<string | undefined> => {
+							capture.selects.push({ title, options });
+							return options[0]?.label;
+						},
+						input: async (title: string, placeholder?: string): Promise<string | undefined> => {
+							capture.inputs.push({ title, placeholder });
+							return "test-key";
+						},
 					},
 				}
 			: {}),
@@ -91,7 +126,7 @@ function mockModels(ids: readonly string[] = ["demo-model"]): string[] {
 	const calls: string[] = [];
 	globalThis.fetch = (async (input: string | URL | Request) => {
 		calls.push(String(input));
-		return Response.json({ object: "list", data: ids.map(id => ({ id })) });
+		return Response.json({ models: ids.map(id => ({ id })) });
 	}) as unknown as typeof fetch;
 	return calls;
 }
@@ -99,7 +134,6 @@ function mockModels(ids: readonly string[] = ["demo-model"]): string[] {
 const homes: string[] = [];
 const originalEnv = {
 	home: process.env.OMP_REMOTE_HOME,
-	config: process.env.OMP_REMOTE_CONFIG,
 	status: process.env.OMP_REMOTE_STATUS,
 	loginToken: process.env.OMP_TEST_LOGIN_TOKEN,
 	statusToken: process.env.OMP_TEST_STATUS_TOKEN,
@@ -115,7 +149,6 @@ beforeEach(() => {
 	homes.push(home);
 	mkdirSync(join(home, "remotes"), { recursive: true, mode: 0o700 });
 	process.env.OMP_REMOTE_HOME = home;
-	delete process.env.OMP_REMOTE_CONFIG;
 	delete process.env.OMP_REMOTE_STATUS;
 	capture = makeCapture();
 });
@@ -129,7 +162,6 @@ afterEach(() => {
 		else process.env[name] = value;
 	};
 	restore("home", "OMP_REMOTE_HOME");
-	restore("config", "OMP_REMOTE_CONFIG");
 	restore("status", "OMP_REMOTE_STATUS");
 	restore("loginToken", "OMP_TEST_LOGIN_TOKEN");
 	restore("statusToken", "OMP_TEST_STATUS_TOKEN");
@@ -140,7 +172,7 @@ function remote(id: string, overrides: Record<string, unknown> = {}): Record<str
 	return {
 		id,
 		provider: id,
-		baseUrl: "http://127.0.0.1:1/v1",
+		baseUrl: "http://127.0.0.1:1",
 		bridge: { enabled: false },
 		...overrides,
 	};
@@ -167,12 +199,27 @@ describe("/remote-models connect", () => {
 		const fakeConnect: ConnectRemoteFn = async (options, callbacks) => {
 			calls.push({ options, callbacks });
 			const stages: ConnectProgress[] = [
-				{ stage: "ssh", status: "start", message: "checking target" },
+				{ stage: "ssh", status: "start", message: "checking target", label: "resolve target" },
 				{ stage: "ssh", status: "done", message: "host reachable" },
+				{ stage: "upload", status: "start", message: "uploading omp-relay (105 MB)" },
+				{ stage: "upload", status: "start", message: "omp-relay: verified" },
+				{ stage: "upload", status: "start", message: "uploading omp-auth (142 MB)" },
+				{ stage: "upload", status: "start", message: "omp-auth: verified" },
+				{ stage: "upload", status: "done", message: "uploads are checksum-verified" },
 				{ stage: "health", status: "done", message: "healthz ok" },
 				{ stage: "local", status: "done", message: "remote configured" },
 			];
-			for (const event of stages) callbacks?.onProgress?.(event);
+			for (const event of stages) {
+				callbacks?.onProgress?.(event);
+				if (event.stage === "upload" && event.status === "start" && event.message.startsWith("uploading omp-auth")) {
+					callbacks?.onTransfer?.({
+						stage: "upload",
+						label: "omp-auth",
+						transferred: 50_000_000,
+						total: 100_000_000,
+					});
+				}
+			}
 			// The real module writes the inventory only after health passed.
 			const file = await writeRemote(remote("uk", { ssh: { host: "relay.example" } }));
 			const result: ConnectResult = {
@@ -180,7 +227,7 @@ describe("/remote-models connect", () => {
 				mode: "install",
 				remoteId: "uk",
 				provider: "uk",
-				baseUrl: "http://127.0.0.1:1/v1",
+				baseUrl: "http://127.0.0.1:1",
 				remoteFile: file,
 				stages,
 				health: { healthz: true, ready: true, models: 1 },
@@ -205,12 +252,62 @@ describe("/remote-models connect", () => {
 		const text = transcript(capture);
 		expect(text).toContain("remote-models connect: OK (install)");
 		expect(text).toContain("remote: uk (provider uk)");
-		expect(text).toContain("stages: ssh done; health done; local done");
+		expect(text).toContain("tasks:");
+		expect(text).toContain("ssh     ✓");
+		expect(text).toContain("4/4 host reachable");
+		expect(text).toContain("upload  ✓");
+		expect(text).toContain("2/2 2 artifacts");
+		expect(text).toContain("│  └─ ✓ resolve target");
+		expect(text).toContain("│  ├─ ✓ omp-relay");
+		expect(text).toContain("│  └─ ✓ omp-auth");
+		expect(text).toContain("└─ local");
+		expect(text).toContain("remote configured");
 		expect(text).toContain("models: 1 available");
-		// Live progress reached the footer while the command ran and was cleared after.
+		expect(text).not.toContain("█");
+		// Connect intentionally has no footer progress row; the live tree is the
+		// only progress surface. The final clear still runs.
 		expect(
-			capture.statuses.some(([key, value]) => key === "remote-models" && String(value).includes("ssh: start")),
+			capture.statuses.every(([key, value]) => key !== "remote-models" || value === undefined),
 		).toBe(true);
+		expect(capture.statuses.at(-1)).toEqual(["remote-models", undefined]);
+		const connectWidgets = capture.widgets
+			.filter(([key]) => key === "remote-models-connect")
+			.map(([, value]) => (Array.isArray(value) ? value.map(line => String(line)) : []))
+			.filter(lines => lines.length > 0);
+		expect(connectWidgets.some(lines => lines.some(line => line.includes("connect")))).toBe(true);
+		expect(connectWidgets.some(lines => lines.some(line => line.includes("checking target")))).toBe(true);
+		expect(connectWidgets.some(lines => lines.some(line => line.includes("█")))).toBe(true);
+		expect(connectWidgets.some(lines => lines.some(line => line.includes("50.0 MB/100.0 MB")))).toBe(true);
+		expect(connectWidgets.some(lines => lines.some(line => line.includes("\x1b[")))).toBe(true);
+		expect(capture.widgets.at(-1)?.[1]).toBeUndefined();
+		// Progress lives in the task-tree widget/footer; per-event transcript messages caused huge
+		// separator blocks in the TUI and are intentionally not emitted.
+		expect(
+			capture.messages.some(({ message }) => message.customType === "remote-models-connect-progress"),
+		).toBe(false);
+	});
+
+	test("Ctrl+C aborts an in-flight connect and reports CANCELLED", async () => {
+		let observedSignal: AbortSignal | undefined;
+		const fakeConnect: ConnectRemoteFn = async options => {
+			observedSignal = options.signal;
+			return await new Promise<ConnectResult>((_resolve, reject) => {
+				options.signal?.addEventListener(
+					"abort",
+					() => reject(new ConnectError("connect was cancelled", "cancelled")),
+					{ once: true },
+				);
+			});
+		};
+		const handler = await install({ connect: fakeConnect });
+		const running = handler("connect relay.example", fakeContext(capture, true));
+		await Bun.sleep(1);
+		const onInput = capture.terminalInputs[0];
+		expect(onInput).toBeDefined();
+		expect(onInput!("\x03")).toEqual({ consume: true });
+		await running;
+		expect(observedSignal?.aborted).toBe(true);
+		expect(transcript(capture)).toContain("remote-models connect: CANCELLED");
 		expect(capture.statuses.at(-1)).toEqual(["remote-models", undefined]);
 	});
 
@@ -233,7 +330,8 @@ describe("/remote-models connect", () => {
 		const text = transcript(capture);
 		expect(text).toContain("remote-models connect: FAILED (health)");
 		expect(text).toContain("relay /healthz answered 500");
-		expect(text).toContain("health error: healthz answered 500");
+		expect(text).toContain("✗");
+		expect(text).toContain("healthz answered 500");
 		expect(capture.providers.size).toBe(0);
 		expect(existsSync(join(home, "remotes", "uk.json"))).toBe(false);
 	});
@@ -257,7 +355,7 @@ describe("/remote-models connect", () => {
 				mode: "attach",
 				remoteId: "uk",
 				provider: "uk",
-				baseUrl: "https://relay.example/v1",
+				baseUrl: "https://relay.example",
 				stages: [],
 				warnings: [],
 				error: "stop after capture",
@@ -269,10 +367,9 @@ describe("/remote-models connect", () => {
 		const ca = join(home, "fake-ca.pem");
 		const cert = join(home, "fake-cert.pem");
 		const key = join(home, "fake-key.pem");
-		const serverConfig = join(home, "fake-server.yaml");
 
 		await handler(
-			`connect https://relay.example --provider=uk --token-file ${token} --ca ${ca} --cert ${cert} --key ${key} --server-config ${serverConfig} --force-provider --egress monitor`,
+			`connect https://relay.example --provider=uk --token-file ${token} --ca ${ca} --cert ${cert} --key ${key} --keep-legacy-omp --force-provider --egress monitor`,
 			fakeContext(capture, false),
 		);
 
@@ -281,7 +378,7 @@ describe("/remote-models connect", () => {
 		expect(calls[0]!.provider).toBe("uk");
 		expect(calls[0]!.tokenFile).toBe(token);
 		expect(calls[0]!.certFiles).toEqual({ caFile: ca, certFile: cert, keyFile: key });
-		expect(calls[0]!.serverConfigFile).toBe(serverConfig);
+		expect(calls[0]!.keepLegacyOmp).toBe(true);
 		expect(calls[0]!.forceProvider).toBe(true);
 		expect(calls[0]!.egress).toBe("monitor");
 		expect(calls[0]!.dryRun).toBeUndefined();
@@ -394,12 +491,13 @@ describe("/remote-models login", () => {
 		expect(text).toContain("stderr: waiting for approval");
 		// onSuccess refreshed this remote's roster.
 		expect(text).toContain("models: 1 available");
+		expect(text).not.toContain("█");
 		expect(text).not.toContain("secret-token-value");
 		// The local provider registration is untouched by a relay login.
 		expect(capture.providers.has("uk")).toBe(true);
 	});
 
-	test("defaults to the only remote and its provider namespace", async () => {
+	test("opens a remote/Provider picker when no provider is given", async () => {
 		await writeRemote(remote("uk", { ssh: { host: "relay.example" }, provider: "uk-namespace" }));
 		const calls: LoginRemoteOptions[] = [];
 		const fakeLogin: LoginRemoteFn = async (options, callbacks) => {
@@ -418,9 +516,95 @@ describe("/remote-models login", () => {
 
 		await handler("login", fakeContext(capture, true));
 
+		expect(capture.selects).toHaveLength(1);
+		const select = capture.selects[0]!;
+		expect(select.title).toBe("Select provider to login");
+		expect(select.options.length).toBeGreaterThan(0);
+		expect(select.options.every(option => option.label.startsWith("uk/"))).toBe(true);
 		expect(calls).toHaveLength(1);
 		expect(calls[0]!.remote.id).toBe("uk");
-		expect(calls[0]!.provider).toBe("uk-namespace");
+		expect(calls[0]!.provider).not.toBe("uk-namespace");
+		const chosenProviderId = select.options[0]!.description;
+		expect(chosenProviderId).toBeDefined();
+		expect(calls[0]!.provider).toBe(chosenProviderId!);
+	});
+
+	test("bridges API-key prompts to a local input dialog", async () => {
+		await writeRemote(remote("uk", { ssh: { host: "relay.example" } }));
+		const writes: string[] = [];
+		const fakeLogin: LoginRemoteFn = async (options, callbacks) => {
+			options.onStdinReady?.({ write: chunk => writes.push(chunk) });
+			callbacks?.onStdout?.("Paste your Google API key: ");
+			await new Promise(resolve => setTimeout(resolve, 20));
+			return {
+				remoteId: options.remote.id,
+				provider: options.provider,
+				invocation: buildLoginInvocation(options),
+				exitCode: 0,
+			};
+		};
+		mockModels([]);
+		const handler = await install({ login: fakeLogin });
+
+		await handler("login uk google", fakeContext(capture, true));
+
+		expect(capture.inputs).toHaveLength(1);
+		expect(capture.inputs[0]!.title).toContain("API key");
+		expect(writes).toEqual(["test-key\n"]);
+	});
+
+	test("requires a provider when no UI is available", async () => {
+		await writeRemote(remote("uk", { ssh: { host: "relay.example" } }));
+		let called = false;
+		const fakeLogin: LoginRemoteFn = async options => {
+			called = true;
+			return {
+				remoteId: options.remote.id,
+				provider: options.provider,
+				invocation: buildLoginInvocation(options),
+				exitCode: 0,
+			};
+		};
+		const handler = await install({ login: fakeLogin });
+
+		await handler("login", fakeContext(capture, false));
+
+		expect(called).toBe(false);
+		expect(transcript(capture)).toContain("provider is required");
+	});
+
+	test("--remote-login overrides the installed login command", async () => {
+		await writeRemote(
+			remote("uk", {
+				ssh: { host: "relay.example" },
+				install: { login: { command: ["/usr/local/bin/omp-relay", "login"] } },
+			}),
+		);
+		const calls: LoginRemoteOptions[] = [];
+		const fakeLogin: LoginRemoteFn = async (options, callbacks) => {
+			calls.push(options);
+			const result: LoginResult = {
+				remoteId: options.remote.id,
+				provider: options.provider,
+				invocation: buildLoginInvocation(options),
+				exitCode: 0,
+			};
+			await callbacks?.onSuccess?.(result);
+			return result;
+		};
+		mockModels([]);
+		const handler = await install({ login: fakeLogin });
+
+		await handler("login uk openai-codex --remote-login /opt/omp-relay", fakeContext(capture, true));
+
+		expect(calls).toHaveLength(1);
+		expect(calls[0]!.remoteLoginCommand).toEqual(["/opt/omp-relay", "login"]);
+		expect(buildLoginInvocation(calls[0]!).remoteCommand).toBe("/opt/omp-relay login openai-codex");
+		// Without the flag the inventory manifest command is used.
+		calls.length = 0;
+		await handler("login uk openai-codex", fakeContext(capture, true));
+		expect(calls[0]!.remoteLoginCommand).toBeUndefined();
+		expect(buildLoginInvocation(calls[0]!).remoteCommand).toBe("/usr/local/bin/omp-relay login openai-codex");
 	});
 
 	test("a failed relay login is reported and does not abort the handler", async () => {
@@ -561,12 +745,21 @@ describe("/remote-models status", () => {
 
 		await handler("status alpha", ctx);
 		const detail = lastMessage(capture);
-		expect(detail).toContain("remote: alpha (inventory)");
+		expect(detail).toContain("remote: alpha");
 		expect(detail).toContain("token: not configured");
 		expect(detail).toContain("bridge:");
 
 		await handler("status ghost", ctx);
 		expect(lastMessage(capture)).toContain('remote "ghost" does not exist');
+	});
+
+	test("forced discovery also refreshes OMP's model registry", async () => {
+		await writeRemote(remote("alpha"));
+		mockModels(["demo-model"]);
+		const handler = await install();
+		await handler("discovery alpha", fakeContext(capture, false));
+		expect(capture.registryRefreshes).toContain("online");
+		expect(lastMessage(capture)).toContain("1 cached");
 	});
 
 	test("has no reload command; unknown subcommands print the usage", async () => {

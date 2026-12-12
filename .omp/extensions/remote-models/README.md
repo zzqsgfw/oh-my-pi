@@ -1,11 +1,10 @@
 # remote-models (client extension)
 
-OMP client half of the remote-models gateway. One JSON file per remote drives
-a pi-native provider (surfaced through the extension as a custom stream), model
-discovery from `/v1/pi/models`, a loopback TLS/mTLS proxy and an outbound tools
-bridge. Older `/v1` entries keep their OpenAI-compatible fallback; new connect
-entries use the relay root and pi-native. Endpoints, tokens, certificates and
-absolute client paths live outside the repository.
+OMP client half of the remote-models gateway. This client is **pi-native
+only**: one JSON file per remote drives a pi-native provider (catalog from
+`/v1/pi/models`, custom `/v1/pi/stream` transport), a loopback TLS/mTLS proxy
+and an outbound tools bridge. Endpoints, tokens, certificates and absolute
+client paths live outside the repository.
 
 ## Remote inventory
 
@@ -30,7 +29,6 @@ Example entry (placeholders only):
 		"certFile": "<absolute-path-to-client.crt>",
 		"keyFile": "<absolute-path-to-client.key>"
 	},
-	"models": [{ "id": "<optional-static-fallback>" }],
 	"bridge": {
 		"enabled": true,
 		"url": "wss://<gateway-host>/v1/tools/bridge",
@@ -40,35 +38,23 @@ Example entry (placeholders only):
 }
 ```
 
-- New entries use the relay root and pi-native (`/v1/pi/models` plus the
-  custom `/v1/pi/stream` transport). Entries whose `baseUrl` still ends in
-  `/v1` keep the older OpenAI-compatible `/v1/models` + `/chat/completions`
-  path for migration. baseUrl must be `https` unless the host is loopback and
-  no TLS file is set. Any `tls.caFile`/`certFile`/`keyFile` forces `https` and
-  starts a loopback proxy that carries the CA and client identity; the
-  provider points at that proxy. `certFile` and `keyFile` must be paired.
+- Every entry is served through the pi-native gateway API (`/v1/pi/models`
+  plus the custom `/v1/pi/stream` transport) regardless of `baseUrl`. A
+  `baseUrl` ending in `/v1` is a legacy OpenAI remote and is rejected with a
+  validation error; use the relay origin instead. baseUrl must be `https`
+  unless the host is loopback and no TLS file is set. Any
+  `tls.caFile`/`certFile`/`keyFile` forces `https` and starts a loopback proxy
+  that carries the CA and client identity; the provider points at that proxy.
+  `certFile` and `keyFile` must be paired.
 - `tokenEnv` names environment variables; `tokenFile` points at a local file.
   They are mutually exclusive per token. A model token is never accepted by
   the tools route and vice versa.
-- Discovery defaults to on for inventory entries; `/v1/pi/models` errors fall
-  back to the last cache, then static `models`. Gemini is a normal gateway
-  model (`<provider>/google/...`); there is no separate Gemini provider or
-  `gemini.token` for new entries.
+- Discovery always refreshes from `/v1/pi/models`; errors fall back to the
+  last cache (or an empty roster) and never crash a session. Gemini models
+  arrive as normal pi-native catalog models (`<provider>/google/...`); there
+  is no separate Gemini provider, `gemini` section or `gemini.token`.
 - `ssh.alias/host/user/port` is admin-plane data for `connect`/`login` only;
   it never enters a model endpoint.
-
-### Legacy `OMP_REMOTE_CONFIG`
-
-The old single-file config still loads as one remote **only when
-`remotes/*.json` contains no file**. When at least one remote file exists, the
-legacy file is ignored; `/remote-models status` says so. It is never merged
-with the inventory. Deleting the last remote file makes the legacy file
-active again, and status warns about that fallback. Migrate it to
-`remotes/<id>.json` or delete it explicitly.
-
-A malformed optional `gemini` or `bridge` section in the legacy file is a
-warning: the main OpenAI provider still registers and the issue stays visible
-in status. A malformed main config remains an error.
 
 ### File permissions
 
@@ -103,7 +89,7 @@ configuration.
 ## Multiple sessions and processes
 
 Within one OMP process (main session plus subagents/parallel sessions), the
-extension keeps one runtime per remote home + legacy config path. Concurrent
+extension keeps one runtime per remote home. Concurrent
 `session_start` calls share one inventory load, one watcher and one
 `RemoteBridge` per full bridge configuration; only the last `session_shutdown`
 stops them. Reload/apply work is serialized, so watcher bursts cannot register
@@ -148,14 +134,25 @@ independent budgets or raise the relay limits.
 /remote-models connect <target> [...]   install/upgrade over ssh or attach
                                         to an existing https relay
 /remote-models login [remote] [provider]
-                                        run `omp auth-broker login` on the relay
+                                        run the relay's installed login command;
+                                        omit provider for a remote/Provider picker
 /remote-models remove <remote>          delete the remote file and unregister
 /remote-models bridge pause|resume|status [remote]
 ```
 
 `connect`/`remove` apply immediately; every other change is picked up by the
-watcher. `OMP_REMOTE_STATUS=1` prints a compact summary at extension load.
-Status never prints token values, certificate contents or bridge token paths.
+watcher. Connect shows a colored, animated task tree above the editor with
+per-stage counts and collapsing completed stages; upload keeps a byte
+progress bar while transferring (transferred/total MB), then reports the
+final artifact count. There is no footer progress row. Independent remote discovery reads are
+parallelized; artifact uploads use up to three concurrent rsync workers and
+overlap local/remote certificate issuance. Install, health and local inventory
+remain dependency-ordered. The final result prints the same tree with all checkpoints
+(`ssh`, `upload`, `certs`, `install`, `health`, `local`). Ctrl+C/Esc aborts an
+in-flight connect. Headless mode gets one line per stage transition and no
+heartbeat.
+`OMP_REMOTE_STATUS=1` prints a compact summary at extension load. Status never
+prints token values, certificate contents or bridge token paths.
 
 ## connect / login
 
@@ -165,30 +162,49 @@ Status never prints token values, certificate contents or bridge token paths.
   `--token-file` plus `--ca`/`--cert`/`--key`.
 - An ssh target installs or upgrades. A first install requires a host that is
   Linux x86_64 with `openssl`, systemd and passwordless sudo. Connect generates
-  the managed forward/pi-native config itself (loopback auth-gateway, mTLS,
-  discovery); `--server-config` is only an advanced override. Upgrades reuse
-  the existing remote config, CA and bearer token.
-- On a first install connect also installs loopback auth-broker/auth-gateway
-  sidecars when no gateway token exists, and the tools broker plus a
-  default-enabled bridge unless `--bridge off` is passed. All tokens are
-  generated locally and written with mode `600`.
+  `/etc/omp-relay/{config.yaml,tools.json,auth.env,edge.env,tools.env,tls/}`
+  with the upstream at `http://127.0.0.1:<gateway port>` and installs four
+  units: `omp-relay-broker`, `omp-relay-gateway`, `omp-relay-tools` (unless
+  `--bridge off`) and `omp-relay`.
+- Connect only uploads precompiled artifacts: `packages/remote-models/dist/omp-relay`,
+  `dist/omp-auth` and the `pi_natives` addon. There is no remote build. The
+  addon comes from `~/.omp/natives/19.4.3/**/pi_natives.linux-x64.node`, then
+  `packages/natives/native/`, and is installed under the service HOME at
+  `/var/lib/omp-relay/.omp/natives/19.4.3/`.
+- Every unit sets `User=`/`Group=` (SSH login user by default, reused from the
+  manifest on upgrade), `Environment=HOME=/var/lib/omp-relay`,
+  `StateDirectory=omp-relay` and `StateDirectoryMode=0700`, plus its
+  `EnvironmentFile`. A non-root service user that binds 443 gets
+  `CAP_NET_BIND_SERVICE`.
+- Broker and gateway have distinct tokens (`auth-broker.token` and
+  `auth-gateway.token` in the service HOME). `auth.env` carries the
+  gateway→broker URL/token; `edge.env` carries the edge client, gateway and
+  tools upstream tokens. Secret files are mode `600`.
+- The v7 manifest (`/etc/omp-relay/install.json`, schema 2) is written only
+  after smoke passes; the local inventory caches the same `install` block.
+- The legacy v6 `omp-remote*` units/binaries and `/etc/omp-remote`, plus
+  `/opt/omp-uk` units found by their ExecStart, are backed up under
+  `/var/lib/omp-relay/backup/legacy-<timestamp>/` and then stopped/removed.
+  `--keep-legacy-omp` keeps the `/opt` tree and its unit files.
+- Ports prefer 8787/8788/8789 and fall forward to the next free loopback port
+  when occupied; upgrades reuse the ports from the manifest.
 - SSH probes and the password PTY pin `StrictHostKeyChecking=yes`; an unknown
   host key fails with a "run ssh once to verify it" hint and is never
   confirmed by the stdin password. The password fallback is only available
   through the module's `requestPassword` callback; the OMP command does not
   collect passwords (use `ssh-copy-id` or an interactive ssh first).
-- Binaries upload with `rsync -az` (compression, SSH keepalives) under a
-  dedicated per-file timeout: 20 minutes by default, overridable with
+- Binaries and the addon upload with `rsync -az` (compression, SSH keepalives)
+  under a dedicated per-file timeout: 20 minutes by default, overridable with
   `uploadTimeoutMs`. Progress is reported per file with size, checksum
   verification, and the failing file named in upload errors.
-- An installed binary whose sha256 matches the local build is copied on the
+- An installed artifact whose sha256 matches the local build is copied on the
   relay instead of uploaded again, so repeated connects over a slow uplink do
-  not resend the ~100 MB binaries.
+  not resend the ~100–160 MB files.
 - Generated systemd units allow `AF_NETLINK` in `RestrictAddressFamilies`
   (getifaddrs() needs it on Linux).
 - `connect` does not install fail2ban. `--bridge on` (default) provisions the
-  tools broker and writes the local bridge URL/token; `--bridge off` leaves
-  the bridge disabled for a manual setup.
+  tools broker and writes the local bridge URL/token; `--bridge off` removes
+  the tools unit/config and leaves the bridge disabled.
 - `--egress monitor` (default) records egress drift without blocking.
   `--egress pin` probes the relay's public egress IP from the relay itself
   (reusing the relay gate's `egress.probeUrls` when present, otherwise the
@@ -203,8 +219,28 @@ Status never prints token values, certificate contents or bridge token paths.
 - Generated local token/key/certificate files are mode `600`; state
   directories are `700`.
 
-`login` runs `omp auth-broker login <provider>` on the relay over system ssh
-with `BatchMode=yes` and `ConnectTimeout=15` (key authentication only). A
+`login` runs the inventory's `install.login.command` (for example
+`/usr/local/bin/omp-relay login <provider>`) on the relay over system ssh
+
+
+`/remote-models login` without a provider opens the native OMP selector with
+one entry per remote and OAuth provider, labelled `remote/Provider` (for
+example `host-uk/OpenAI (ChatGPT Plus/Pro subscription)`). The selected
+provider **id** (`openai-codex`, `anthropic`, `google`, …) is what the relay's
+`omp-auth` receives. `remote.provider` is the local model namespace (for
+example `host-uk`) and is never used as the OAuth provider id. With a single
+remote, provider-first (`/remote-models login openai-codex`) still works; in
+non-interactive mode a provider is required. In the interactive TUI the login
+child gets a stdin pipe: relay-side readline prompts without a trailing
+newline (for example `Paste your Google API key:`) are surfaced as a local
+`ctx.ui.input` dialog, and the answer is written back over SSH; the key stays
+in the relay broker. The relay-side `omp-auth login` also opens the OAuth URL
+on the relay's VNC desktop when one is detected (`DISPLAY`/`XAUTHORITY` via a
+short-lived `xdg-open` shim); otherwise the URL is printed and the flow waits
+for the callback address/code to be pasted. Ctrl+C/Esc during login aborts
+the ssh child; cancelling the local input dialog does the same.
+with `BatchMode=yes` and `ConnectTimeout=15` (key authentication only); a
+pre-v7 inventory keeps the `omp auth-broker login` fallback. A
 total timeout cancels the ssh child (SIGTERM, then SIGKILL); relay output is
 streamed to the local transcript but credentials stay on the relay.
 

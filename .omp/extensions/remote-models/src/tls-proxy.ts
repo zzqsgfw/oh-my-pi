@@ -151,6 +151,11 @@ export async function startTlsProxy(options: TlsProxyOptions): Promise<TlsProxyH
 					redirect: "manual",
 					signal: request.signal,
 					tls: tlsOptions,
+					// Relay traffic carries the edge mTLS identity. OMP's global
+					// proxy wrapper (PI_PROXY / gate) must not carry it: the relay
+					// is not a gate provider and would fail as "upstream request
+					// failed". Connect uses the same explicit direct-connect.
+					proxy: "",
 				};
 				if (request.method !== "GET" && request.method !== "HEAD") init.body = request.body;
 
