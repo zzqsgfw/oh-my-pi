@@ -5,7 +5,7 @@ enabled = true
 filter = omp-remote
 # The service logs to the journal; requires fail2ban's systemd backend.
 backend = systemd
-journalmatch = _SYSTEMD_UNIT=omp-remote.service
+journalmatch = _SYSTEMD_UNIT=omp-relay-edge.service
 port = https
 maxretry = 10
 findtime = 10m

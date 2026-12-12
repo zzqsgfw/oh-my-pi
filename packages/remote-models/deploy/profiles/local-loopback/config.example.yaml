@@ -37,14 +37,13 @@ upstreams:
   # gateway (or a fake upstream that mimics it). Uncomment and set the port.
   # - id: local-forward
   #   type: forward
-  #   baseUrl: "http://127.0.0.1:8788/v1"
+  #   wire: pi-native
+  #   baseUrl: "http://127.0.0.1:8788"
   #   auth:
   #     type: none
   #   models:
-  #     source: static
+  #     source: discover
   #     prefix: "forward/"
-  #     entries:
-  #       - id: mock-model
 
 tools:
   enabled: false

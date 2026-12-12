@@ -1,3 +1,8 @@
+> **Legacy / design-space (v7).** The supported install path is
+> `/remote-models connect`, which generates the omp-relay/omp-auth layout.
+> The route set is pi-native only (`/v1/pi/models`, `/v1/pi/stream`); the
+> OpenAI-compatible face and native Gemini wire are removed.
+
 # uk-forward profile
 
 Sanitized template for the UK `forward` deployment: one public HTTPS listener
@@ -6,23 +11,20 @@ credential-forwarding gateway (auth-gateway). Provider OAuth tokens never
 leave the server; clients hold only their own client certificate/key and a
 bearer token.
 
-This is a standard OpenAI-compatible gateway: `/v1/models` and
-`/v1/chat/completions` only. Security comes from mTLS, bearer tokens, route and
-model allow-lists, and per-client rate limits — not from a custom protocol or
-from hiding routes. The Gemini variant (`config.gemini.example.yaml`) exposes
-the native `/v1beta` Gemini passthrough instead; it does not translate to
-OpenAI.
+This is a pi-native gateway: `/v1/pi/models` and `/v1/pi/stream` only.
+Security comes from mTLS, bearer tokens, route and model allow-lists, and
+per-client rate limits — not from hiding routes. Native Gemini `/v1beta` is
+removed.
 
 ## Files
 
 ```text
 config.example.yaml               server config: 443 + mTLS + bearer, forward upstream, egress enforce
-config.gemini.example.yaml        same listener, Gemini wire forward (wire: gemini)
 env.example                       token/env names with empty values (server + optional tools)
 tools.example.json                optional loopback tool-broker config, disabled by default
 tools.env.example                 broker bridge/exec token env names with empty values
-systemd/omp-remote.service        hardened server unit (public HTTPS, mTLS)
-systemd/omp-remote-tools.service  optional tool-broker unit, hardened, disabled by default
+systemd/omp-relay-edge.service     hardened edge unit (public HTTPS, mTLS)
+systemd/omp-relay-tools.service   optional tool-broker unit, hardened, disabled by default
 fail2ban/filter.d/omp-remote.conf JSON-metadata failregex
 fail2ban/jail.d/omp-remote.local  jail template
 ```
@@ -30,7 +32,7 @@ fail2ban/jail.d/omp-remote.local  jail template
 ## Security model
 
 - Non-loopback listeners must be `443` with server TLS. `config.example.yaml`
-  and the Gemini profile set `server.tls.certPath`, `keyPath`,
+  sets `server.tls.certPath`, `keyPath`,
   `clientCaPath` and `requireClientCert: true`. A connection without a valid
   client certificate fails at the TLS handshake.
 - `server.auth.mode: mtls+bearer` requires both factors: the verified client
@@ -42,9 +44,9 @@ fail2ban/jail.d/omp-remote.local  jail template
   ids/types, readiness and model counts (no URLs, tokens, or error strings).
   It is **not** authenticated; treat it as minimal metadata. A stricter
   deployment would need a separate authenticated health surface.
-- The server routes only a fixed allow-list: `/v1/models`,
-  `/v1/chat/completions`, and — for a Gemini wire upstream — the four native
-  Gemini routes. Every other path, method, or query answers `404` / `400`;
+- The server routes only a fixed allow-list: `/v1/pi/models` and
+  `/v1/pi/stream` (plus `/healthz` and the optional tools bridge). Every
+  other path, method, or query answers `404` / `400`;
   there is no arbitrary upstream path passthrough.
 - `server.auth.clients[].allowModels` restricts each device to its models.
   `server.limits` applies per-client request rate and stream concurrency caps.
@@ -67,17 +69,16 @@ fail2ban/jail.d/omp-remote.local  jail template
 
 ## Deploy
 
-1. Copy `config.example.yaml` (or `config.gemini.example.yaml`) to
-   `/etc/omp-remote/config.yaml` and fill every `<placeholder>`. Copy
-   `env.example` to `/etc/omp-remote/remote.env` (mode `600`) and fill the
+1. Copy `config.example.yaml` to `/etc/omp-relay/config.yaml` and fill every `<placeholder>`. Copy
+   `env.example` to `/etc/omp-relay/remote.env` (mode `600`) and fill the
    token values.
 2. Put only the server certificate/key and the **public** client CA bundle
-   under `/etc/omp-remote/tls/` (root-readable; key mode `600`). Never copy
+   under `/etc/omp-relay/tls/` (root-readable; key mode `600`). Never copy
    the CA private key to the server.
 3. Install both units from `systemd/` into `/etc/systemd/system/`, fill
    `<omp-user>`, `<service-home>`, and the binary paths, then
-   `systemctl daemon-reload && systemctl enable --now omp-remote`.
-   The `omp-remote-tools` unit stays disabled unless the tool bridge is
+   `systemctl daemon-reload && systemctl enable --now omp-relay-edge`.
+   The `omp-relay-tools` unit stays disabled unless the tool bridge is
    provisioned (step 6).
 4. Keep the underlying auth-gateway on loopback. If it runs on the same host,
    use `baseUrl: "http://localhost:<gateway-port>/v1"`; if remote, the public
@@ -97,10 +98,10 @@ a second public port and the broker never leaves loopback.
 ```text
 device OMP bridge
   └─ wss://<gateway>/v1/tools/bridge   client certificate + edge tools token
-       └─ omp-remote (edge, 443/mTLS)  authenticates device; opens one loopback WS
+       └─ omp-relay-edge (edge, 443/mTLS)  authenticates device; opens one loopback WS
             └─ ws://127.0.0.1:<broker-port>/v1/tools/bridge
                  Authorization: Bearer <broker bridge token>
-                 └─ omp-remote-tools (loopback only)
+                 └─ omp-relay-tools (loopback only)
                       POST /v1/tools/exec  (exec token, localhost callers only)
 ```
 
@@ -113,8 +114,7 @@ device OMP bridge
   is accepted only for a loopback host). The edge resolves the hostname at
   startup and refuses a name that resolves off loopback.
 - Tokens are separate namespaces: a model bearer token cannot open
-  `/v1/tools/bridge` (401), and a tools token cannot call `/v1/models`,
-  `/v1/chat/completions` or `/v1beta/*` (401). The edge rejects a config that
+  `/v1/tools/bridge` (401), and a tools token cannot call `/v1/pi/*` (401). The edge rejects a config that
   reuses the same `tokenEnv` name for both, and refuses to start if the
   resolved token values collide.
 - Exactly one device bridge may be active; another upgrade gets `409`
@@ -124,14 +124,14 @@ device OMP bridge
 - Only this one route is proxied. `/v1/tools/exec` and `/v1/tools/cancel`
   remain loopback-only broker APIs; the edge never exposes them.
 - Deploy the broker with `tools.example.json` (copy to
-  `/etc/omp-remote/tools.json`, mode 600) and `tools.env.example` (copy to
-  `/etc/omp-remote/tools.env`, mode 600). The bridge value must match
+  `/etc/omp-relay/tools.json`, mode 600) and `tools.env.example` (copy to
+  `/etc/omp-relay/tools.env`, mode 600). The bridge value must match
   `OMP_REMOTE_TOOLS_BRIDGE_TOKEN` in `remote.env`; keep an explicit
   `execTokenEnv` so local callers use a different token. If `execTokenEnv` is
   omitted, the broker falls back to the bridge token (legacy behaviour; an
   explicit exec token is preferred).
 - Run the broker unit only on loopback:
-  `systemctl enable --now omp-remote-tools`. Its `/healthz` reports bridge
+  `systemctl enable --now omp-relay-tools`. Its `/healthz` reports bridge
   liveness without a token; keep it local.
 
 Client device config (external, mode 600):
@@ -256,32 +256,13 @@ Both systemd units apply the same secret-hygiene settings:
 | `UnsetEnvironment=PI_REQ_DEBUG` | disables request debug dumps |
 
 The service logs one JSON metadata line per event and cannot log bodies,
-headers, or tokens (see `src/server/log.ts`). Do not enable request debug and
+headers, or tokens (see `src/relay/log.ts`). Do not enable request debug and
 do not add a reverse proxy that logs bodies.
 
-## Gemini forward
+## Gemini
 
-`config.gemini.example.yaml` is the Gemini variant of this profile:
-
-- `type: forward` + `wire: gemini`: native Gemini passthrough. There is no
-  OpenAI translation, and the Gemini upstream never appears in the OpenAI
-  `/v1/models` catalog or `/v1/chat/completions`.
-- Edge auth: mTLS + the device's bearer token. Native Gemini SDKs may send
-  the same edge token as `x-goog-api-key`; the gateway consumes it and never
-  forwards it. The real Gemini key stays server-side.
-- Credential: `auth.type: inject`, `header: x-goog-api-key`, value read from
-  the server env (`GEMINI_API_KEY`). Clients never see the Gemini key.
-- Route allow-list: `GET /v1beta/models`, `GET /v1beta/models/<model>`,
-  `POST /v1beta/models/<model>:generateContent`,
-  `POST /v1beta/models/<model>:streamGenerateContent`. Query allow-list: only
-  `alt=sse`. Other paths, methods, and queries are refused.
-- Model metadata is `source: static`, keyed by native Gemini id (no prefix);
-  `allowModels` uses the same native ids. No discovery of other providers.
-- Egress defaults to `policy: monitor`; use `enforce` + `failClosed: true`
-  only when the egress address must be pinned.
-- This server does not install agy (antigravity-cli) and creates no session
-  database. Calls are stateless forwards; history is client-side only under
-  `~/.omp`.
+Native Gemini `wire: "gemini"` and `/v1beta` were removed in v7. Gemini
+models come from the auth-gateway catalog as `google/...` (pi-native).
 
 ## fail2ban
 

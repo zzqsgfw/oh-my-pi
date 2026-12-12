@@ -1,3 +1,6 @@
+> **Legacy / dev fixture (v7).** Routes are pi-native only
+> (`/v1/pi/models`, `/v1/pi/stream`); OpenAI `/v1` routes were removed.
+
 # local-loopback profile
 
 Development-only example: `server.listen` is `127.0.0.1:<port>` and
@@ -30,14 +33,14 @@ This profile never uses mTLS; the public mTLS + bearer surface is
 
 ## Fake upstream walkthrough
 
-1. Start a minimal OpenAI-compatible fake (any Bun/Node/Python HTTP server)
-   that answers `GET /v1/models` and `POST /v1/chat/completions` on
+1. Start a minimal pi-native fake (any Bun/Node/Python HTTP server) that
+   answers `GET /v1/pi/models` and `POST /v1/pi/stream` on
    `127.0.0.1:<fake-port>`.
 2. Copy `config.example.yaml`, uncomment the `local-forward` upstream, set the
    fake port, and keep it on loopback.
 3. Point a client at `http://127.0.0.1:<listen-port>/v1` with model
-   `forward/mock-model` (or `local/<engine-model>` for the serve upstream).
-4. Verify `/v1/models`, a streaming chat completion, and that the process only
+   `forward/<wire-model-id>` (or `local/<engine-model>` for the serve upstream).
+4. Verify `/v1/pi/models`, a streaming pi-native turn, and that the process only
    listens on loopback (`ss -lntp`).
 
 No provider credentials are involved; the fake upstream can echo request

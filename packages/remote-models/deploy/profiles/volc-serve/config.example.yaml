@@ -6,7 +6,7 @@
 # tunnel or a private overlay. The public mTLS profile is uk-forward only.
 #
 # Template only: fill every <placeholder> on the server and keep the real file
-# outside git (convention: /etc/omp-remote/config.yaml, mode 600).
+# outside git (convention: /etc/omp-relay/config.yaml, mode 600).
 
 version: 1
 

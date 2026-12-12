@@ -1,10 +1,10 @@
-# Template for the optional reverse tool bridge (tools.enabled: false by default).
-# Install as /etc/systemd/system/omp-remote-tools.service only when provisioned.
-# The broker binds loopback only; in the public profile the omp-remote edge
+# LEGACY v3 manual template. v7 `connect` generates omp-relay-tools.service.
+# Kept for reference only; tools.enabled is false by default.
+# The broker binds loopback only; in the public profile the omp-relay edge
 # terminates 443/mTLS at /v1/tools/bridge and dials this broker with its own
 # bridge token. Devices never connect to the broker directly.
 # Fill in <placeholders>; keep the tools env file mode 600. The same secret
-# hygiene as omp-remote.service applies: job output and argv must never end up
+# hygiene as omp-relay-edge.service applies: job output and argv must never end up
 # in core dumps, swap, journals or world-readable files.
 [Unit]
 Description=OMP remote-models tool broker (reverse tool bridge)
@@ -16,8 +16,8 @@ Type=simple
 User=<omp-user>
 Group=<omp-user>
 Environment=HOME=<service-home>
-EnvironmentFile=/etc/omp-remote/tools.env
-ExecStart=<omp-remote-tools-binary>
+EnvironmentFile=/etc/omp-relay/tools.env
+ExecStart=<omp-relay-binary> tools
 Restart=always
 RestartSec=3
 

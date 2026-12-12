@@ -2,13 +2,14 @@
 #
 # Public HTTPS listener with mutual TLS + per-device bearer tokens in front of
 # a credential-forwarding gateway. Copy this file to the server (convention:
-# /etc/omp-remote/config.yaml, mode 600) and fill every <placeholder>. The
+# /etc/omp-relay/config.yaml, mode 600) and fill every <placeholder>. The
 # filled copy, the certificates and the env file stay outside git.
 #
-# Security stack: standard OpenAI-compatible gateway + mTLS (server and client
-# certificates) + bearer + model/route allow-lists + per-client rate limits.
-# No custom protocol, no hidden routes: only /v1/models and
-# /v1/chat/completions are served.
+# MANUAL REFERENCE (superseded by v7 connect). The supported install path is
+# `/remote-models connect`; it generates this config and the omp-relay units.
+# Protocol face is pi-native only: /v1/pi/models and /v1/pi/stream.
+# OpenAI-compatible /v1/models and /v1/chat/completions are gone.
+# Security stack: mTLS + bearer + model/route allow-lists + rate limits.
 
 version: 1
 
@@ -34,9 +35,9 @@ server:
         tokenEnv: OMP_REMOTE_CLIENT_TOKEN_B
         allowModels:
           - "<model-prefix>/<model-id>"
-  # Route allow-list (fixed by the server, not configurable): only
-  # /v1/models and /v1/chat/completions are routed. Everything else answers
-  # 404 after authentication.
+  # Route allow-list (fixed by the server, not configurable):
+  # only /v1/pi/models and /v1/pi/stream are routed. Everything else
+  # answers 404 after authentication.
   limits:
     maxBodyBytes: 33554432
     maxConcurrentStreams: 8
@@ -46,25 +47,15 @@ server:
 upstreams:
   - id: "<upstream-id>"
     type: forward
-    # Credential-forwarding gateway. If it runs on the same host, point this
-    # at its loopback listener (`http://localhost:<gateway-port>/v1`); never
-    # expose the gateway itself.
-    baseUrl: "https://<gateway-host>:<gateway-port>/v1"
-    # The forward adapter can only call the routes the server exposes; it has
-    # no arbitrary upstream path passthrough.
+    wire: pi-native
+    # Credential-forwarding auth-gateway. It must be loopback on the relay.
+    baseUrl: "http://127.0.0.1:<gateway-port>"
     auth:
       type: bearer
-      tokenEnv: OMP_REMOTE_UPSTREAM_TOKEN
+      tokenEnv: OMP_GATEWAY_TOKEN
     models:
-      source: static
-      # Exposed id = prefix + upstream-native id.
-      prefix: "<model-prefix>/"
-      entries:
-        - id: "<model-id>"
-          name: "<display-name>"
-          input: [text]
-          contextWindow: <context-window>
-          maxTokens: <max-output-tokens>
+      source: discover
+      # pi-native discovery defaults to /v1/pi/models.
     health:
       path: /healthz
       intervalMs: 30000
@@ -90,7 +81,7 @@ tools:
   #
   # Enabling requires every field below. Edge tools tokens are per device and
   # are a different namespace from server.auth.clients: a model token cannot
-  # open this route, and a tools token cannot call /v1/* or /v1beta/*.
+  # open this route, and a tools token cannot call /v1/pi/*.
   enabled: false
   # path: /v1/tools/bridge
   # upstreamUrl: "ws://127.0.0.1:<broker-port>/v1/tools/bridge"
