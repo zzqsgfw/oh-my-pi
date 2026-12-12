@@ -332,6 +332,26 @@ export class RemoteRuntime {
 	readonly #readToken: (filePath: string) => Promise<string>;
 	readonly #watchEnabled: boolean;
 	readonly #debounceMs: number;
+	/**
+	 * One custom-API stream handler shared by every remote. The api id is
+	 * process-global, so per-remote closures would make the last registration
+	 * serve every remote and would keep serving a removed remote after its
+	 * provider is unregistered. Routing by `model.provider` against the live
+	 * state keeps each remote on its own proxy URL/token and makes a removed
+	 * remote unroutable instead of leaving its handler behind.
+	 */
+	readonly #streamSimple: NonNullable<ProviderConfig["streamSimple"]> = (model, context, options) => {
+		const state = this.#stateForProvider(model.provider);
+		if (state?.provider === undefined) {
+			throw new Error(`remote-models: provider "${model.provider}" is not configured`);
+		}
+		const optionKey = typeof options?.apiKey === "string" ? options.apiKey : undefined;
+		const key = this.#resolveModelKey(state.token, optionKey);
+		return streamPiNative(this.#piNativeWireModel(model, state.provider.baseUrl), context, {
+			...options,
+			apiKey: key,
+		});
+	};
 
 	#states = new Map<string, RemoteState>();
 	readonly #bindings = new Set<{ api: RuntimeProviderBinding }>();
@@ -861,11 +881,9 @@ export class RemoteRuntime {
 			apiKey: tokenApiKey(token),
 			api: PI_NATIVE_API,
 			authHeader: true,
-			streamSimple: (model, context, options) => {
-				const optionKey = typeof options?.apiKey === "string" ? options.apiKey : undefined;
-				const key = this.#resolveModelKey(token, optionKey);
-				return streamPiNative(this.#piNativeWireModel(model, baseUrl), context, { ...options, apiKey: key });
-			},
+			// Shared across every remote: the custom API registry is keyed by
+			// the process-global api id, so one dispatcher must serve them all.
+			streamSimple: this.#streamSimple,
 			fetchDynamicModels: async apiKey => {
 				try {
 					const key = this.#resolveModelKey(token, apiKey);
@@ -897,6 +915,13 @@ export class RemoteRuntime {
 		const provider = slash > 0 ? model.id.slice(0, slash) : model.provider;
 		const id = slash > 0 ? model.id.slice(slash + 1) : model.id;
 		return { ...model, provider, id, baseUrl } as Model;
+	}
+
+	#stateForProvider(name: string): RemoteState | undefined {
+		for (const state of this.#states.values()) {
+			if (state.provider?.name === name) return state;
+		}
+		return undefined;
 	}
 
 	#resolveModelKey(token: TokenState, apiKey: string | undefined): string | undefined {

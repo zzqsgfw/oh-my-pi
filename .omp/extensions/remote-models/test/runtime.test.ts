@@ -200,6 +200,80 @@ describe("RemoteRuntime provider registration", () => {
 		expect(streamRequest?.body).toMatchObject({ modelId: "openai-codex/gpt-6" });
 	});
 
+	test("routes every remote through its own base URL and makes a removed remote unroutable", async () => {
+		const home = tempHome();
+		const alphaToken = join(home, "remotes", "alpha.token");
+		const betaToken = join(home, "remotes", "beta.token");
+		writeFileSync(alphaToken, "alpha-token\n", { mode: 0o600 });
+		writeFileSync(betaToken, "beta-token\n", { mode: 0o600 });
+		writeRemote(home, "alpha.json", remote("alpha", { baseUrl: "https://alpha.example", tokenFile: alphaToken }));
+		writeRemote(home, "beta.json", remote("beta", { baseUrl: "https://beta.example", tokenFile: betaToken }));
+
+		const requests: Array<{ url: string; auth: string | null }> = [];
+		const fetchImpl = (async (input: string | URL | Request, init: RequestInit = {}) => {
+			requests.push({ url: String(input), auth: new Headers(init.headers).get("authorization") });
+			return Response.json({ error: { message: "test stop" } }, { status: 401 });
+		}) as unknown as typeof fetch;
+
+		const runtime = makeRuntime(home);
+		await runtime.ensureLoaded();
+		const binding = recordingBinding();
+		runtime.bind(binding.api);
+
+		const alpha = binding.providers.get("alpha")!;
+		const beta = binding.providers.get("beta")!;
+		// One shared custom-API handler: the registry is keyed by the api id, so
+		// per-remote closures would make the last registration serve everybody.
+		expect(alpha.streamSimple).toBe(beta.streamSimple);
+
+		const modelFor = (provider: string) =>
+			({
+				id: "openai-codex/gpt-6",
+				provider,
+				name: "GPT-6",
+				api: "remote-models-pi-native",
+				// Deliberately wrong: the dispatcher must use the provider's own
+				// effective base URL, not the model's.
+				baseUrl: "http://wrong.example",
+				headers: {},
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128_000,
+				maxTokens: 8_192,
+			}) as never;
+		const streamFor = async (provider: string, config = binding.providers.get(provider)): Promise<void> => {
+			const stream = config!.streamSimple!(modelFor(provider), { messages: [] } as never, { fetch: fetchImpl } as never);
+			await stream.result().catch(() => undefined);
+		};
+
+		await streamFor("alpha");
+		await streamFor("beta");
+		expect(requests.map(request => request.url)).toEqual([
+			"https://alpha.example/v1/pi/stream",
+			"https://beta.example/v1/pi/stream",
+		]);
+		expect(requests.map(request => request.auth)).toEqual(["Bearer alpha-token", "Bearer beta-token"]);
+
+		// Removing beta unregisters its provider and leaves no handler that can
+		// still reach the removed remote's URL or token.
+		const removed = await runtime.remove("beta");
+		expect(removed.ok).toBe(true);
+		expect(binding.providers.has("beta")).toBe(false);
+		const before = requests.length;
+		await expect(streamFor("beta", beta)).rejects.toThrow(/provider "beta" is not configured/);
+		expect(requests.length).toBe(before);
+
+		// The remaining remote keeps streaming through its own route.
+		await streamFor("alpha");
+		expect(requests.at(-1)).toEqual({ url: "https://alpha.example/v1/pi/stream", auth: "Bearer alpha-token" });
+
+		// The last removal leaves no routable provider either.
+		const cleared = await runtime.remove("alpha");
+		expect(cleared.ok).toBe(true);
+		await expect(streamFor("alpha", alpha)).rejects.toThrow(/provider "alpha" is not configured/);
+		expect(requests.length).toBe(before + 1);
+	});
+
 });
 
 describe("RemoteRuntime apply diff", () => {
