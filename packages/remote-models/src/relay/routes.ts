@@ -216,10 +216,13 @@ export function createRequestHandler(
 			.map(entry => {
 				const raw = entry.model.piNative;
 				if (raw !== undefined) return { ...raw, id: entry.model.id };
+				// No separate provider field here: pi-native clients prepend
+				// provider/ to ids that do not already carry it, which would make
+				// the returned id differ from the id this edge routes. Keep the
+				// fallback id raw and provider-less.
 				const fallback: Record<string, unknown> = {
 					id: entry.model.id,
 					name: entry.model.name,
-					provider: entry.model.ownedBy,
 					input: entry.model.input,
 				};
 				if (entry.model.contextWindow !== undefined) fallback.contextWindow = entry.model.contextWindow;

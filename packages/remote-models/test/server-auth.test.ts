@@ -223,10 +223,11 @@ describe("server auth", () => {
 		expect(response.status).toBe(200);
 		const body = (await response.json()) as any;
 		expect(body.models).toHaveLength(1);
-		expect(body.models[0]).toMatchObject({
+		// The fallback id is deliberately not provider-prefixed: prepending the
+		// upstream provider would produce an id the edge does not route.
+		expect(body.models[0]).toEqual({
 			id: "alpha",
 			name: "alpha",
-			provider: "uk",
 			input: ["text"],
 		});
 

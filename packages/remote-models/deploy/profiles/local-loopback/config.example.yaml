@@ -43,7 +43,8 @@ upstreams:
   #     type: none
   #   models:
   #     source: discover
-  #     prefix: "forward/"
+  #   egress:
+  #     policy: off
 
 tools:
   enabled: false

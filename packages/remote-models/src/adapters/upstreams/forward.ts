@@ -166,7 +166,13 @@ function parsePiNativeDiscoveredModels(payload: unknown, upstream: UpstreamConfi
 			if (Object.keys(parsed).length > 0) spec.cost = parsed;
 		}
 		const exposed = toExposedModel(upstream, spec, prefix);
-		exposed.piNative = { ...item, id: exposed.id };
+		// A prefixed exposed id already carries the routing namespace. Keeping
+		// the gateway's provider field would make the pi-native client prepend
+		// it again (`prov/forward/prov/id`) and the edge would reject the id it
+		// just advertised. Without a prefix the qualified id is unchanged.
+		const piNative: Record<string, unknown> = { ...item, id: exposed.id };
+		if (prefix.length > 0) delete piNative.provider;
+		exposed.piNative = piNative as ExposedModel["piNative"];
 		models.push(exposed);
 	}
 	return models;
