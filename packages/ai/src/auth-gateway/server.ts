@@ -71,6 +71,7 @@ import {
 	resolveClientIdentity,
 	withCors,
 } from "./http";
+import { loggedErrorMessage } from "./logging";
 import { handleEmbeddings } from "./routes/embeddings";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
 import { handleRerank } from "./routes/rerank";
@@ -404,7 +405,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 				logger.warn("auth-gateway non-streaming failed", {
 					format: wire.label,
 					reason: message.stopReason,
-					error: errorMessage,
+					error: loggedErrorMessage(errorMessage),
 					peer,
 				});
 				if (message.stopReason === "aborted") {
@@ -421,7 +422,11 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 		} catch (error) {
 			if (controller.signal.aborted) return aborted();
 			const classified = classifyGatewayError(error);
-			logger.warn("auth-gateway non-streaming aborted", { format: wire.label, error: classified.message, peer });
+			logger.warn("auth-gateway non-streaming aborted", {
+				format: wire.label,
+				error: loggedErrorMessage(classified.message),
+				peer,
+			});
 			return wire.errorResponse(classified.status, classified.type, classified.message);
 		} finally {
 			// Every non-streaming outcome — answered, upstream error, thrown,
@@ -447,7 +452,11 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 			events = streamSimple(model, context, streamOpts);
 		} catch (error) {
 			const classified = classifyGatewayError(error);
-			logger.warn("auth-gateway streamSimple threw", { format: wire.label, error: classified.message, peer });
+			logger.warn("auth-gateway streamSimple threw", {
+				format: wire.label,
+				error: loggedErrorMessage(classified.message),
+				peer,
+			});
 			return wire.errorResponse(classified.status, classified.type, classified.message);
 		}
 		if (controller.signal.aborted) return aborted();

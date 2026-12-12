@@ -9,6 +9,7 @@ import type { Api, Model } from "../../types";
 import { deterministicUuid } from "../../utils/deterministic-id";
 import { type AuthGatewayRouteOptions, gatewayRequestLogFields, resolveGatewayApiKey } from "../dispatch";
 import { codedErrorResponse } from "../http";
+import { loggedErrorMessage } from "../logging";
 
 /** 499 answer for a request whose client went away. */
 export function abortedResponse(): Response {
@@ -68,6 +69,6 @@ export function gatewayFailureResponse(
 ): Response {
 	if (signal.aborted) return abortedResponse();
 	const classified = classifyGatewayError(error);
-	logger.warn(`auth-gateway ${failure} failed`, { format, error: classified.message, peer });
+	logger.warn(`auth-gateway ${failure} failed`, { format, error: loggedErrorMessage(classified.message), peer });
 	return codedErrorResponse(classified.status, classified.type, classified.message);
 }

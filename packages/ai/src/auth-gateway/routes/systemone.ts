@@ -32,6 +32,7 @@ import {
 	noStoreErrorResponse,
 	resolveClientIdentity,
 } from "../http";
+import { loggedErrorMessage } from "../logging";
 
 export async function handleSystemOne(
 	bootOpts: AuthGatewayRouteOptions,
@@ -118,7 +119,11 @@ export async function handleSystemOne(
 			error instanceof AIError.ValidationError
 				? { status: 422, type: "invalid_request_error", message }
 				: classifyGatewayError(error);
-		logger.warn("auth-gateway judgment failed", { format: "systemone", error: classified.message, peer });
+		logger.warn("auth-gateway judgment failed", {
+			format: "systemone",
+			error: loggedErrorMessage(classified.message),
+			peer,
+		});
 		return noStoreErrorResponse(classified.status, classified.type, classified.message);
 	}
 }

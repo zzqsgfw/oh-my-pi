@@ -29,6 +29,7 @@ import {
 } from "../types";
 import type { ClientUsageIdentity } from "../usage";
 import type { AuthGatewayClientScope } from "./clients";
+import { loggedErrorMessage } from "./logging";
 import type { AuthGatewayServerOptions } from "./types";
 
 /** What a route knows about a request beyond the model id it names. */
@@ -162,7 +163,7 @@ export async function resolveGatewayProviderKey(
 		);
 	} catch (error) {
 		const classified = classifyGatewayError(error);
-		logger.warn("auth-gateway getApiKey threw", { provider, peer, error: classified.message });
+		logger.warn("auth-gateway getApiKey threw", { provider, peer, error: loggedErrorMessage(classified.message) });
 		return classified;
 	}
 	if (apiKey) return apiKey;
@@ -209,7 +210,7 @@ async function refreshGatewayApiKeyAfterAuthError(
 		modelId: model.id,
 		switched: rotation.switched,
 		afterSiblingWait: rotation.afterSiblingWait,
-		error: error instanceof Error ? error.message : String(error),
+		error: loggedErrorMessage(error),
 	});
 	return resolveAfterRotation(rotation, error, () =>
 		storage.keys.getWithCredential(provider, sessionId, modelKeyOptions(model, signal, serviceTier)),
