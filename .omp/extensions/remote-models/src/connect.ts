@@ -33,7 +33,9 @@
  * hosts, fake credentials and a fake fetch; no relay is contacted.
  */
 import { createHash, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
+import { createRequire } from "node:module";
 import { createConnection, isIP } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -108,9 +110,43 @@ export const DEFAULT_PORTS = { gateway: 8787, broker: 8788, tools: 8789 } as con
 /** How far past the preferred port connect searches for a free one. */
 const PORT_SEARCH_SPAN = 1000;
 
-/** Native addon directory version and filename understood by the compiled binaries. */
-export const ADDON_VERSION = "19.4.3";
+/**
+ * Native addon release understood by the compiled binaries: the
+ * `@oh-my-pi/pi-natives` version bundled into `omp-auth`/`omp-relay`. The
+ * loader reads `~/.omp/natives/<package version>/`, so derive the directory
+ * from the installed package instead of keeping a second copy in this file.
+ */
+export const ADDON_VERSION: string = readPiNativesVersion();
 export const ADDON_FILENAME = "pi_natives.linux-x64.node";
+
+function readPiNativesVersion(): string {
+	const requireFromHere = createRequire(import.meta.url);
+	const candidates: string[] = [];
+	try {
+		candidates.push(requireFromHere.resolve("@oh-my-pi/pi-natives/package.json"));
+	} catch {
+		// Node's exports map hides package.json; derive it from the main entry.
+	}
+	try {
+		const entry = requireFromHere.resolve("@oh-my-pi/pi-natives");
+		candidates.push(path.resolve(path.dirname(entry), "..", "package.json"));
+	} catch {
+		// Installed outside a workspace tree; the repo-relative copy below is the fallback.
+	}
+	candidates.push(path.resolve(import.meta.dir, "../../../../packages/natives/package.json"));
+	for (const candidate of candidates) {
+		try {
+			const pkg = JSON.parse(readFileSync(candidate, "utf8")) as { name?: unknown; version?: unknown };
+			if (pkg.name !== "@oh-my-pi/pi-natives") continue;
+			if (typeof pkg.version === "string" && pkg.version.trim() !== "") return pkg.version;
+		} catch {
+			// Try the next candidate.
+		}
+	}
+	throw new Error(
+		"cannot determine the @oh-my-pi/pi-natives version; install the workspace dependencies before using connect",
+	);
+}
 /** Installed addon path under the service HOME. */
 export function remoteAddonPath(home: string = SERVICE_HOME): string {
 	return path.posix.join(home, ".omp", "natives", ADDON_VERSION, ADDON_FILENAME);
@@ -380,7 +416,7 @@ export interface ConnectOptions {
 	distRelay?: string;
 	/** Local compiled auth binary; defaults to packages/remote-models/dist/omp-auth. */
 	distAuth?: string;
-	/** Local `pi_natives` addon; defaults to ~/.omp/natives/19.4.3/** then packages/natives/native. */
+	/** Local `pi_natives` addon; defaults to ~/.omp/natives/<pi-natives version>/** then packages/natives/native. */
 	addonBinary?: string;
 	sshPath?: string;
 	rsyncPath?: string;
@@ -713,8 +749,8 @@ async function findFilesNamed(dir: string, name: string): Promise<string[]> {
 
 /**
  * Locate the native addon the compiled `omp-auth` needs:
- *   1. ~/.omp/natives/19.4.3/pi_natives.linux-x64.node,
- *   2. any nested copy under ~/.omp/natives/19.4.3/**,
+ *   1. ~/.omp/natives/<pi-natives version>/pi_natives.linux-x64.node,
+ *   2. any nested copy under ~/.omp/natives/<pi-natives version>/**,
  *   3. packages/natives/native/pi_natives.linux-x64.node.
  */
 async function findLocalAddon(env: Record<string, string | undefined>): Promise<string> {

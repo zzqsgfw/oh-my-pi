@@ -47,7 +47,7 @@ bun run build:auth      # -> dist/omp-auth（闭包审计 warning；--strict 可
 ```
 
 `omp-auth` 需要 `pi_natives` addon；运行时放在服务 HOME 的
-`~/.omp/natives/19.4.3/`，由 connect 安装。
+`~/.omp/natives/<pi-natives 版本>/`（19.5.x 起由 `@oh-my-pi/pi-natives` 包版本决定），由 connect 安装。
 
 ## 部署
 

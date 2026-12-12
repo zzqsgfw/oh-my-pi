@@ -4,6 +4,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
+	ADDON_FILENAME,
+	ADDON_VERSION,
 	DEFAULT_EGRESS_PROBE_URLS,
 	allocatePorts,
 	buildGeneratedServerConfig,
@@ -765,9 +767,11 @@ describe("connectRemote install", () => {
 		// Uploads: exactly the two binaries + addon; no template tree.
 		const rsyncCalls = harness.calls.filter(call => call.command === "rsync");
 		expect(rsyncCalls).toHaveLength(3);
-		expect(rsyncCalls[0]!.args).toContain(fixture.distRelay);
-		expect(rsyncCalls[1]!.args).toContain(fixture.distAuth);
-		expect(rsyncCalls[2]!.args).toContain(fixture.addon);
+		// The pool runs three rsyncs concurrently, so completion (and call) order
+		// is not guaranteed; compare the uploaded source set, not positions.
+		const expectedSources = [fixture.distRelay, fixture.distAuth, fixture.addon];
+		const uploadedSources = rsyncCalls.map(call => expectedSources.find(source => call.args.includes(source)));
+		expect(uploadedSources.sort()).toEqual([...expectedSources].sort());
 		for (const call of rsyncCalls) {
 			expect(call.args).toContain("-a");
 			expect(call.args).toContain("-z");
@@ -796,7 +800,7 @@ describe("connectRemote install", () => {
 		});
 		expect(progressResult.ok).toBe(true);
 		expect(transfers.length).toBeGreaterThan(0);
-		expect(transfers[0]).toMatchObject({ stage: "upload", label: "omp-relay" });
+		expect(transfers.some(progress => progress.stage === "upload" && progress.label === "omp-relay")).toBe(true);
 		expect(transfers.some(progress => progress.transferred > 0 && progress.total > 0)).toBe(true);
 
 		// Units: exact v7 ExecStart/User/Group/StateDirectory/env file.
@@ -847,7 +851,7 @@ describe("connectRemote install", () => {
 		expect(scripts).toContain(
 			"install -D -m 0644 -o deploy -g deploy",
 		);
-		expect(scripts).toContain("/var/lib/omp-relay/.omp/natives/19.4.3/pi_natives.linux-x64.node");
+		expect(scripts).toContain(`/var/lib/omp-relay/.omp/natives/${ADDON_VERSION}/${ADDON_FILENAME}`);
 		expect(scripts).toContain("/var/lib/omp-relay/.omp/auth-broker.token");
 		expect(scripts).toContain("install -D -m 0755");
 		expect(scripts).toContain("systemctl daemon-reload");
@@ -987,7 +991,7 @@ describe("connectRemote install", () => {
 			installedHashes: {
 				"/usr/local/bin/omp-relay": relayHash,
 				"/usr/local/bin/omp-auth": authHash,
-				"/var/lib/omp-relay/.omp/natives/19.4.3/pi_natives.linux-x64.node": addonHash,
+				[`/var/lib/omp-relay/.omp/natives/${ADDON_VERSION}/${ADDON_FILENAME}`]: addonHash,
 			},
 		});
 		const result = await connectRemote(harness.options);

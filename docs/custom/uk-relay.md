@@ -603,7 +603,7 @@ argv 透传规则：
    `--strict` 保留给未来 lite 化/CI 强制。
 4. `packages/remote-models/package.json` 不增加对 `@oh-my-pi/pi-coding-agent` 的依赖；入口 `src/auth/index.ts` 只做 argv 解析与调用。
 5. 原生 addon：`omp-auth` 当前需要 `pi_natives`；部署时放在服务 HOME 的
-   `~/.omp/natives/19.4.3/`，connect 负责安装；后续若要单文件自包含，再嵌入 addon。
+   `~/.omp/natives/<pi-natives 版本>/`（跟随 `@oh-my-pi/pi-natives` 包版本），connect 负责安装；后续若要单文件自包含，再嵌入 addon。
 
 action 级拆分/DI 化（`runBrokerServe` 等）已推迟：它需要修改 coding-agent upstream，
 与“贴近上游、能不动就不动”的约束冲突。当前接受包含 agent config 子图的 142MB 二进制；

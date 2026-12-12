@@ -168,9 +168,9 @@ prints token values, certificate contents or bridge token paths.
   `--bridge off`) and `omp-relay`.
 - Connect only uploads precompiled artifacts: `packages/remote-models/dist/omp-relay`,
   `dist/omp-auth` and the `pi_natives` addon. There is no remote build. The
-  addon comes from `~/.omp/natives/19.4.3/**/pi_natives.linux-x64.node`, then
+  addon comes from `~/.omp/natives/<pi-natives version>/**/pi_natives.linux-x64.node`, then
   `packages/natives/native/`, and is installed under the service HOME at
-  `/var/lib/omp-relay/.omp/natives/19.4.3/`.
+  `/var/lib/omp-relay/.omp/natives/<pi-natives version>/`.
 - Every unit sets `User=`/`Group=` (SSH login user by default, reused from the
   manifest on upgrade), `Environment=HOME=/var/lib/omp-relay`,
   `StateDirectory=omp-relay` and `StateDirectoryMode=0700`, plus its
