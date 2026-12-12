@@ -36,6 +36,7 @@ import {
 	type UpstreamEgressConfig,
 	type UpstreamLifecycleType,
 	type UpstreamType,
+	type UpstreamWire,
 } from "./types";
 
 export const RESERVED_V1_MESSAGE = "reserved but not implemented in v1";
@@ -66,7 +67,7 @@ const CLIENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 /** Default WebSocket route for the optional tool bridge. */
 export const DEFAULT_TOOLS_PATH = "/v1/tools/bridge";
 /** Routes owned by the model API; the tools path may not shadow them. */
-const RESERVED_TOOLS_PATHS: readonly string[] = ["/healthz", "/v1/models", "/v1/chat/completions"];
+const RESERVED_TOOLS_PATHS: readonly string[] = ["/healthz", "/v1/pi/models", "/v1/pi/stream"];
 const MODEL_PREFIX_RE = /^[A-Za-z0-9._/-]*$/;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
@@ -585,12 +586,17 @@ function parseUpstream(raw: unknown, index: number): UpstreamConfig {
 	if (!(UPSTREAM_TYPES as readonly string[]).includes(type)) {
 		fail(`${path}.type`, 'must be "serve" or "forward"');
 	}
-	const wire = optionalString(record, "wire", path) ?? "openai";
-	if (wire !== "openai" && wire !== "gemini" && wire !== "pi-native") {
-		fail(`${path}.wire`, 'must be "openai", "gemini", or "pi-native"');
-	}
-	if ((wire === "gemini" || wire === "pi-native") && type !== "forward") {
-		fail(`${path}.wire`, 'gemini and pi-native are only allowed when type is "forward"');
+	// `forward` only speaks the pi-native protocol; OpenAI-compatible HTTP is
+	// served by the `serve` type (kept as design space for vLLM-style engines).
+	const wireRaw = optionalString(record, "wire", path);
+	let wire: UpstreamWire;
+	if (type === "forward") {
+		if (wireRaw !== "pi-native") fail(`${path}.wire`, 'must be "pi-native" when type is "forward"');
+		wire = "pi-native";
+	} else {
+		const serveWire = wireRaw ?? "openai";
+		if (serveWire !== "openai") fail(`${path}.wire`, 'must be "openai" when type is "serve"');
+		wire = "openai";
 	}
 	const baseUrl = requireString(record, "baseUrl", path);
 	assertHttpUrl(baseUrl, `${path}.baseUrl`, false);
@@ -598,7 +604,7 @@ function parseUpstream(raw: unknown, index: number): UpstreamConfig {
 	const auth = parseUpstreamAuth(record.auth, `${path}.auth`);
 	// A bearer/inject credential must never cross a cleartext non-loopback
 	// hop. Loopback http stays valid for tunnels and local engines; the same
-	// rule applies to the `wire: gemini` passthrough (any wire, any type).
+	// rule applies to every upstream type.
 	const parsedBaseUrl = new URL(baseUrl);
 	if (
 		(auth.type === "bearer" || auth.type === "inject") &&
@@ -614,11 +620,7 @@ function parseUpstream(raw: unknown, index: number): UpstreamConfig {
 		wire,
 		baseUrl,
 		auth,
-		models: parseModels(
-			record.models,
-			path,
-			wire === "gemini" ? "/v1beta/models" : wire === "pi-native" ? "/v1/pi/models" : DEFAULT_DISCOVERY_PATH,
-		),
+		models: parseModels(record.models, path, wire === "pi-native" ? "/v1/pi/models" : DEFAULT_DISCOVERY_PATH),
 		egress: parseEgress(record.egress, path, type as UpstreamType),
 		lifecycle: parseLifecycle(record.lifecycle, path),
 		ingress: parseIngress(record.ingress, path),
@@ -634,9 +636,6 @@ function parseUpstreams(raw: unknown): UpstreamConfig[] {
 	for (const upstream of upstreams) {
 		if (seen.has(upstream.id)) fail("upstreams", `duplicate upstream id "${upstream.id}"`);
 		seen.add(upstream.id);
-	}
-	if (upstreams.filter(upstream => upstream.wire === "gemini").length > 1) {
-		fail("upstreams", 'at most one upstream may use wire "gemini"');
 	}
 	if (upstreams.filter(upstream => upstream.wire === "pi-native").length > 1) {
 		fail("upstreams", 'at most one upstream may use wire "pi-native"');
@@ -699,7 +698,7 @@ function parseTools(raw: unknown): ToolsConfig {
 		if (/[?#\s\\]/.test(requestPath)) {
 			fail(`${path}.path`, "must not contain whitespace, a backslash, a query, or a fragment");
 		}
-		if (RESERVED_TOOLS_PATHS.includes(requestPath) || requestPath.startsWith("/v1beta/")) {
+		if (RESERVED_TOOLS_PATHS.includes(requestPath)) {
 			fail(`${path}.path`, "must not shadow a model API route");
 		}
 		tools.path = requestPath;

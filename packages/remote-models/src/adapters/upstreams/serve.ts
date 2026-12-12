@@ -40,8 +40,8 @@
  * and durations. Bodies, headers and credential values are never logged.
  */
 
-import { createEgressGate } from "../egress";
-import { DEFAULT_DISCOVERY_PATH, joinUpstreamUrl, staticExposedModels, toExposedModel } from "../shared/models";
+import { createEgressGate } from "../../egress";
+import { DEFAULT_DISCOVERY_PATH, joinUpstreamUrl, staticExposedModels, toExposedModel } from "../../shared/models";
 import type {
 	EgressCheck,
 	EgressGate,
@@ -54,7 +54,7 @@ import type {
 	UpstreamEgressConfig,
 	UpstreamState,
 	UpstreamStatus,
-} from "../shared/types";
+} from "../../shared/types";
 
 /** The single route this adapter proxies. */
 export const SERVED_ROUTE = "/v1/chat/completions";

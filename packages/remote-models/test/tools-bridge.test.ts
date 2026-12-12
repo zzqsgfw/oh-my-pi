@@ -13,9 +13,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createRemoteServer } from "../src/server/index";
-import type { LogEntry, LogSink } from "../src/server/log";
-import { MAX_UPSTREAM_BUFFER_BYTES } from "../src/server/tools-bridge";
+import { createRemoteServer } from "../src/relay/index";
+import type { LogEntry, LogSink } from "../src/relay/log";
+import { MAX_UPSTREAM_BUFFER_BYTES } from "../src/relay/tools-bridge";
 import type { ServerConfig, ToolsConfig } from "../src/shared/types";
 
 const MODEL_TOKEN_ENV = "OMP_TEST_BRIDGE_MODEL_TOKEN";
@@ -423,7 +423,7 @@ describe("tools bridge route", () => {
 		const upstream = await startFakeUpstream();
 		const edge = await startEdge(true, upstream.url);
 		try {
-			const models = await tlsFetch(edge, "/v1/models", { token: TOOL_TOKEN });
+			const models = await tlsFetch(edge, "/v1/pi/models", { token: TOOL_TOKEN });
 			expect(models.status).toBe(401);
 			const health = await tlsFetch(edge, "/healthz");
 			expect(health.status).toBe(200);

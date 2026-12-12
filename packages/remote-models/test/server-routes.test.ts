@@ -8,23 +8,24 @@ import type {
 	UpstreamAdapter,
 	UpstreamStatus,
 } from "../src/shared/types";
-import { createRemoteServer } from "../src/server/index";
-import type { LogEntry, LogSink } from "../src/server/log";
+import { createRemoteServer } from "../src/relay/index";
+import type { LogEntry, LogSink } from "../src/relay/log";
 
 const TOKEN_ENV = "OMP_TEST_ROUTES_TOKEN";
 const TOKEN = "routes-token-987654321";
 const AUTH_HEADERS = { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" };
 
-function exposedModel(id: string, upstream = "uk", extra: Partial<ExposedModel> = {}): ExposedModel {
+function exposedModel(id: string, upstream = "gateway", extra: Partial<ExposedModel> = {}): ExposedModel {
 	return {
 		id,
 		upstreamId: id,
 		upstream,
-		upstreamType: "serve",
+		upstreamType: "forward",
 		name: id,
 		input: ["text"],
 		ownedBy: upstream,
 		created: 0,
+		piNative: { id, provider: upstream, name: id, input: ["text"] },
 		...extra,
 	};
 }
@@ -33,7 +34,7 @@ type Handler = (req: Request, ctx: RequestContext) => Promise<Response> | Respon
 
 class FakeAdapter implements UpstreamAdapter {
 	readonly id: string;
-	readonly type = "serve" as const;
+	readonly type = "forward" as const;
 	state: UpstreamStatus["state"] = "ready";
 	models: ExposedModel[];
 	handler: Handler;
@@ -102,9 +103,9 @@ function makeConfig(port: number, options: TestServerOptions): ServerConfig {
 		},
 		upstreams: options.adapters.map(adapter => ({
 			id: adapter.id,
-			type: "serve" as const,
-			wire: "openai" as const,
-			baseUrl: "https://upstream.example.test/v1",
+			type: "forward" as const,
+			wire: "pi-native" as const,
+			baseUrl: "http://upstream.example.test",
 			auth: { type: "none" as const },
 			models: {
 				source: "static" as const,
@@ -175,8 +176,8 @@ async function waitFor(condition: () => boolean, label: string, ms = 2_000): Pro
 	}
 }
 
-function chatRequest(server: StartedTestServer, body: unknown, signal?: AbortSignal): Promise<Response> {
-	return fetch(`${server.baseUrl}/v1/chat/completions`, {
+function piStreamRequest(server: StartedTestServer, body: unknown, signal?: AbortSignal): Promise<Response> {
+	return fetch(`${server.baseUrl}/v1/pi/stream`, {
 		method: "POST",
 		headers: AUTH_HEADERS,
 		body: JSON.stringify(body),
@@ -184,62 +185,64 @@ function chatRequest(server: StartedTestServer, body: unknown, signal?: AbortSig
 	});
 }
 
-describe("/v1/models aggregation", () => {
-	test("lists models from ready upstreams only, with omp metadata", async () => {
-		const uk = new FakeAdapter("uk", [
-			exposedModel("alpha", "uk", { contextWindow: 128_000, maxTokens: 8_192 }),
-			exposedModel("beta", "uk"),
+describe("/v1/pi/models catalog", () => {
+	test("lists pi-native models from ready upstreams only", async () => {
+		const gateway = new FakeAdapter("gateway", [
+			exposedModel("alpha", "gateway", {
+				contextWindow: 128_000,
+				piNative: { id: "alpha", provider: "gateway", name: "Alpha", thinking: { efforts: ["low"] } },
+			}),
+			exposedModel("beta", "gateway"),
 		]);
 		const vllm = new FakeAdapter("vllm", [exposedModel("gamma", "vllm")]);
 		vllm.state = "degraded";
-		const server = await startServer({ adapters: [uk, vllm] });
+		const server = await startServer({ adapters: [gateway, vllm] });
 
-		const response = await fetch(`${server.baseUrl}/v1/models`, { headers: AUTH_HEADERS });
+		const response = await fetch(`${server.baseUrl}/v1/pi/models`, { headers: AUTH_HEADERS });
 		expect(response.status).toBe(200);
 		const body = (await response.json()) as any;
-		expect(body.object).toBe("list");
-		expect(body.data.map((entry: { id: string }) => entry.id)).toEqual(["alpha", "beta"]);
-		expect(body.data[0]).toMatchObject({
-			object: "model",
-			owned_by: "uk",
-			omp: { contextWindow: 128_000, maxTokens: 8_192, upstream: "uk", upstreamType: "serve" },
+		expect(body.models.map((entry: { id: string }) => entry.id)).toEqual(["alpha", "beta"]);
+		expect(body.models[0]).toMatchObject({
+			id: "alpha",
+			provider: "gateway",
+			thinking: { efforts: ["low"] },
 		});
 
 		const health = (await (await fetch(`${server.baseUrl}/healthz`)).json()) as any;
 		expect(health.upstreams).toEqual([
-			{ id: "uk", type: "serve", ready: true, models: 2 },
-			{ id: "vllm", type: "serve", ready: false, reason: "degraded", models: 1 },
+			{ id: "gateway", type: "forward", ready: true, models: 2 },
+			{ id: "vllm", type: "forward", ready: false, reason: "degraded", models: 1 },
 		]);
 	});
 
-	test("filters the catalog and rejects chat for models outside the client allow-list", async () => {
-		const uk = new FakeAdapter("uk", [exposedModel("alpha"), exposedModel("beta")]);
+	test("filters the catalog and rejects streaming for models outside the allow-list", async () => {
+		const gateway = new FakeAdapter("gateway", [exposedModel("alpha"), exposedModel("beta")]);
 		const server = await startServer({
-			adapters: [uk],
+			adapters: [gateway],
 			auth: { mode: "bearer", clients: [{ id: "laptop", tokenEnv: TOKEN_ENV, allowModels: ["alpha"] }] },
 		});
 
-		const list = (await (await fetch(`${server.baseUrl}/v1/models`, { headers: AUTH_HEADERS })).json()) as any;
-		expect(list.data.map((entry: { id: string }) => entry.id)).toEqual(["alpha"]);
+		const list = (await (await fetch(`${server.baseUrl}/v1/pi/models`, { headers: AUTH_HEADERS })).json()) as any;
+		expect(list.models.map((entry: { id: string }) => entry.id)).toEqual(["alpha"]);
 
-		const response = await chatRequest(server, { model: "beta" });
+		const response = await piStreamRequest(server, { modelId: "beta", context: { messages: [] } });
 		expect(response.status).toBe(403);
 	});
 });
 
-describe("/v1/chat/completions routing", () => {
+describe("/v1/pi/stream routing", () => {
 	test("streams SSE chunks as they arrive and strips hop-by-hop headers", async () => {
 		const encoder = new TextEncoder();
 		let openSecond!: () => void;
 		const secondGate = new Promise<void>(resolve => {
 			openSecond = resolve;
 		});
-		const uk = new FakeAdapter("uk", [exposedModel("alpha")], () => {
+		const gateway = new FakeAdapter("gateway", [exposedModel("alpha")], () => {
 			const stream = new ReadableStream<Uint8Array>({
 				async start(controller) {
-					controller.enqueue(encoder.encode("data: first\n\n"));
+					controller.enqueue(encoder.encode("event: delta\ndata: first\n\n"));
 					await secondGate;
-					controller.enqueue(encoder.encode("data: second\n\n"));
+					controller.enqueue(encoder.encode("event: delta\ndata: second\n\n"));
 					controller.close();
 				},
 			});
@@ -252,9 +255,9 @@ describe("/v1/chat/completions routing", () => {
 				},
 			});
 		});
-		const server = await startServer({ adapters: [uk] });
+		const server = await startServer({ adapters: [gateway] });
 
-		const response = await chatRequest(server, { model: "alpha", stream: true });
+		const response = await piStreamRequest(server, { modelId: "alpha", stream: true });
 		expect(response.status).toBe(200);
 		expect(response.headers.get("content-type")).toBe("text/event-stream");
 		expect(response.headers.get("connection")).toBeNull();
@@ -263,9 +266,8 @@ describe("/v1/chat/completions routing", () => {
 
 		const reader = response.body!.getReader();
 		const decoder = new TextDecoder();
-		// Resolving before secondGate is released proves the proxy does not buffer.
 		const first = await withTimeout(reader.read(), 2_000, "first SSE chunk");
-		expect(decoder.decode(first.value)).toBe("data: first\n\n");
+		expect(decoder.decode(first.value)).toBe("event: delta\ndata: first\n\n");
 		openSecond();
 		let remainder = "";
 		for (;;) {
@@ -273,39 +275,38 @@ describe("/v1/chat/completions routing", () => {
 			if (done) break;
 			remainder += decoder.decode(value, { stream: true });
 		}
-		expect(remainder).toBe("data: second\n\n");
+		expect(remainder).toBe("event: delta\ndata: second\n\n");
 	});
 
 	test("routes by exact exposed model and keeps client credentials away from adapters", async () => {
 		let seenAuthorization: string | null | undefined;
 		let seenModelId: string | undefined;
 		let seenClientId: string | undefined;
-		let seenBodyModel: unknown;
-		const uk = new FakeAdapter(
-			"uk",
-			[exposedModel("alpha", "uk", { upstreamId: "upstream-alpha" })],
+		let seenBody: any;
+		const gateway = new FakeAdapter(
+			"gateway",
+			[exposedModel("alpha", "gateway", { upstreamId: "upstream-alpha" })],
 			async (req, ctx) => {
 				seenAuthorization = req.headers.get("authorization");
 				seenModelId = ctx.model.id;
 				seenClientId = ctx.clientId;
-				seenBodyModel = ((await req.json()) as any).model;
-				return Response.json({ id: "chatcmpl-1", choices: [] });
+				seenBody = await req.json();
+				return Response.json({ ok: true });
 			},
 		);
-		const server = await startServer({ adapters: [uk] });
+		const server = await startServer({ adapters: [gateway] });
 
-		const response = await chatRequest(server, { model: "alpha", messages: [] });
+		const response = await piStreamRequest(server, { modelId: "alpha", context: { messages: [] } });
 		expect(response.status).toBe(200);
-		expect(((await response.json()) as any).id).toBe("chatcmpl-1");
 		expect(seenAuthorization).toBeNull();
 		expect(seenModelId).toBe("alpha");
 		expect(seenClientId).toBe("laptop");
-		expect(seenBodyModel).toBe("alpha");
+		expect(seenBody.modelId).toBe("alpha");
 	});
 
 	test("strips client API-key credential headers before the adapter", async () => {
 		let seen: Record<string, string | null> = {};
-		const uk = new FakeAdapter("uk", [exposedModel("alpha")], req => {
+		const gateway = new FakeAdapter("gateway", [exposedModel("alpha")], req => {
 			seen = {
 				authorization: req.headers.get("authorization"),
 				goog: req.headers.get("x-goog-api-key"),
@@ -315,9 +316,9 @@ describe("/v1/chat/completions routing", () => {
 			};
 			return Response.json({ ok: true });
 		});
-		const server = await startServer({ adapters: [uk] });
+		const server = await startServer({ adapters: [gateway] });
 
-		const response = await fetch(`${server.baseUrl}/v1/chat/completions`, {
+		const response = await fetch(`${server.baseUrl}/v1/pi/stream`, {
 			method: "POST",
 			headers: {
 				...AUTH_HEADERS,
@@ -326,7 +327,7 @@ describe("/v1/chat/completions routing", () => {
 				"api-key": "client-generic-key",
 				"anthropic-api-key": "client-anthropic-key",
 			},
-			body: JSON.stringify({ model: "alpha", messages: [] }),
+			body: JSON.stringify({ modelId: "alpha", context: { messages: [] } }),
 		});
 		expect(response.status).toBe(200);
 		expect(seen).toEqual({
@@ -339,32 +340,32 @@ describe("/v1/chat/completions routing", () => {
 	});
 
 	test("returns 404 for an unknown model", async () => {
-		const uk = new FakeAdapter("uk", [exposedModel("alpha")]);
-		const server = await startServer({ adapters: [uk] });
+		const gateway = new FakeAdapter("gateway", [exposedModel("alpha")]);
+		const server = await startServer({ adapters: [gateway] });
 
-		const response = await chatRequest(server, { model: "nope" });
+		const response = await piStreamRequest(server, { modelId: "nope", context: { messages: [] } });
 		expect(response.status).toBe(404);
-		const log = server.logs.find(entry => entry.event === "chat.completions" && entry.status === 404);
+		const log = server.logs.find(entry => entry.event === "pi.stream" && entry.status === 404);
 		expect(log?.reason).toBe("unknown_model");
-		expect(uk.handleCalls).toBe(0);
+		expect(gateway.handleCalls).toBe(0);
 	});
 
-	test("returns 503 for a configured model whose upstream is not ready", async () => {
-		const uk = new FakeAdapter("uk", [exposedModel("alpha")]);
-		uk.state = "degraded";
-		const server = await startServer({ adapters: [uk] });
+	test("returns 404 when the only upstream is not ready", async () => {
+		const gateway = new FakeAdapter("gateway", [exposedModel("alpha")]);
+		gateway.state = "degraded";
+		const server = await startServer({ adapters: [gateway] });
 
-		const response = await chatRequest(server, { model: "alpha" });
-		expect(response.status).toBe(503);
-		expect(server.logs.find(entry => entry.reason === "upstream_unready")?.status).toBe(503);
-		expect(uk.handleCalls).toBe(0);
+		const response = await piStreamRequest(server, { modelId: "alpha", context: { messages: [] } });
+		expect(response.status).toBe(404);
+		expect(server.logs.find(entry => entry.event === "pi.stream")?.reason).toBe("unknown_model");
+		expect(gateway.handleCalls).toBe(0);
 	});
 
 	test("rejects malformed JSON with 400", async () => {
-		const uk = new FakeAdapter("uk", [exposedModel("alpha")]);
-		const server = await startServer({ adapters: [uk] });
+		const gateway = new FakeAdapter("gateway", [exposedModel("alpha")]);
+		const server = await startServer({ adapters: [gateway] });
 
-		const response = await fetch(`${server.baseUrl}/v1/chat/completions`, {
+		const response = await fetch(`${server.baseUrl}/v1/pi/stream`, {
 			method: "POST",
 			headers: AUTH_HEADERS,
 			body: "{not json",
@@ -375,27 +376,29 @@ describe("/v1/chat/completions routing", () => {
 
 describe("limits", () => {
 	test("enforces maxBodyBytes with 413", async () => {
-		const uk = new FakeAdapter("uk", [exposedModel("alpha")]);
-		const server = await startServer({ adapters: [uk], limits: { maxBodyBytes: 1_024 } });
+		const gateway = new FakeAdapter("gateway", [exposedModel("alpha")]);
+		const server = await startServer({ adapters: [gateway], limits: { maxBodyBytes: 1_024 } });
 
-		const body = JSON.stringify({ model: "alpha", padding: "x".repeat(4_096) });
-		const response = await chatRequest(server, { model: "alpha", padding: "x".repeat(4_096) });
-		expect(body.length).toBeGreaterThan(1_024);
+		const response = await piStreamRequest(server, {
+			modelId: "alpha",
+			context: { messages: [] },
+			padding: "x".repeat(4_096),
+		});
 		expect(response.status).toBe(413);
 		expect(server.logs.find(entry => entry.reason === "body_too_large")?.status).toBe(413);
-		expect(uk.handleCalls).toBe(0);
+		expect(gateway.handleCalls).toBe(0);
 	});
 
 	test("enforces requestsPerMinute with 429", async () => {
-		const uk = new FakeAdapter("uk", [exposedModel("alpha")]);
-		const server = await startServer({ adapters: [uk], limits: { requestsPerMinute: 2 } });
+		const gateway = new FakeAdapter("gateway", [exposedModel("alpha")]);
+		const server = await startServer({ adapters: [gateway], limits: { requestsPerMinute: 2 } });
 
 		for (let index = 0; index < 2; index++) {
-			const ok = await chatRequest(server, { model: "alpha" });
+			const ok = await piStreamRequest(server, { modelId: "alpha", context: { messages: [] } });
 			expect(ok.status).toBe(200);
 			await ok.text();
 		}
-		const limited = await chatRequest(server, { model: "alpha" });
+		const limited = await piStreamRequest(server, { modelId: "alpha", context: { messages: [] } });
 		expect(limited.status).toBe(429);
 		expect(server.logs.find(entry => entry.reason === "rate_limited")?.status).toBe(429);
 	});
@@ -406,15 +409,13 @@ describe("limits", () => {
 		const gate = new Promise<void>(resolve => {
 			release = resolve;
 		});
-		const uk = new FakeAdapter(
-			"uk",
+		const gateway = new FakeAdapter(
+			"gateway",
 			[exposedModel("alpha")],
 			() =>
 				new Response(
 					new ReadableStream<Uint8Array>({
 						async start(controller) {
-							// First chunk flushes response headers so the client sees
-							// the lease held while the stream itself stays open.
 							controller.enqueue(encoder.encode('{"start":true}'));
 							await gate;
 							controller.enqueue(encoder.encode('{"ok":true}'));
@@ -424,20 +425,20 @@ describe("limits", () => {
 					{ headers: { "Content-Type": "application/json" } },
 				),
 		);
-		const server = await startServer({ adapters: [uk], limits: { maxConcurrentStreams: 1 } });
+		const server = await startServer({ adapters: [gateway], limits: { maxConcurrentStreams: 1 } });
 
-		const first = await chatRequest(server, { model: "alpha" });
+		const first = await piStreamRequest(server, { modelId: "alpha", context: { messages: [] } });
 		expect(first.status).toBe(200);
-		await waitFor(() => uk.handleCalls === 1, "first stream to start");
+		await waitFor(() => gateway.handleCalls === 1, "first stream to start");
 
-		const second = await chatRequest(server, { model: "alpha" });
+		const second = await piStreamRequest(server, { modelId: "alpha", context: { messages: [] } });
 		expect(second.status).toBe(429);
 		expect(((await second.json()) as any).error.message).toContain("concurrent");
 
 		release();
 		expect(await first.text()).toBe('{"start":true}{"ok":true}');
 
-		const third = await chatRequest(server, { model: "alpha" });
+		const third = await piStreamRequest(server, { modelId: "alpha", context: { messages: [] } });
 		expect(third.status).toBe(200);
 		await third.text();
 	});
@@ -450,21 +451,25 @@ describe("client disconnect", () => {
 		const aborted = new Promise<void>(resolve => {
 			sawAbort = resolve;
 		});
-		const uk = new FakeAdapter("uk", [exposedModel("alpha")], (_req, ctx) => {
+		const gateway = new FakeAdapter("gateway", [exposedModel("alpha")], (_req, ctx) => {
 			ctx.signal.addEventListener("abort", () => sawAbort(), { once: true });
 			return new Response(
 				new ReadableStream<Uint8Array>({
 					start(controller) {
-						controller.enqueue(encoder.encode("data: x\n\n"));
+						controller.enqueue(encoder.encode("event: delta\ndata: x\n\n"));
 					},
 				}),
 				{ headers: { "Content-Type": "text/event-stream" } },
 			);
 		});
-		const server = await startServer({ adapters: [uk] });
+		const server = await startServer({ adapters: [gateway] });
 
 		const controller = new AbortController();
-		const response = await chatRequest(server, { model: "alpha", stream: true }, controller.signal);
+		const response = await piStreamRequest(
+			server,
+			{ modelId: "alpha", stream: true, context: { messages: [] } },
+			controller.signal,
+		);
 		const reader = response.body!.getReader();
 		await withTimeout(reader.read(), 2_000, "preamble chunk");
 		controller.abort();
@@ -473,16 +478,18 @@ describe("client disconnect", () => {
 });
 
 describe("route surface", () => {
-	test("answers 404 for /v1/messages and unknown paths, 401 before 404 under /v1", async () => {
-		const uk = new FakeAdapter("uk", [exposedModel("alpha")]);
-		const server = await startServer({ adapters: [uk] });
+	test("answers 404 for removed and unknown paths, 401 before 404 under /v1", async () => {
+		const gateway = new FakeAdapter("gateway", [exposedModel("alpha")]);
+		const server = await startServer({ adapters: [gateway] });
 
-		const messages = await fetch(`${server.baseUrl}/v1/messages`, {
-			method: "POST",
-			headers: AUTH_HEADERS,
-			body: "{}",
-		});
-		expect(messages.status).toBe(404);
+		for (const path of ["/v1/models", "/v1/chat/completions", "/v1/messages"]) {
+			const response = await fetch(`${server.baseUrl}${path}`, {
+				method: "POST",
+				headers: AUTH_HEADERS,
+				body: "{}",
+			});
+			expect(response.status).toBe(404);
+		}
 
 		const unauthenticated = await fetch(`${server.baseUrl}/v1/messages`, { method: "POST", body: "{}" });
 		expect(unauthenticated.status).toBe(401);
@@ -490,7 +497,7 @@ describe("route surface", () => {
 		const unknown = await fetch(`${server.baseUrl}/nope`);
 		expect(unknown.status).toBe(404);
 
-		const wrongMethod = await fetch(`${server.baseUrl}/v1/models`, { method: "POST", headers: AUTH_HEADERS });
+		const wrongMethod = await fetch(`${server.baseUrl}/v1/pi/models`, { method: "POST", headers: AUTH_HEADERS });
 		expect(wrongMethod.status).toBe(405);
 		expect(wrongMethod.headers.get("allow")).toBe("GET, HEAD");
 	});

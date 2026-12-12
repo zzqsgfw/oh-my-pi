@@ -2,14 +2,14 @@
 /**
  * Remote-models ingress server entry point.
  *
- *   omp-remote serve --config <path>
- *   omp-remote --config <path>
- *   OMP_REMOTE_CONFIG=<path> omp-remote
+ *   omp-relay edge --config <path>
+ *   omp-relay edge
+ *   OMP_REMOTE_CONFIG=<path> omp-relay edge
  *
- * One OpenAI-compatible face in front of remote upstream adapters:
- * TLS termination (when configured), bearer auth, per-client limits, model
- * catalog aggregation, and streaming proxying of `/v1/chat/completions` plus
- * native Gemini `/v1beta/*` passthrough.
+ * One pi-native face in front of remote upstream adapters: TLS termination
+ * (when configured), bearer auth, per-client limits, pi-native catalog
+ * aggregation, and streaming proxying of `/v1/pi/stream`. The optional tools
+ * bridge shares the same listener.
  *
  * Non-loopback listeners require mutual TLS *and* bearer auth:
  * `server.tls.requireClientCert: true`, `server.tls.clientCaPath`,
@@ -27,6 +27,7 @@ import type { Server } from "bun";
 import pkg from "../../package.json";
 import { LOOPBACK_HOSTNAMES, loadConfig, parseListenAddress } from "../shared/config";
 import type { ServerConfig, UpstreamAdapter } from "../shared/types";
+import { type RelayService, type RelayServiceHealth, runServiceUntilSignal } from "../service";
 import { resolveAuthClients } from "./auth";
 import { consoleLogSink, createLogger, type LogFn, type LogSink } from "./log";
 import { createRequestHandler } from "./routes";
@@ -114,7 +115,7 @@ export interface RemoteServer {
  * does not require the concrete adapter implementations at module load.
  */
 async function loadDefaultAdapters(config: ServerConfig): Promise<UpstreamAdapter[]> {
-	const { createAdapter } = await import("../upstreams/registry");
+	const { createAdapter } = await import("../adapters/upstreams/registry");
 	return config.upstreams.map(upstream => createAdapter(upstream));
 }
 
@@ -295,13 +296,64 @@ export async function createRemoteServer(
 	return { server, hostname, port, adapters: resolvedAdapters, stop };
 }
 
+/**
+ * Lifecycle wrapper around one {@link createRemoteServer} instance.
+ *
+ * `start()` is idempotent and resolves once the listener is bound. `health()`
+ * reports whether this process has a live listener; `close()` stops accepting
+ * requests, waits for in-flight work, and stops adapters.
+ */
+export class EdgeService implements RelayService {
+	readonly name = "edge";
+
+	readonly #config: ServerConfig;
+	readonly #options: RemoteServerOptions;
+	#running: RemoteServer | undefined;
+	#started = false;
+	#starting: Promise<void> | undefined;
+
+	constructor(config: ServerConfig, options: RemoteServerOptions = {}) {
+		this.#config = config;
+		this.#options = options;
+	}
+
+	async start(): Promise<void> {
+		if (this.#running !== undefined) return;
+		if (this.#starting !== undefined) return await this.#starting;
+		this.#starting = (async () => {
+			this.#running = await createRemoteServer(this.#config, undefined, this.#options);
+			this.#started = true;
+		})();
+		try {
+			await this.#starting;
+		} finally {
+			this.#starting = undefined;
+		}
+	}
+
+	health(): RelayServiceHealth {
+		const running = this.#running;
+		if (running !== undefined) {
+			return { ok: true, detail: `listening on ${running.hostname}:${running.port}` };
+		}
+		return { ok: false, detail: this.#started ? "stopped" : "not started" };
+	}
+
+	async close(): Promise<void> {
+		const running = this.#running;
+		this.#running = undefined;
+		if (running === undefined) return;
+		await running.stop();
+	}
+}
+
 interface CliArgs {
 	configPath?: string;
 }
 
 function parseCliArgs(argv: readonly string[]): CliArgs {
-	// The documented entrypoint is `omp-remote serve --config <path>`; the bare
-	// `omp-remote --config <path>` form stays supported for embedding scripts.
+	// The documented entrypoint is `omp-relay edge --config <path>`; the bare
+	// `edge --config <path>` form stays supported for embedding scripts.
 	let configPath: string | undefined;
 	const args = argv[0] === "serve" ? argv.slice(1) : argv;
 	for (let index = 0; index < args.length; index++) {
@@ -322,35 +374,63 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
 	return configPath === undefined ? {} : { configPath };
 }
 
-async function main(argv: readonly string[]): Promise<void> {
+/** Options for {@link runRemoteServerCli}. */
+export interface RemoteServerCliOptions {
+	/** Environment used for `OMP_REMOTE_CONFIG` and token resolution; defaults to `process.env`. */
+	env?: Record<string, string | undefined>;
+}
+
+/** A service created from CLI argv plus the logger used for its lifecycle. */
+export interface EdgeCliService {
+	service: EdgeService;
+	log: LogFn;
+}
+
+/**
+ * Resolve `omp-relay edge` argv into a not-yet-started service.
+ *
+ * Returns undefined (and sets exit code 2) when no config was selected. The
+ * caller owns `start()`/`close()`; `runRemoteServerCli` and `omp-relay` share
+ * this so there is exactly one startup path.
+ */
+export async function createEdgeCliService(
+	argv: readonly string[] = process.argv.slice(2),
+	options: RemoteServerCliOptions = {},
+): Promise<EdgeCliService | undefined> {
+	const env = options.env ?? process.env;
 	const args = parseCliArgs(argv);
-	const configPath = args.configPath ?? process.env.OMP_REMOTE_CONFIG?.trim();
+	const configPath = args.configPath ?? env.OMP_REMOTE_CONFIG?.trim();
 	if (configPath === undefined || configPath.length === 0) {
-		console.error("usage: omp-remote serve --config <path>  (or set OMP_REMOTE_CONFIG)");
+		console.error("usage: omp-relay edge --config <path>  (or set OMP_REMOTE_CONFIG)");
 		process.exitCode = 2;
-		return;
+		return undefined;
 	}
 
 	const config = await loadConfig(configPath);
 	const log = createLogger();
-	const running = await createRemoteServer(config, undefined, { log });
+	return { service: new EdgeService(config, { log, env }), log };
+}
 
-	let stopping = false;
-	const shutdown = (signal: "SIGTERM" | "SIGINT"): void => {
-		if (stopping) return;
-		stopping = true;
-		log({ event: "server.shutdown", reason: signal });
-		running.stop().then(
-			() => process.exit(0),
-			() => process.exit(1),
-		);
-	};
-	process.once("SIGTERM", () => shutdown("SIGTERM"));
-	process.once("SIGINT", () => shutdown("SIGINT"));
+/**
+ * Run the `omp-relay edge` CLI.
+ *
+ * Exported so the `omp-relay` binary can embed the server without a second
+ * process. A usage error sets exit code 2 and returns; on success this
+ * resolves only after SIGTERM/SIGINT has closed the service.
+ */
+export async function runRemoteServerCli(
+	argv: readonly string[] = process.argv.slice(2),
+	options: RemoteServerCliOptions = {},
+): Promise<void> {
+	const resolved = await createEdgeCliService(argv, options);
+	if (resolved === undefined) return;
+	await runServiceUntilSignal(resolved.service, {
+		onSignal: signal => resolved.log({ event: "server.shutdown", reason: signal }),
+	});
 }
 
 if (import.meta.main) {
-	main(process.argv.slice(2)).catch((error: unknown) => {
+	runRemoteServerCli(process.argv.slice(2)).catch((error: unknown) => {
 		console.error(error instanceof Error ? error.message : String(error));
 		process.exit(1);
 	});

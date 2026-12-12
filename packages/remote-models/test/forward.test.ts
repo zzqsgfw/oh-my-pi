@@ -8,7 +8,8 @@ import type {
 	StaticModelsConfig,
 	UpstreamConfig,
 } from "../src/shared/types";
-import { CHAT_COMPLETIONS_PATH, createForwardAdapter } from "../src/upstreams/forward";
+import { PI_NATIVE_STREAM_PATH } from "../src/shared/models";
+import { createForwardAdapter } from "../src/adapters/upstreams/forward";
 
 class FakeClock implements Clock {
 	private current: number;
@@ -95,6 +96,7 @@ function makeConfig(overrides: Partial<UpstreamConfig> = {}): UpstreamConfig {
 	return {
 		id: "gw",
 		type: "forward",
+		wire: "pi-native",
 		baseUrl: "https://upstream.example.test/v1",
 		auth: { type: "none" },
 		models: STATIC_MODELS,
@@ -109,21 +111,20 @@ function makeConfig(overrides: Partial<UpstreamConfig> = {}): UpstreamConfig {
 		lifecycle: { type: "none" },
 		ingress: { anthropicMessages: false },
 		...overrides,
-		wire: overrides.wire ?? "openai",
 	};
 }
 
 function makeCtx(model: ExposedModel, signal?: AbortSignal): RequestContext {
 	return {
 		clientId: "client-1",
-		route: CHAT_COMPLETIONS_PATH,
+		route: PI_NATIVE_STREAM_PATH,
 		model,
 		signal: signal ?? new AbortController().signal,
 		startedAt: 0,
 	};
 }
 
-function chatRequest(body: unknown, headers: Record<string, string> = {}, path = CHAT_COMPLETIONS_PATH): Request {
+function piRequest(body: unknown, headers: Record<string, string> = {}, path = PI_NATIVE_STREAM_PATH): Request {
 	return new Request(`http://gateway.local${path}`, {
 		method: "POST",
 		headers: { "content-type": "application/json", ...headers },
@@ -164,46 +165,11 @@ describe("forward adapter: models", () => {
 		expect(adapter.status().state).toBe("stopped");
 	});
 
-	test("discovers OpenAI models with prefix and injected bearer auth", async () => {
-		process.env.OMP_TEST_DISCOVERY_TOKEN = "discovery-secret";
-		try {
-			const clock = new FakeClock();
-			const body = {
-				object: "list",
-				data: [
-					{ id: "qwen3-32b", object: "model", created: 1_700_000_000, owned_by: "lab" },
-					{ id: "llama-3" },
-					{ not_a_model: true },
-				],
-			};
-			const { calls, fetch } = makeFetch(
-				() => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }),
-			);
-			const config = makeConfig({
-				models: { source: "discover", prefix: "dsc/", discoveryPath: "/v1/models" } satisfies DiscoverModelsConfig,
-				auth: { type: "bearer", tokenEnv: "OMP_TEST_DISCOVERY_TOKEN" },
-			});
-			const adapter = createForwardAdapter(config, { clock, fetch });
-
-			const models = await adapter.refreshModels();
-			expect(models.map(model => model.id)).toEqual(["dsc/qwen3-32b", "dsc/llama-3"]);
-			expect(models[0]!.upstreamId).toBe("qwen3-32b");
-			expect(models[0]!.ownedBy).toBe("lab");
-			expect(models[0]!.created).toBe(1_700_000_000);
-			expect(calls[0]!.url).toBe("https://upstream.example.test/v1/models");
-			expect(calls[0]!.init.method).toBe("GET");
-			expect(new Headers(calls[0]!.init.headers).get("authorization")).toBe("Bearer discovery-secret");
-			await adapter.stop();
-		} finally {
-			delete process.env.OMP_TEST_DISCOVERY_TOKEN;
-		}
-	});
-
 	test("static entries remain the fallback and discovery failures never crash", async () => {
 		const clock = new FakeClock();
 		const failing = makeFetch(() => Promise.reject(new Error("connect ECONNREFUSED")));
 		const discoverConfig = makeConfig({
-			models: { source: "discover", prefix: "", discoveryPath: "/v1/models" } satisfies DiscoverModelsConfig,
+			models: { source: "discover", prefix: "", discoveryPath: "/v1/pi/models" } satisfies DiscoverModelsConfig,
 		});
 		const adapter = createForwardAdapter(discoverConfig, { clock, fetch: failing.fetch });
 		await adapter.start();
@@ -233,13 +199,13 @@ describe("forward adapter: models", () => {
 		let fail = false;
 		const { fetch } = makeFetch(() => {
 			if (fail) return Promise.reject(new Error("network down"));
-			return new Response(JSON.stringify({ data: [{ id: "model-a" }] }), {
+			return new Response(JSON.stringify({ models: [{ id: "model-a" }] }), {
 				status: 200,
 				headers: { "content-type": "application/json" },
 			});
 		});
 		const config = makeConfig({
-			models: { source: "discover", prefix: "x/", discoveryPath: "/v1/models" } satisfies DiscoverModelsConfig,
+			models: { source: "discover", prefix: "x/", discoveryPath: "/v1/pi/models" } satisfies DiscoverModelsConfig,
 		});
 		const adapter = createForwardAdapter(config, { clock, fetch });
 		await adapter.refreshModels();
@@ -262,7 +228,7 @@ describe("forward adapter: handle", () => {
 			await adapter.start();
 			const model = staticExposedModels(config)[0]!;
 
-			const request = new Request("http://gateway.local/v1/chat/completions?trace=1", {
+			const request = new Request("http://gateway.local/v1/pi/stream?trace=1", {
 				method: "POST",
 				headers: {
 					"content-type": "application/json",
@@ -273,7 +239,11 @@ describe("forward adapter: handle", () => {
 					"anthropic-api-key": "client-anthropic-key",
 					"x-keep": "yes",
 				},
-				body: JSON.stringify({ model: "gw/renamed", messages: [{ role: "user", content: "hello" }], stream: true }),
+				body: JSON.stringify({
+					modelId: "client-supplied",
+					context: { messages: [{ role: "user", content: "hello" }] },
+					stream: true,
+				}),
 			});
 			const response = await adapter.handle(request, makeCtx(model));
 			expect(response.status).toBe(200);
@@ -282,7 +252,7 @@ describe("forward adapter: handle", () => {
 
 			expect(calls).toHaveLength(1);
 			const call = calls[0]!;
-			expect(call.url).toBe("https://upstream.example.test/v1/chat/completions?trace=1");
+			expect(call.url).toBe("https://upstream.example.test/v1/pi/stream?trace=1");
 			expect(call.init.method).toBe("POST");
 			const sent = new Headers(call.init.headers);
 			expect(sent.get("authorization")).toBeNull();
@@ -291,8 +261,9 @@ describe("forward adapter: handle", () => {
 			expect(sent.get("api-key")).toBeNull();
 			expect(sent.get("anthropic-api-key")).toBeNull();
 			expect(sent.get("x-keep")).toBe("yes");
-			const payload = JSON.parse(String(call.init.body)) as { model: string };
-			expect(payload.model).toBe("gpt-5");
+			const payload = JSON.parse(String(call.init.body)) as { modelId: string; context: unknown };
+			expect(payload.modelId).toBe("gpt-5");
+			expect(payload.context).toEqual({ messages: [{ role: "user", content: "hello" }] });
 			await adapter.stop();
 		} finally {
 			delete process.env.OMP_TEST_INJECT_KEY;
@@ -308,8 +279,8 @@ describe("forward adapter: handle", () => {
 		const adapter = createForwardAdapter(config, { clock, fetch });
 		const model = staticExposedModels(config)[0]!;
 		const response = await adapter.handle(
-			chatRequest(
-				{ model: "gw/gpt-5" },
+			piRequest(
+				{ modelId: "gw/gpt-5" },
 				{
 					authorization: "Bearer client-token",
 					"x-goog-api-key": "client-google-key",
@@ -338,7 +309,7 @@ describe("forward adapter: handle", () => {
 				return new Response("second hop");
 			},
 		});
-		const location = `http://127.0.0.1:${second.port}/v1/chat/completions`;
+		const location = `http://127.0.0.1:${second.port}/v1/pi/stream`;
 		const first = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -352,7 +323,7 @@ describe("forward adapter: handle", () => {
 			const adapter = createForwardAdapter(config, { clock });
 			await adapter.start();
 			const model = staticExposedModels(config)[0]!;
-			const response = await adapter.handle(chatRequest({ model: "gw/gpt-5" }), makeCtx(model));
+			const response = await adapter.handle(piRequest({ modelId: "gw/gpt-5" }), makeCtx(model));
 			expect(response.status).toBe(302);
 			expect(response.headers.get("location")).toBe(location);
 			expect(secondHits).toBe(0);
@@ -370,10 +341,10 @@ describe("forward adapter: handle", () => {
 		const adapter = createForwardAdapter(config, { clock, fetch });
 		const model = staticExposedModels(config)[0]!;
 
-		const wrongPath = await adapter.handle(chatRequest({}, {}, "/v1/models"), makeCtx(model));
+		const wrongPath = await adapter.handle(piRequest({}, {}, "/v1/chat/completions"), makeCtx(model));
 		expect(wrongPath.status).toBe(404);
 		const wrongMethod = await adapter.handle(
-			new Request("http://gateway.local/v1/chat/completions", { method: "GET" }),
+			new Request("http://gateway.local/v1/pi/stream", { method: "GET" }),
 			makeCtx(model),
 		);
 		expect(wrongMethod.status).toBe(405);
@@ -397,7 +368,7 @@ describe("forward adapter: handle", () => {
 		const adapter = createForwardAdapter(config, { clock, fetch });
 		const model = staticExposedModels(config)[0]!;
 		const client = new AbortController();
-		const pending = adapter.handle(chatRequest({ model: "gw/gpt-5" }), makeCtx(model, client.signal));
+		const pending = adapter.handle(piRequest({ modelId: "gw/gpt-5" }), makeCtx(model, client.signal));
 		for (let i = 0; i < 32 && upstreamSignal === null; i++) await Promise.resolve();
 		expect(upstreamSignal).not.toBeNull();
 		client.abort();
@@ -449,7 +420,7 @@ describe("forward adapter: egress", () => {
 		expect(adapter.status()).toMatchObject({ state: "ready", healthy: true });
 
 		const model = staticExposedModels(config)[0]!;
-		const live = await adapter.handle(chatRequest({ model: "gw/gpt-5", stream: true }), makeCtx(model));
+		const live = await adapter.handle(piRequest({ modelId: "gw/gpt-5", stream: true }), makeCtx(model));
 		expect(live.status).toBe(200);
 		const reader = live.body!.getReader();
 		const firstChunk = await reader.read();
@@ -458,7 +429,7 @@ describe("forward adapter: egress", () => {
 
 		await clock.advance(15_001);
 		probe.enqueue(probeOk("198.51.100.9"));
-		const refused = await adapter.handle(chatRequest({ model: "gw/gpt-5" }), makeCtx(model));
+		const refused = await adapter.handle(piRequest({ modelId: "gw/gpt-5" }), makeCtx(model));
 		expect(refused.status).toBe(503);
 		expect(refused.headers.get("x-omp-gate-reason")).toBe("egress_ip_drift");
 		const errorBody = (await refused.json()) as { error: { code: string } };
@@ -494,7 +465,7 @@ describe("forward adapter: egress", () => {
 		// No queued probe result: FakeProbe throws, which the watcher maps to probe_failed.
 		await adapter.start();
 		const model = staticExposedModels(config)[0]!;
-		const refused = await adapter.handle(chatRequest({ model: "gw/gpt-5" }), makeCtx(model));
+		const refused = await adapter.handle(piRequest({ modelId: "gw/gpt-5" }), makeCtx(model));
 		expect(refused.status).toBe(503);
 		const errorBody = (await refused.json()) as { error: { code: string } };
 		expect(errorBody.error.code).toBe("egress_probe_failed");

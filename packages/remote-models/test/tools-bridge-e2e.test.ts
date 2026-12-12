@@ -20,8 +20,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createRemoteServer } from "../src/server/index";
-import type { LogEntry, LogSink } from "../src/server/log";
+import { createRemoteServer } from "../src/relay/index";
+import type { LogEntry, LogSink } from "../src/relay/log";
 import type { ServerConfig, ToolsConfig } from "../src/shared/types";
 
 const MODEL_TOKEN_ENV = "OMP_E2E_MODEL_TOKEN";
@@ -278,7 +278,7 @@ async function startBroker(): Promise<Broker> {
 			maxBodyBytes: 64 * 1024,
 		}),
 	);
-	const entry = path.resolve(import.meta.dir, "../src/tools-broker/index.ts");
+	const entry = path.resolve(import.meta.dir, "../src/adapters/tools-broker/index.ts");
 	const proc = Bun.spawn({
 		cmd: [process.execPath, entry],
 		cwd: path.resolve(import.meta.dir, ".."),

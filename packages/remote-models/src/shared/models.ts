@@ -1,6 +1,6 @@
 /**
- * Model catalog helpers: RemoteModelSpec -> ExposedModel -> OpenAI model JSON,
- * prefix handling, route resolution, and upstream URL joining.
+ * Model catalog helpers: RemoteModelSpec -> ExposedModel, prefix handling,
+ * route resolution, and upstream URL joining.
  */
 
 import { type ExposedModel, type RemoteModelInput, type RemoteModelSpec, type UpstreamConfig } from "./types";
@@ -42,23 +42,6 @@ export function toExposedModel(
 export function staticExposedModels(upstream: UpstreamConfig): ExposedModel[] {
 	if (upstream.models.source !== "static") return [];
 	return upstream.models.entries.map(entry => toExposedModel(upstream, entry, upstream.models.prefix));
-}
-
-/** OpenAI `/v1/models` list entry. */
-export interface OpenAIModelJson {
-	id: string;
-	object: "model";
-	created: number;
-	owned_by: string;
-}
-
-export function toOpenAIModelJson(model: ExposedModel): OpenAIModelJson {
-	return {
-		id: model.id,
-		object: "model",
-		created: model.created,
-		owned_by: model.ownedBy,
-	};
 }
 
 /** A resolved route: exposed id -> upstream config + upstream-native model id. */
@@ -127,83 +110,4 @@ export function joinUpstreamUrl(baseUrl: string, requestPath: string): string {
 	}
 	if (path === "/" && basePath.length > 0) path = "";
 	return `${base.origin}${basePath}${path}`;
-}
-
-/* ------------------------------------------------------------------------- */
-/* Gemini native passthrough routes                                           */
-/* ------------------------------------------------------------------------- */
-
-export const GEMINI_MODELS_PATH = "/v1beta/models";
-
-/** A `/v1beta/*` route accepted for native passthrough. */
-export type GeminiRoute =
-	| { kind: "listModels" }
-	| { kind: "getModel"; model: string }
-	| { kind: "generateContent"; model: string }
-	| { kind: "streamGenerateContent"; model: string };
-
-/** Gemini model id charset after percent-decoding; no separators or `..`. */
-const GEMINI_MODEL_ID_RE = /^[A-Za-z0-9._-]+$/;
-
-function isGeminiModelId(id: string): boolean {
-	return GEMINI_MODEL_ID_RE.test(id) && id !== "." && !id.includes("..");
-}
-
-function decodePathname(pathname: string): string | null {
-	try {
-		return decodeURIComponent(pathname);
-	} catch {
-		return null;
-	}
-}
-
-/**
- * Match one of the four passthrough routes on the *decoded* pathname.
- *
- * Returns null for everything else (unknown prefixes, extra path segments,
- * non-Gemini actions, bad percent-encoding, `..`, slashes or colons inside
- * the model id). The server answers 404 for null.
- */
-export function matchGeminiRoute(pathname: string): GeminiRoute | null {
-	const decoded = decodePathname(pathname);
-	if (decoded === null) return null;
-	if (decoded === GEMINI_MODELS_PATH) return { kind: "listModels" };
-	const prefix = `${GEMINI_MODELS_PATH}/`;
-	if (!decoded.startsWith(prefix)) return null;
-	const rest = decoded.slice(prefix.length);
-	const colon = rest.indexOf(":");
-	if (colon >= 0) {
-		const model = rest.slice(0, colon);
-		const action = rest.slice(colon + 1);
-		if (!isGeminiModelId(model)) return null;
-		if (action === "generateContent") return { kind: "generateContent", model };
-		if (action === "streamGenerateContent") return { kind: "streamGenerateContent", model };
-		return null;
-	}
-	if (!isGeminiModelId(rest)) return null;
-	return { kind: "getModel", model: rest };
-}
-
-/**
- * Query whitelist for Gemini routes: only `alt=sse` may pass through.
- *
- * `key` (and every other parameter) is rejected so client credentials and
- * unsupported options never reach the upstream. Returns the canonical query
- * to forward ("" or "?alt=sse").
- */
-export function validateGeminiQuery(search: string): { ok: true; search: string } | { ok: false; reason: string } {
-	if (search.length === 0 || search === "?") return { ok: true, search: "" };
-	let params: URLSearchParams;
-	try {
-		params = new URLSearchParams(search);
-	} catch {
-		return { ok: false, reason: "invalid_query" };
-	}
-	let sawAlt = false;
-	for (const [name, value] of params) {
-		if (name !== "alt") return { ok: false, reason: "forbidden_query" };
-		if (value !== "sse" || sawAlt) return { ok: false, reason: "forbidden_query" };
-		sawAlt = true;
-	}
-	return { ok: true, search: sawAlt ? "?alt=sse" : "" };
 }

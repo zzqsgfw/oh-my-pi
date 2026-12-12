@@ -10,14 +10,14 @@
 
 import { describe, expect, test } from "bun:test";
 import { ConfigError, parseConfig } from "../src/shared/config";
-import { createRemoteServer } from "../src/server/index";
+import { createRemoteServer } from "../src/relay/index";
 import {
 	assertDistinctToolTokens,
 	assertLoopbackUpstream,
 	resolveToolsAuth,
 	ToolsAuthConfigError,
 	UpstreamFrameBuffer,
-} from "../src/server/tools-bridge";
+} from "../src/relay/tools-bridge";
 import type {
 	ExposedModel,
 	ServerConfig,
@@ -52,6 +52,7 @@ server:
 ${authYaml}upstreams:
   - id: uk
     type: forward
+    wire: pi-native
     baseUrl: "http://127.0.0.1:8788"
     models:
       source: static
@@ -251,8 +252,9 @@ describe("parseConfig: tools section", () => {
 		expect(() => parseConfig(withPath("/v1/tools/bridge/"))).toThrow(/trailing slash/);
 		expect(() => parseConfig(withPath("/v1/tools/bridge?x=1"))).toThrow(/must not contain/);
 		expect(() => parseConfig(withPath("/"))).toThrow(/root path/);
-		expect(() => parseConfig(withPath("/v1/models"))).toThrow(/shadow a model API route/);
-		expect(() => parseConfig(withPath("/v1beta/models"))).toThrow(/shadow a model API route/);
+		expect(() => parseConfig(withPath("/v1/pi/models"))).toThrow(/shadow a model API route/);
+		expect(() => parseConfig(withPath("/v1/pi/stream"))).toThrow(/shadow a model API route/);
+		expect(() => parseConfig(withPath("/v1/models"))).not.toThrow();
 	});
 
 	test("rejects non-loopback, cleartext-http and credentialed upstream URLs", () => {

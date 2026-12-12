@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { createRemoteServer } from "../src/server/index";
+import { createRemoteServer } from "../src/relay/index";
 import type {
 	ExposedModel,
 	RequestContext,
@@ -132,7 +132,7 @@ async function start(auth: ServerAuthConfig = { mode: "bearer", clients: [{ id: 
 }
 
 describe("pi-native routes on the server", () => {
-	test("lists gateway specs on /v1/pi/models and keeps them out of /v1/models", async () => {
+	test("lists gateway specs on /v1/pi/models", async () => {
 		const { baseUrl } = await start();
 		const pi = await fetch(`${baseUrl}/v1/pi/models`, { headers: AUTH });
 		expect(pi.status).toBe(200);
@@ -145,8 +145,9 @@ describe("pi-native routes on the server", () => {
 			thinking: { efforts: ["low", "high"] },
 		});
 
-		const openai = (await (await fetch(`${baseUrl}/v1/models`, { headers: AUTH })).json()) as any;
-		expect(openai.data).toEqual([]);
+		// The OpenAI-compatible surface is gone: unknown /v1 paths 404 after auth.
+		const removed = await fetch(`${baseUrl}/v1/models`, { headers: AUTH });
+		expect(removed.status).toBe(404);
 	});
 
 	test("routes /v1/pi/stream to the resolved model and streams SSE", async () => {
@@ -184,14 +185,14 @@ describe("pi-native routes on the server", () => {
 		expect(response.status).toBe(403);
 	});
 
-	test("rejects the OpenAI chat route for a pi-native model and requires auth", async () => {
+	test("removed OpenAI routes answer 404 and pi routes require auth", async () => {
 		const { baseUrl } = await start();
 		const chat = await fetch(`${baseUrl}/v1/chat/completions`, {
 			method: "POST",
 			headers: AUTH,
 			body: JSON.stringify({ model: "openai-codex/gpt-6" }),
 		});
-		expect(chat.status).toBe(400);
+		expect(chat.status).toBe(404);
 
 		const unauthenticated = await fetch(`${baseUrl}/v1/pi/models`);
 		expect(unauthenticated.status).toBe(401);

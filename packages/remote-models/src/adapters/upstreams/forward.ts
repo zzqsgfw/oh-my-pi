@@ -1,13 +1,11 @@
 /**
  * Credential-forwarding upstream adapter.
  *
- * Proxies either OpenAI-compatible `/v1/chat/completions` traffic or the OMP
- * pi-native `/v1/pi/stream` wire to a remote gateway (auth-gateway / LiteLLM /
- * ...), injecting the upstream credential from the server environment. The
- * pi-native catalog is discovered from `/v1/pi/models`; OpenAI catalogs come
- * from `/v1/models`. Requests are gated by an egress IP watcher so traffic
- * only leaves through an allowed exit; a drift aborts live streams and refuses
- * new requests with 503.
+ * Proxies the OMP pi-native `/v1/pi/stream` wire to a remote gateway
+ * (auth-gateway / ...), injecting the upstream credential from the server
+ * environment. The catalog is discovered from `/v1/pi/models`. Requests are
+ * gated by an egress IP watcher so traffic only leaves through an allowed
+ * exit; a drift aborts live streams and refuses new requests with 503.
  *
  * Privacy: request/response bodies and tokens are never logged; log fields are
  * metadata only. Status snapshots never carry URLs or credentials.
@@ -15,15 +13,14 @@
 
 import type { FetchLike } from "@oh-my-pi/omp-gate/shared/interfaces";
 import type { Clock, EgressProbe } from "@oh-my-pi/omp-gate/shared/types";
-import { createEgressGate, type EgressGateStatus, type UpstreamEgressGate } from "../egress";
+import { createEgressGate, type EgressGateStatus, type UpstreamEgressGate } from "../../egress";
 import {
-	DEFAULT_DISCOVERY_PATH,
 	PI_NATIVE_MODELS_PATH,
 	PI_NATIVE_STREAM_PATH,
 	joinUpstreamUrl,
 	staticExposedModels,
 	toExposedModel,
-} from "../shared/models";
+} from "../../shared/models";
 import type {
 	ExposedModel,
 	RemoteModelInput,
@@ -33,12 +30,10 @@ import type {
 	UpstreamConfig,
 	UpstreamState,
 	UpstreamStatus,
-} from "../shared/types";
+} from "../../shared/types";
 
-export const CHAT_COMPLETIONS_PATH = "/v1/chat/completions";
 export const DEFAULT_MODEL_REFRESH_MS = 300_000;
 export const DEFAULT_DISCOVERY_TIMEOUT_MS = 15_000;
-const DEFAULT_MODEL_INPUT: readonly RemoteModelInput[] = ["text"];
 
 const HOP_BY_HOP_HEADERS: ReadonlySet<string> = new Set([
 	"connection",
@@ -177,30 +172,6 @@ function parsePiNativeDiscoveredModels(payload: unknown, upstream: UpstreamConfi
 	return models;
 }
 
-function parseDiscoveredModels(payload: unknown, upstream: UpstreamConfig): ExposedModel[] {
-	if (!isRecord(payload)) throw new Error("discovery payload is not an object");
-	const data = payload.data;
-	if (!Array.isArray(data)) throw new Error("discovery payload has no data array");
-	const prefix = upstream.models.prefix;
-	const models: ExposedModel[] = [];
-	const seen = new Set<string>();
-	for (const item of data) {
-		if (!isRecord(item)) continue;
-		const id = typeof item.id === "string" ? item.id.trim() : "";
-		if (id.length === 0 || seen.has(id)) continue;
-		seen.add(id);
-		const spec: RemoteModelSpec = { id };
-		const created = item.created;
-		if (typeof created === "number" && Number.isInteger(created) && created >= 0) spec.created = created;
-		const ownedBy = item.owned_by ?? item.ownedBy;
-		if (typeof ownedBy === "string" && ownedBy.length > 0) spec.ownedBy = ownedBy;
-		const exposed = toExposedModel(upstream, spec, prefix);
-		exposed.input = [...DEFAULT_MODEL_INPUT];
-		models.push(exposed);
-	}
-	return models;
-}
-
 class ForwardAdapter implements UpstreamAdapter {
 	readonly id: string;
 	readonly type = "forward" as const;
@@ -299,7 +270,7 @@ class ForwardAdapter implements UpstreamAdapter {
 
 	/**
 	 * Refresh the exposed catalog. Static configs never touch the network and
-	 * are always available as a fallback; discover configs fetch the OpenAI
+	 * are always available as a fallback; discover configs fetch the pi-native
 	 * list and keep the last good catalog when the refresh fails.
 	 */
 	async refreshModels(): Promise<ExposedModel[]> {
@@ -310,16 +281,13 @@ class ForwardAdapter implements UpstreamAdapter {
 			return this.models;
 		}
 		try {
+			// An empty catalog is valid (login has not happened yet), so pi-native
+			// discovery always replaces the catalog on success.
 			const discovered = await this.discoverModels();
-			if (discovered.length > 0 || this.config.wire === "pi-native") {
-				this.models = discovered;
-				this.lastDiscoveryOkAt = this.clock.now();
-				this.lastDiscoveryError = null;
-				this.log("info", "model discovery succeeded", { upstream: this.id, models: discovered.length });
-			} else {
-				this.lastDiscoveryError = "upstream_unreachable";
-				this.log("warn", "model discovery returned no models", { upstream: this.id });
-			}
+			this.models = discovered;
+			this.lastDiscoveryOkAt = this.clock.now();
+			this.lastDiscoveryError = null;
+			this.log("info", "model discovery succeeded", { upstream: this.id, models: discovered.length });
 		} catch (error) {
 			this.lastDiscoveryError = "upstream_unreachable";
 			this.log("warn", "model discovery failed; using fallback", {
@@ -334,8 +302,7 @@ class ForwardAdapter implements UpstreamAdapter {
 
 	async handle(req: Request, ctx: RequestContext): Promise<Response> {
 		const url = new URL(req.url);
-		const piNative = this.config.wire === "pi-native";
-		const expectedPath = piNative ? PI_NATIVE_STREAM_PATH : CHAT_COMPLETIONS_PATH;
+		const expectedPath = PI_NATIVE_STREAM_PATH;
 		if (url.pathname !== expectedPath) {
 			return jsonResponse(404, "unsupported_route", `only ${expectedPath} is supported`);
 		}
@@ -372,11 +339,7 @@ class ForwardAdapter implements UpstreamAdapter {
 			return jsonResponse(400, "invalid_body", "request body must be a JSON object");
 		}
 		// Route by the server-resolved model: never trust the client's model id.
-		if (piNative) {
-			payload.modelId = ctx.model.upstreamId;
-		} else {
-			payload.model = ctx.model.upstreamId;
-		}
+		payload.modelId = ctx.model.upstreamId;
 
 		const target = joinUpstreamUrl(this.config.baseUrl, `${expectedPath}${url.search}`);
 		const entry: ActiveStream = { controller: new AbortController(), drift: false };
@@ -431,7 +394,7 @@ class ForwardAdapter implements UpstreamAdapter {
 
 	private async discoverModels(): Promise<ExposedModel[]> {
 		if (this.config.models.source !== "discover") return staticExposedModels(this.config);
-		const discoveryPath = this.config.models.discoveryPath ?? DEFAULT_DISCOVERY_PATH;
+		const discoveryPath = this.config.models.discoveryPath ?? PI_NATIVE_MODELS_PATH;
 		const target = joinUpstreamUrl(this.config.baseUrl, discoveryPath);
 		const headers = new Headers({ accept: "application/json" });
 		this.applyAuth(headers);
@@ -446,9 +409,7 @@ class ForwardAdapter implements UpstreamAdapter {
 		});
 		if (!response.ok) throw new Error(`discovery HTTP ${response.status}`);
 		const payload: unknown = await response.json();
-		return this.config.wire === "pi-native"
-			? parsePiNativeDiscoveredModels(payload, this.config)
-			: parseDiscoveredModels(payload, this.config);
+		return parsePiNativeDiscoveredModels(payload, this.config);
 	}
 
 	private buildUpstreamHeaders(incoming: Headers): Headers {

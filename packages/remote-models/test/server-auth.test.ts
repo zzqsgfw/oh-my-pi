@@ -7,9 +7,9 @@ import type {
 	UpstreamAdapter,
 	UpstreamStatus,
 } from "../src/shared/types";
-import { AuthConfigError, MIN_CLIENT_TOKEN_LENGTH, resolveAuthClients } from "../src/server/auth";
-import { createRemoteServer, type ListenHostResolver, VERSION } from "../src/server/index";
-import type { LogEntry, LogSink } from "../src/server/log";
+import { AuthConfigError, MIN_CLIENT_TOKEN_LENGTH, resolveAuthClients } from "../src/relay/auth";
+import { createRemoteServer, type ListenHostResolver, VERSION } from "../src/relay/index";
+import type { LogEntry, LogSink } from "../src/relay/log";
 
 const TOKEN_ENV = "OMP_TEST_SERVER_TOKEN";
 const TOKEN = "test-token-0123456789";
@@ -19,7 +19,7 @@ function exposedModel(id: string, upstream = "uk"): ExposedModel {
 		id,
 		upstreamId: id,
 		upstream,
-		upstreamType: "serve",
+		upstreamType: "forward",
 		name: id,
 		input: ["text"],
 		ownedBy: upstream,
@@ -29,7 +29,7 @@ function exposedModel(id: string, upstream = "uk"): ExposedModel {
 
 class FakeAdapter implements UpstreamAdapter {
 	readonly id: string;
-	readonly type = "serve" as const;
+	readonly type = "forward" as const;
 	state: UpstreamStatus["state"] = "ready";
 	models: ExposedModel[];
 	started = false;
@@ -84,8 +84,8 @@ function baseConfig(port: number, options: { auth: ServerAuthConfig; limits?: Pa
 		upstreams: [
 			{
 				id: "uk",
-				type: "serve",
-				wire: "openai",
+				type: "forward",
+				wire: "pi-native",
 				baseUrl: "https://upstream.example.test/v1",
 				auth: { type: "none" },
 				models: { source: "static", prefix: "", entries: [{ id: "alpha" }] },
@@ -158,7 +158,7 @@ describe("server auth", () => {
 			role: "remote-models",
 			version: VERSION,
 			ready: true,
-			upstreams: [{ id: "uk", type: "serve", ready: true, models: 1 }],
+			upstreams: [{ id: "uk", type: "forward", ready: true, models: 1 }],
 		});
 		const text = JSON.stringify(body);
 		expect(text).not.toContain("upstream.example.test");
@@ -176,15 +176,15 @@ describe("server auth", () => {
 		expect(response.status).toBe(200);
 		const body = (await response.json()) as any;
 		expect(body.ready).toBe(false);
-		expect(body.upstreams[0]).toEqual({ id: "uk", type: "serve", ready: false, reason: "degraded", models: 1 });
+		expect(body.upstreams[0]).toEqual({ id: "uk", type: "forward", ready: false, reason: "degraded", models: 1 });
 	});
 
-	test("/v1/models rejects a missing bearer token with 401 and logs metadata", async () => {
+	test("/v1/pi/models rejects a missing bearer token with 401 and logs metadata", async () => {
 		const port = await freePort();
 		const adapter = new FakeAdapter("uk", [exposedModel("alpha")]);
 		const server = await startServer(baseConfig(port, { auth: BEARER_AUTH }), [adapter]);
 
-		const response = await fetch(`http://127.0.0.1:${server.port}/v1/models`);
+		const response = await fetch(`http://127.0.0.1:${server.port}/v1/pi/models`);
 		expect(response.status).toBe(401);
 		expect(response.headers.get("www-authenticate")).toBe("Bearer");
 
@@ -198,12 +198,12 @@ describe("server auth", () => {
 		expect(typeof rejection!.remote).toBe("string");
 	});
 
-	test("/v1/models rejects a wrong token with 401", async () => {
+	test("/v1/pi/models rejects a wrong token with 401", async () => {
 		const port = await freePort();
 		const adapter = new FakeAdapter("uk", [exposedModel("alpha")]);
 		const server = await startServer(baseConfig(port, { auth: BEARER_AUTH }), [adapter]);
 
-		const response = await fetch(`http://127.0.0.1:${server.port}/v1/models`, {
+		const response = await fetch(`http://127.0.0.1:${server.port}/v1/pi/models`, {
 			headers: { Authorization: "Bearer not-the-token" },
 		});
 		expect(response.status).toBe(401);
@@ -212,20 +212,23 @@ describe("server auth", () => {
 		for (const entry of server.logs) expect(JSON.stringify(entry)).not.toContain("not-the-token");
 	});
 
-	test("/v1/models accepts a valid bearer token", async () => {
+	test("/v1/pi/models accepts a valid bearer token", async () => {
 		const port = await freePort();
 		const adapter = new FakeAdapter("uk", [exposedModel("alpha")]);
 		const server = await startServer(baseConfig(port, { auth: BEARER_AUTH }), [adapter]);
 
-		const response = await fetch(`http://127.0.0.1:${server.port}/v1/models`, {
+		const response = await fetch(`http://127.0.0.1:${server.port}/v1/pi/models`, {
 			headers: { Authorization: `Bearer ${TOKEN}` },
 		});
 		expect(response.status).toBe(200);
 		const body = (await response.json()) as any;
-		expect(body.object).toBe("list");
-		expect(body.data).toHaveLength(1);
-		expect(body.data[0]).toMatchObject({ id: "alpha", object: "model", owned_by: "uk" });
-		expect(body.data[0].omp).toMatchObject({ upstream: "uk", upstreamType: "serve" });
+		expect(body.models).toHaveLength(1);
+		expect(body.models[0]).toMatchObject({
+			id: "alpha",
+			name: "alpha",
+			provider: "uk",
+			input: ["text"],
+		});
 
 		// Neither the client token nor any upstream URL is logged.
 		const text = JSON.stringify(server.logs);
@@ -238,7 +241,7 @@ describe("server auth", () => {
 		const adapter = new FakeAdapter("uk", [exposedModel("alpha")]);
 		const server = await startServer(baseConfig(port, { auth: { mode: "none", clients: [] } }), [adapter]);
 
-		const response = await fetch(`http://127.0.0.1:${server.port}/v1/models`);
+		const response = await fetch(`http://127.0.0.1:${server.port}/v1/pi/models`);
 		expect(response.status).toBe(200);
 	});
 

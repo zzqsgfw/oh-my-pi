@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import path from "node:path";
-import type { LogEntry } from "../src/server/log";
-import { createRequestHandler } from "../src/server/routes";
+import type { LogEntry } from "../src/relay/log";
+import { createRequestHandler } from "../src/relay/routes";
 import type { ServerConfig } from "../src/shared/types";
 
 const TOKEN_ENV = "OMP_TEST_CLI_TOKEN";
@@ -58,7 +58,7 @@ function makeHandler(config: ServerConfig): { logs: LogEntry[]; handler: ReturnT
 }
 
 describe("server CLI", () => {
-	const entry = path.resolve(import.meta.dir, "../src/server/index.ts");
+	const entry = path.resolve(import.meta.dir, "../src/relay/index.ts");
 	const cwd = path.resolve(import.meta.dir, "..");
 
 	async function run(argv: string[]): Promise<{ code: number; stderr: string }> {
@@ -90,14 +90,14 @@ describe("server CLI", () => {
 	test("prints usage when no config selection is available", async () => {
 		const result = await run(["serve"]);
 		expect(result.code).toBe(2);
-		expect(result.stderr).toContain("usage: omp-remote serve --config");
+		expect(result.stderr).toContain("usage: omp-relay edge --config");
 	});
 });
 
 describe("rejection logs", () => {
 	test("record the socket peer for auth failures", async () => {
 		const { logs, handler } = makeHandler(handlerConfig());
-		const response = await handler(new Request("http://gateway.local/v1/models"), REMOTE);
+		const response = await handler(new Request("http://gateway.local/v1/pi/models"), REMOTE);
 		expect(response.status).toBe(401);
 		const rejection = logs.find(entry => entry.event === "auth.rejected");
 		expect(rejection).toBeDefined();
@@ -110,12 +110,12 @@ describe("rejection logs", () => {
 	test("record the socket peer for rate-limit rejections", async () => {
 		const { logs, handler } = makeHandler(handlerConfig(1));
 		const first = await handler(
-			new Request("http://gateway.local/v1/models", { headers: { authorization: `Bearer ${TOKEN}` } }),
+			new Request("http://gateway.local/v1/pi/models", { headers: { authorization: `Bearer ${TOKEN}` } }),
 			REMOTE,
 		);
 		expect(first.status).toBe(200);
 		const second = await handler(
-			new Request("http://gateway.local/v1/models", { headers: { authorization: `Bearer ${TOKEN}` } }),
+			new Request("http://gateway.local/v1/pi/models", { headers: { authorization: `Bearer ${TOKEN}` } }),
 			REMOTE,
 		);
 		expect(second.status).toBe(429);

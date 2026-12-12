@@ -5,8 +5,8 @@
  * - `serve`   — remote inference endpoints (vLLM / LiteLLM / llama.cpp / ...)
  * - `forward` — credential-forwarding gateways (auth-gateway / ...)
  *
- * Forward upstreams speak either OpenAI-compatible HTTP (`wire: openai`) or
- * the OMP pi-native protocol (`wire: pi-native`).
+ * Forward upstreams speak the OMP pi-native protocol (`wire: pi-native`);
+ * `serve` upstreams speak OpenAI-compatible HTTP.
  *
  * Pure data types only: no I/O, no environment reads. Config parsing lives in
  * `./config.ts`, model/route helpers in `./models.ts`.
@@ -61,7 +61,7 @@ export interface ServerSection {
 /**
  * Per-device edge credential for the tools route. Separate from
  * `ServerAuthConfig.clients`: a model token never authenticates the tools
- * bridge, and a tools token never authenticates `/v1/*` or `/v1beta/*`.
+ * bridge, and a tools token never authenticates `/v1/*`.
  */
 export interface ToolsClientConfig {
 	id: string;
@@ -106,8 +106,8 @@ export interface ServerConfig {
 
 export type UpstreamType = "serve" | "forward";
 
-/** Upstream wire protocol. Gemini is forward-only; at most one Gemini upstream. */
-export type UpstreamWire = "openai" | "gemini" | "pi-native";
+/** Upstream wire protocol. `pi-native` is forward-only; serve is OpenAI-compatible. */
+export type UpstreamWire = "openai" | "pi-native";
 
 export type UpstreamAuthType = "none" | "bearer" | "inject";
 
@@ -266,7 +266,7 @@ export interface UpstreamStatus {
 /** Per-request context handed to an upstream adapter. */
 export interface RequestContext {
 	clientId: string;
-	/** Incoming route, e.g. "/v1/chat/completions". */
+	/** Incoming route, e.g. "/v1/pi/stream". */
 	route: string;
 	model: ExposedModel;
 	signal: AbortSignal;
@@ -278,7 +278,7 @@ export interface RequestContext {
 /**
  * Adapter contract. `start()` prepares health/discovery/egress monitoring,
  * `refreshModels()` returns the current prefix-applied catalog, and
- * `handle()` proxies one request upstream (OpenAI-compatible paths).
+ * `handle()` proxies one request upstream on the routes it serves.
  */
 export interface UpstreamAdapter {
 	readonly id: string;

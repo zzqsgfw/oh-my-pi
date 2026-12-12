@@ -7,6 +7,7 @@ import { joinUpstreamUrl, resolveModelRoute, staticExposedModels } from "../src/
 
 const FORWARD_UPSTREAM = `  - id: uk
     type: forward
+    wire: pi-native
     baseUrl: "http://127.0.0.1:8788"
     models:
       source: static
@@ -46,6 +47,7 @@ describe("parseConfig: valid configs", () => {
 		const upstream = config.upstreams[0]!;
 		expect(upstream.id).toBe("uk");
 		expect(upstream.type).toBe("forward");
+		expect(upstream.wire).toBe("pi-native");
 		expect(upstream.auth.type).toBe("none");
 		expect(upstream.lifecycle.type).toBe("none");
 		expect(upstream.ingress.anthropicMessages).toBe(false);
@@ -176,23 +178,44 @@ ${mtlsAuth}`),
 });
 
 describe("parseConfig: upstream wire", () => {
-	const geminiUpstream = `  - id: gemini
-    type: forward
-    wire: gemini
-    baseUrl: "https://generativelanguage.example.test"
-    models:
-      source: static
-      entries:
-        - id: gemini-2.5-pro
-`;
-
-	test("defaults wire to openai", () => {
-		const config = parseConfig(loopbackForward());
+	test("defaults serve wire to OpenAI-compatible", () => {
+		const config = parseConfig(SERVE_DISCOVER);
 		expect(config.upstreams[0]!.wire).toBe("openai");
 	});
 
-	test("accepts one forward upstream with wire gemini and defaults its discovery path", () => {
-		const config = parseConfig(`version: 1
+	test("requires wire pi-native for forward and defaults its discovery path", () => {
+		const missing = `version: 1
+server:
+  listen: "127.0.0.1:8787"
+upstreams:
+  - id: gateway
+    type: forward
+    baseUrl: "http://127.0.0.1:8788"
+    models:
+      source: discover
+`;
+		expect(() => parseConfig(missing)).toThrow(/must be "pi-native" when type is "forward"/);
+
+		const native = `version: 1
+server:
+  listen: "127.0.0.1:8787"
+upstreams:
+  - id: gateway
+    type: forward
+    wire: pi-native
+    baseUrl: "http://127.0.0.1:8788"
+    models:
+      source: discover
+`;
+		const config = parseConfig(native);
+		expect(config.upstreams[0]!.wire).toBe("pi-native");
+		if (config.upstreams[0]!.models.source === "discover") {
+			expect(config.upstreams[0]!.models.discoveryPath).toBe("/v1/pi/models");
+		}
+	});
+
+	test("rejects the removed gemini wire and OpenAI forwarding", () => {
+		const gemini = `version: 1
 server:
   listen: "127.0.0.1:8787"
 upstreams:
@@ -201,49 +224,29 @@ upstreams:
     wire: gemini
     baseUrl: "https://generativelanguage.example.test"
     models:
-      source: discover
-`);
-		expect(config.upstreams[0]!.wire).toBe("gemini");
-		expect(config.upstreams[0]!.models.source).toBe("discover");
-		if (config.upstreams[0]!.models.source === "discover") {
-			expect(config.upstreams[0]!.models.discoveryPath).toBe("/v1beta/models");
-		}
-	});
-
-	test("rejects wire gemini on a serve upstream", () => {
-		const yaml = `version: 1
-server:
-  listen: "127.0.0.1:8787"
-upstreams:
-  - id: gemini
-    type: serve
-    wire: gemini
-    baseUrl: "https://generativelanguage.example.test"
-    models:
       source: static
       entries:
         - id: gemini-2.5-pro
 `;
-		expect(() => parseConfig(yaml)).toThrow(/wire/);
+		expect(() => parseConfig(gemini)).toThrow(/wire: must be "pi-native"/);
+
+		const openai = gemini.replace("wire: gemini", "wire: openai");
+		expect(() => parseConfig(openai)).toThrow(/wire: must be "pi-native"/);
 	});
 
-	test("rejects more than one gemini upstream", () => {
+	test("rejects pi-native on a serve upstream", () => {
 		const yaml = `version: 1
 server:
   listen: "127.0.0.1:8787"
 upstreams:
-${geminiUpstream}${geminiUpstream.replace("id: gemini", "id: gemini2")}`;
-		expect(() => parseConfig(yaml)).toThrow(/at most one upstream may use wire "gemini"/);
-	});
-
-	test("accepts openai and one gemini upstream together", () => {
-		const yaml = `version: 1
-server:
-  listen: "127.0.0.1:8787"
-upstreams:
-${FORWARD_UPSTREAM}${geminiUpstream}`;
-		const config = parseConfig(yaml);
-		expect(config.upstreams.map(upstream => upstream.wire)).toEqual(["openai", "gemini"]);
+  - id: gateway
+    type: serve
+    wire: pi-native
+    baseUrl: "http://127.0.0.1:8788"
+    models:
+      source: discover
+`;
+		expect(() => parseConfig(yaml)).toThrow(/must be "openai"/);
 	});
 });
 
@@ -252,15 +255,17 @@ describe("parseConfig: upstream transport security", () => {
 		baseUrl: string;
 		auth: string;
 		type?: "serve" | "forward";
-		wire?: "openai" | "gemini";
+		wire?: "openai" | "pi-native";
 	}): string {
+		const type = options.type ?? "forward";
+		const wire = options.wire ?? (type === "forward" ? "pi-native" : undefined);
 		return `version: 1
 server:
   listen: "127.0.0.1:8787"
 upstreams:
   - id: up
-    type: ${options.type ?? "forward"}
-${options.wire === "gemini" ? "    wire: gemini\n" : ""}    baseUrl: "${options.baseUrl}"
+    type: ${type}
+${wire === undefined ? "" : `    wire: ${wire}\n`}    baseUrl: "${options.baseUrl}"
     auth: ${options.auth}
     models:
       source: static
@@ -277,23 +282,13 @@ ${options.wire === "gemini" ? "    wire: gemini\n" : ""}    baseUrl: "${options.
 		}
 	});
 
-	test("applies the rule to serve upstreams and the gemini wire", () => {
+	test("applies the rule to serve upstreams", () => {
 		expect(() =>
 			parseConfig(
 				upstreamYaml({
 					baseUrl: "http://inference.example.test/v1",
 					auth: "{ type: bearer, tokenEnv: UPSTREAM_TOKEN }",
 					type: "serve",
-				}),
-			),
-		).toThrow(/must use https/);
-
-		expect(() =>
-			parseConfig(
-				upstreamYaml({
-					baseUrl: "http://generativelanguage.example.test",
-					auth: "{ type: inject, tokenEnv: GEMINI_API_KEY, header: x-goog-api-key }",
-					wire: "gemini",
 				}),
 			),
 		).toThrow(/must use https/);
@@ -363,6 +358,7 @@ server:
 upstreams:
   - id: openai
     type: forward
+    wire: pi-native
     baseUrl: "https://gateway.example.test/v1"
     models:
       source: static
@@ -397,6 +393,7 @@ server:
 upstreams:
   - id: first
     type: forward
+    wire: pi-native
     baseUrl: "https://first.example.test"
     models:
       source: static
@@ -427,6 +424,7 @@ server:
 upstreams:
   - id: same
     type: forward
+    wire: pi-native
     baseUrl: "https://a.example.test"
     models:
       source: static

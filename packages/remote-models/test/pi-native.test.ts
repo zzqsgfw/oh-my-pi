@@ -3,7 +3,7 @@ import type { Clock, EgressProbe } from "@oh-my-pi/omp-gate/shared/types";
 import { parseConfig } from "../src/shared/config";
 import type { DiscoverModelsConfig, ExposedModel, RequestContext, UpstreamConfig } from "../src/shared/types";
 import { PI_NATIVE_MODELS_PATH, PI_NATIVE_STREAM_PATH } from "../src/shared/models";
-import { createForwardAdapter } from "../src/upstreams/forward";
+import { createForwardAdapter } from "../src/adapters/upstreams/forward";
 
 class FakeClock implements Clock {
 	now(): number {
@@ -120,7 +120,7 @@ upstreams:
     models:
       source: discover
 `;
-		expect(() => parseConfig(serve)).toThrow(/pi-native/);
+		expect(() => parseConfig(serve)).toThrow(/must be "openai"/);
 
 		const duplicate = `
 version: 1

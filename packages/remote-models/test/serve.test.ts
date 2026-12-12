@@ -11,7 +11,7 @@ import type {
 	UpstreamConfig,
 	UpstreamEgressConfig,
 } from "../src/shared/types";
-import { SERVED_ROUTE, createServeAdapter, type ServeAdapterOptions } from "../src/upstreams/serve";
+import { SERVED_ROUTE, createServeAdapter, type ServeAdapterOptions } from "../src/adapters/upstreams/serve";
 
 /* ------------------------------------------------------------------------- */
 /* Fixtures                                                                   */

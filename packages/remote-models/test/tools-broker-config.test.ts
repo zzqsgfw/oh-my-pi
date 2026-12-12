@@ -2,8 +2,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { CONFIG_ENV_NAMES, loadBrokerConfig, readToken } from "../src/tools-broker/config";
-import { PROTOCOL_VERSION, SERVER_NAME } from "../src/tools-broker/protocol";
+import { CONFIG_ENV_NAMES, loadBrokerConfig, readToken } from "../src/adapters/tools-broker/config";
+import { PROTOCOL_VERSION, SERVER_NAME } from "../src/adapters/tools-broker/protocol";
 
 let dir: string;
 let counter = 0;

@@ -12,9 +12,8 @@
  * CA-signed client certificate; bearer tokens still map requests to clients
  * (limits, `allowModels`). The certificate itself is never read or logged.
  *
- * `/v1beta/*` (Gemini passthrough) also accepts the edge token in
- * `x-goog-api-key`, because Gemini SDKs send credentials there. The header is
- * consumed for edge auth only and never forwarded upstream.
+ * The only northbound routes are pi-native (`/v1/pi/*`); credentials are
+ * always read from `Authorization: Bearer`.
  */
 
 import { timingSafeEqual as nodeTimingSafeEqual } from "node:crypto";
@@ -36,12 +35,7 @@ export interface AuthRegistry {
 	mode: "bearer" | "none" | "mtls+bearer";
 	/** Synthetic identity used when auth is disabled. */
 	anonymousClient: AuthClient;
-	authenticate(req: Request, options?: AuthenticateOptions): AuthResult;
-}
-
-export interface AuthenticateOptions {
-	/** Accept `x-goog-api-key` as an edge-token source (Gemini routes). */
-	allowGoogApiKeyHeader?: boolean;
+	authenticate(req: Request): AuthResult;
 }
 
 const TOKEN_ENCODER = new TextEncoder();
@@ -82,21 +76,6 @@ export function readBearerToken(req: Request): string | undefined {
 	if (!match) return undefined;
 	const token = match[1]!.trim();
 	return token.length > 0 ? token : undefined;
-}
-
-/** The token of an `x-goog-api-key` header (Gemini-style edge credential). */
-export function readGoogApiKeyToken(req: Request): string | undefined {
-	const header = req.headers.get("x-goog-api-key");
-	if (header === null) return undefined;
-	const token = header.trim();
-	return token.length > 0 ? token : undefined;
-}
-
-function readPresentedToken(req: Request, options: AuthenticateOptions | undefined): string | undefined {
-	const bearer = readBearerToken(req);
-	if (bearer !== undefined) return bearer;
-	if (options?.allowGoogApiKeyHeader === true) return readGoogApiKeyToken(req);
-	return undefined;
 }
 
 /**
@@ -147,8 +126,8 @@ export function createAuthRegistry(
 	return {
 		mode: auth.mode,
 		anonymousClient,
-		authenticate(req: Request, options?: AuthenticateOptions): AuthResult {
-			const presentedToken = readPresentedToken(req, options);
+		authenticate(req: Request): AuthResult {
+			const presentedToken = readBearerToken(req);
 			if (presentedToken === undefined) return { ok: false, reason: "missing_token" };
 			const presented = TOKEN_ENCODER.encode(presentedToken);
 

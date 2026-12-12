@@ -11,8 +11,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createRemoteServer } from "../src/server/index";
-import type { LogEntry, LogSink } from "../src/server/log";
+import { createRemoteServer } from "../src/relay/index";
+import type { LogEntry, LogSink } from "../src/relay/log";
 import type {
 	ExposedModel,
 	ServerAuthConfig,
@@ -31,7 +31,7 @@ function exposedModel(id: string): ExposedModel {
 		id,
 		upstreamId: id,
 		upstream: "uk",
-		upstreamType: "serve",
+		upstreamType: "forward",
 		name: id,
 		input: ["text"],
 		ownedBy: "uk",
@@ -41,7 +41,7 @@ function exposedModel(id: string): ExposedModel {
 
 class FakeAdapter implements UpstreamAdapter {
 	readonly id = "uk";
-	readonly type = "serve" as const;
+	readonly type = "forward" as const;
 	private readonly models: ExposedModel[] = [exposedModel("alpha")];
 
 	async start(): Promise<void> {}
@@ -88,8 +88,8 @@ function serverConfig(
 		upstreams: [
 			{
 				id: "uk",
-				type: "serve",
-				wire: "openai",
+				type: "forward",
+				wire: "pi-native",
 				baseUrl: "https://upstream.example.test/v1",
 				auth: { type: "none" },
 				models: { source: "static", prefix: "", entries: [{ id: "alpha" }] },
@@ -293,20 +293,20 @@ describe("mTLS handshake", () => {
 
 	test.skipIf(!hasOpenssl)("rejects a client without a certificate", async () => {
 		const server = await startMtlsServer();
-		expect(await outcome(tlsFetch(`${server.baseUrl}/v1/models`))).toBe("error");
+		expect(await outcome(tlsFetch(`${server.baseUrl}/v1/pi/models`))).toBe("error");
 	});
 
 	test.skipIf(!hasOpenssl)("rejects a certificate not signed by the client CA", async () => {
 		const server = await startMtlsServer();
 		const result = await outcome(
-			tlsFetch(`${server.baseUrl}/v1/models`, { cert: pki!.rogueCert, key: pki!.rogueKey }),
+			tlsFetch(`${server.baseUrl}/v1/pi/models`, { cert: pki!.rogueCert, key: pki!.rogueKey }),
 		);
 		expect(result).toBe("error");
 	});
 
 	test.skipIf(!hasOpenssl)("accepts a CA-signed certificate but still requires a bearer token", async () => {
 		const server = await startMtlsServer();
-		const response = await tlsFetch(`${server.baseUrl}/v1/models`, {
+		const response = await tlsFetch(`${server.baseUrl}/v1/pi/models`, {
 			cert: pki!.clientCert,
 			key: pki!.clientKey,
 			token: null,
@@ -317,7 +317,7 @@ describe("mTLS handshake", () => {
 
 	test.skipIf(!hasOpenssl)("rejects a wrong token even with a valid certificate", async () => {
 		const server = await startMtlsServer();
-		const response = await tlsFetch(`${server.baseUrl}/v1/models`, {
+		const response = await tlsFetch(`${server.baseUrl}/v1/pi/models`, {
 			cert: pki!.clientCert,
 			key: pki!.clientKey,
 			token: "wrong-token-value",
@@ -328,13 +328,13 @@ describe("mTLS handshake", () => {
 
 	test.skipIf(!hasOpenssl)("accepts a valid certificate plus a valid bearer token", async () => {
 		const server = await startMtlsServer();
-		const response = await tlsFetch(`${server.baseUrl}/v1/models`, {
+		const response = await tlsFetch(`${server.baseUrl}/v1/pi/models`, {
 			cert: pki!.clientCert,
 			key: pki!.clientKey,
 		});
 		expect(response.status).toBe(200);
-		const body = (await response.json()) as { data: Array<{ id: string }> };
-		expect(body.data.map(entry => entry.id)).toEqual(["alpha"]);
+		const body = (await response.json()) as { models: Array<{ id: string }> };
+		expect(body.models.map(entry => entry.id)).toEqual(["alpha"]);
 
 		// Logs stay metadata-only: no token, no certificate bytes.
 		const text = JSON.stringify(server.logs);
