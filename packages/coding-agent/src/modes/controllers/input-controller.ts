@@ -2389,6 +2389,12 @@ export class InputController {
 			);
 			return;
 		}
+		if (process.env.OMP_SUSPEND === "0") {
+			this.ctx.showStatus(
+				"Suspend unavailable: OMP was launched directly (no parent shell to resume with fg). Use Esc/Ctrl+C to interrupt.",
+			);
+			return;
+		}
 
 		// Stopping the terminal driver pauses stdin, which leaves Bun with no referenced handles
 		// while the session waits on an unresolved Promise. Keep the event loop alive across

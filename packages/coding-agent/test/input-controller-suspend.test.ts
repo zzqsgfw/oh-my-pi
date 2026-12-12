@@ -58,6 +58,24 @@ describe("InputController.handleCtrlZ", () => {
 		expect(t.ctx.showError).not.toHaveBeenCalled();
 	});
 
+	it("refuses to SIGSTOP when OMP_SUSPEND=0 (no parent shell to resume)", () => {
+		const previous = process.env.OMP_SUSPEND;
+		process.env.OMP_SUSPEND = "0";
+		try {
+			const t = setup("linux", () => {
+				throw new Error("process.kill must not be called without a parent shell");
+			});
+			expect(t.killSpy).not.toHaveBeenCalled();
+			expect(t.once).not.toHaveBeenCalledWith("SIGCONT", expect.anything());
+			expect(t.ctx.suspend).not.toHaveBeenCalled();
+			expect(t.ctx.showStatus.mock.calls).toEqual([[expect.stringMatching(/no parent shell/i)]]);
+			expect(t.ctx.showError).not.toHaveBeenCalled();
+		} finally {
+			if (previous === undefined) delete process.env.OMP_SUSPEND;
+			else process.env.OMP_SUSPEND = previous;
+		}
+	});
+
 	it("SIGSTOPs the foreground process group with the terminal handed back, resuming on SIGCONT (#3461)", async () => {
 		const t = setup("linux", () => true);
 		// The resume hook is registered before the signal so a same-tick SIGCONT can't race past it.

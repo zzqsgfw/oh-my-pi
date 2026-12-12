@@ -15,6 +15,26 @@
 # preload shim alongside this file.
 set -e
 
+# Ctrl+Z is OMP's in-app suspend: it SIGSTOPs the foreground process group and
+# relies on a parent shell to resume it with `fg`. When the launcher is the
+# terminal's direct command (or a script that exec'd us), there is no shell job
+# to resume, so a suspend would strand the terminal. Mark those launches so the
+# TUI refuses the suspend instead of stopping itself.
+if [ -z "${OMP_SUSPEND+x}" ]; then
+	parent_comm=$(ps -o comm= -p "$PPID" 2>/dev/null || true)
+	parent_args=$(ps -o args= -p "$PPID" 2>/dev/null || true)
+	parent_base=${parent_comm##*/}
+	suspend_ok=0
+	case "$parent_base" in
+		bash | zsh | fish | sh | dash | ksh | tcsh | csh) suspend_ok=1 ;;
+	esac
+	# A non-interactive shell (`-c`, a script argument) has no job control.
+	case "$parent_args" in
+		*" -c "* | *" -c" | */*.sh* | *" -lc "*) suspend_ok=0 ;;
+	esac
+	[ "$suspend_ok" = 1 ] || export OMP_SUSPEND=0
+fi
+
 # OMP provider traffic is PI_PROXY-only. Standard proxy variables would leak
 # into tools, services, and Bun's native fetch; drop them for the whole OMP
 # process. A command/service that needs a proxy can still set one explicitly.
