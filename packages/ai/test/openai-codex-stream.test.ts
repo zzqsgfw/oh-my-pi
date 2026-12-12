@@ -1038,8 +1038,10 @@ describe("openai-codex streaming", () => {
 
 	it.each([
 		["the provider proxy", { PI_PROXY_CODEX_PROXY_TEST: "socks5://127.0.0.1:7890" }, "socks5://127.0.0.1:7890"],
-		["HTTPS_PROXY", { HTTPS_PROXY: "http://127.0.0.1:7890" }, "http://127.0.0.1:7890"],
-		["ALL_PROXY", { ALL_PROXY: "socks5://127.0.0.1:7891" }, "socks5://127.0.0.1:7891"],
+		// Provider traffic is PI_PROXY/PI_PROXY_<PROVIDER> only: the standard
+		// variables belong to general tools and must not reach handshakes.
+		["HTTPS_PROXY (ignored)", { HTTPS_PROXY: "http://127.0.0.1:7890" }, undefined],
+		["ALL_PROXY (ignored)", { ALL_PROXY: "socks5://127.0.0.1:7891" }, undefined],
 		[
 			"NO_PROXY bypass",
 			{ PI_PROXY_CODEX_PROXY_TEST: "http://127.0.0.1:7890", NO_PROXY: "chatgpt.com:443" },

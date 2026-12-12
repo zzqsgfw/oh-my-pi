@@ -24,18 +24,19 @@ await proxyListening.promise;
 const proxyAddress = proxy.address();
 if (!proxyAddress || typeof proxyAddress === "string") throw new Error("proxy did not bind");
 
-// Only the standard HTTPS_PROXY var is set; the provider-specific override and
-// PI_PROXY are unset, so a fix that only reads PI_PROXY would connect direct and
-// never reach this proxy.
-delete Bun.env.PI_PROXY;
+// Only PI_PROXY is set: provider traffic is OMP-specific and must not consult
+// standard HTTP(S)_PROXY/ALL_PROXY variables. The provider-specific override
+// and every standard proxy variable stay unset.
 delete Bun.env.PI_PROXY_CURSOR;
 delete Bun.env.HTTP_PROXY;
 delete Bun.env.http_proxy;
+delete Bun.env.HTTPS_PROXY;
+delete Bun.env.https_proxy;
 delete Bun.env.ALL_PROXY;
 delete Bun.env.all_proxy;
 delete Bun.env.NO_PROXY;
 delete Bun.env.no_proxy;
-Bun.env.HTTPS_PROXY = `http://127.0.0.1:${proxyAddress.port}`;
+Bun.env.PI_PROXY = `http://127.0.0.1:${proxyAddress.port}`;
 
 // TEST-NET-2 (RFC 5737) target: not local/metadata, so the proxy is not bypassed,
 // and unroutable so nothing actually connects past the proxy.
