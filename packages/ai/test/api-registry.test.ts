@@ -4,6 +4,7 @@ import {
 	clearCustomApis,
 	getCustomApi,
 	registerCustomApi,
+	unregisterCustomApi,
 	unregisterCustomApis,
 } from "@oh-my-pi/pi-ai/api-registry";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/types";
@@ -19,6 +20,20 @@ describe("custom API registry", () => {
 		expect(() => registerCustomApi("openai-responses", streamSimple)).toThrow(
 			'Cannot register custom API "openai-responses": built-in API names are reserved.',
 		);
+	});
+
+	test("unregisters one API only for its owning source", () => {
+		registerCustomApi("shared-api", streamSimple, "ext-a");
+		// Another source re-registered the same api id; the old owner must not drop it.
+		registerCustomApi("shared-api", streamSimple, "ext-b");
+		unregisterCustomApi("shared-api", "ext-a");
+		expect(getCustomApi("shared-api")?.sourceId).toBe("ext-b");
+		unregisterCustomApi("shared-api", "ext-b");
+		expect(getCustomApi("shared-api")).toBeUndefined();
+	});
+
+	test("unregisterCustomApi is a no-op when the api is already gone", () => {
+		expect(() => unregisterCustomApi("missing-api", "ext-a")).not.toThrow();
 	});
 
 	test("unregisters one source without losing the other, then clears all custom registrations", () => {

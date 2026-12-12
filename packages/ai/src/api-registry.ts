@@ -100,6 +100,20 @@ export function getCustomApi(api: string): RegisteredCustomApi | undefined {
 }
 
 /**
+ * Remove one custom API registration, but only when it still belongs to
+ * `sourceId` (both `undefined` when the registration had no source). Callers
+ * that unregister a provider use this so a shared api id is dropped only when
+ * its last owning provider is gone, and a later registration from another
+ * source is never clobbered.
+ */
+export function unregisterCustomApi(api: string, sourceId?: string): void {
+	const entry = customApiRegistry.get(api);
+	if (entry === undefined) return;
+	if (entry.sourceId !== sourceId) return;
+	customApiRegistry.delete(api);
+}
+
+/**
  * Remove all custom APIs registered by a specific source (e.g., extension path).
  */
 export function unregisterCustomApis(sourceId: string): void {

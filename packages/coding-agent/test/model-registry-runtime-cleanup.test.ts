@@ -62,7 +62,51 @@ describe("ModelRegistry runtime source cleanup", () => {
 
 		registry.unregisterProvider("runtime-provider");
 		expect(registered(registry)).toMatchObject({ model: false, key: false, oauth: false });
+		expect(getCustomApi("custom-runtime-cleanup-api")).toBeUndefined();
 		expect(registered(registry, "peer-provider").model).toBe(true);
+	});
+
+	test("keeps a custom API shared by another provider until its last user is unregistered", () => {
+		const registry = isolatedRegistry();
+		const sharedApi = (streamSimple: ProviderConfigInput["streamSimple"]): ProviderConfigInput =>
+			runtimeProvider({ api: "custom-shared-api", streamSimple });
+		registry.registerProvider(
+			"runtime-alpha",
+			sharedApi(() => ({}) as unknown as AssistantMessageEventStream),
+			sourceId,
+		);
+		registry.registerProvider(
+			"runtime-beta",
+			sharedApi(() => ({}) as unknown as AssistantMessageEventStream),
+			sourceId,
+		);
+		expect(getCustomApi("custom-shared-api")).toBeDefined();
+
+		// One remote removed: the shared api stays live for the remaining one.
+		registry.unregisterProvider("runtime-alpha");
+		expect(getCustomApi("custom-shared-api")).toBeDefined();
+		expect(registered(registry, "runtime-beta").model).toBe(true);
+
+		// The last user is gone: no stale handler is left registered.
+		registry.unregisterProvider("runtime-beta");
+		expect(getCustomApi("custom-shared-api")).toBeUndefined();
+	});
+
+	test("re-registering a provider with a new api releases the old handler", () => {
+		const registry = isolatedRegistry();
+		registry.registerProvider("runtime-provider", customApiProvider, sourceId);
+		expect(getCustomApi("custom-runtime-cleanup-api")).toBeDefined();
+
+		registry.registerProvider(
+			"runtime-provider",
+			runtimeProvider({
+				api: "custom-runtime-cleanup-api-2",
+				streamSimple: () => ({}) as unknown as AssistantMessageEventStream,
+			}),
+			sourceId,
+		);
+		expect(getCustomApi("custom-runtime-cleanup-api")).toBeUndefined();
+		expect(getCustomApi("custom-runtime-cleanup-api-2")).toBeDefined();
 	});
 
 	test("clearing several sources removes each one's providers and rebuilds the catalog once", () => {

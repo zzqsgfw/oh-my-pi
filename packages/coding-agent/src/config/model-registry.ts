@@ -2,7 +2,7 @@ import { deserialize, serialize } from "bun:jsc";
 import * as path from "node:path";
 import type { ApiKeyResolver, CredentialSource, FetchImpl, ResolvedApiKey, UsageProvider } from "@oh-my-pi/pi-ai";
 import { type AuthApiKeyOptions, type AuthPeekOptions, oauthAccountKey } from "@oh-my-pi/pi-ai/auth-storage";
-import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { registerCustomApi, unregisterCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { getProviderHooks, type ProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { registerOAuthProvider, unregisterOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
@@ -755,6 +755,10 @@ export class ModelRegistry {
 	#runtimeDiscoveries = new Map<string, NonNullable<ProviderConfigInput["discoverModels"]>>();
 	#runtimeProvidersBySource: Map<string, Set<string>> = new Map();
 	#runtimeProviderSourceByName: Map<string, string> = new Map();
+	// Custom API id registered by each provider's streamSimple config, so
+	// unregistering the provider can drop the process-global api registration
+	// once no registered provider still uses it.
+	#runtimeCustomApis: Map<string, { api: string; sourceId: string | undefined }> = new Map();
 	// Runtime model managers registered by extensions via fetchDynamicModels.
 	// Keyed by provider name; use the same SQLite cache path as builtins.
 	#runtimeModelManagers: Map<string, { options: ModelManagerOptions<Api>; sourceId: string }> = new Map();
@@ -5819,6 +5823,9 @@ export class ModelRegistry {
 		let cleared = false;
 		for (const sourceId of sourceIds) {
 			unregisterCustomApis(sourceId);
+			for (const [providerName, entry] of this.#runtimeCustomApis) {
+				if (entry.sourceId === sourceId) this.#runtimeCustomApis.delete(providerName);
+			}
 			unregisterOAuthProviders(sourceId);
 			const sourceProviders = this.#runtimeProvidersBySource.get(sourceId);
 			if (!sourceProviders || sourceProviders.size === 0) {
@@ -5863,7 +5870,41 @@ export class ModelRegistry {
 		unregisterOAuthProvider(providerName);
 		if (!this.#owner) this.#ensureFullSnapshot();
 		this.#clearRuntimeProviderState(providerName);
+		this.#releaseProviderCustomApi(providerName);
 		this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
+	}
+
+	/**
+	 * Drop the provider's custom api registration once no other registered
+	 * provider shares it. A shared api id (multiple providers of one extension)
+	 * stays registered for the providers that remain; removing the last one
+	 * removes the handler instead of leaving it live for a removed provider.
+	 */
+	#releaseProviderCustomApi(providerName: string): void {
+		const entry = this.#runtimeCustomApis.get(providerName);
+		if (entry === undefined) return;
+		this.#runtimeCustomApis.delete(providerName);
+		this.#unregisterCustomApiIfUnused(entry);
+	}
+
+	#unregisterCustomApiIfUnused(entry: { api: string; sourceId: string | undefined }): void {
+		for (const other of this.#runtimeCustomApis.values()) {
+			if (other.api === entry.api) return;
+		}
+		unregisterCustomApi(entry.api, entry.sourceId);
+	}
+
+	/**
+	 * A full re-registration that names a different custom api releases the
+	 * previous handler. Override-only registrations (baseUrl/headers without a
+	 * streamSimple api) keep it: they refine the existing provider instead of
+	 * replacing how it streams.
+	 */
+	#releaseReplacedCustomApi(providerName: string, nextApi: Api | undefined): void {
+		const previous = this.#runtimeCustomApis.get(providerName);
+		if (previous === undefined || nextApi === undefined || previous.api === nextApi) return;
+		this.#runtimeCustomApis.delete(providerName);
+		this.#unregisterCustomApiIfUnused(previous);
 	}
 
 	/**
@@ -5931,11 +5972,13 @@ export class ModelRegistry {
 			"runtime-register",
 		);
 
+		this.#releaseReplacedCustomApi(providerName, config.streamSimple && config.api ? config.api : undefined);
 		if (config.streamSimple && config.api) {
 			const streamSimple = config.streamSimple;
 			registerCustomApi(config.api, streamSimple, sourceId, (model, context, options) =>
 				streamSimple(model, context, options as SimpleStreamOptions),
 			);
+			this.#runtimeCustomApis.set(providerName, { api: config.api, sourceId });
 		}
 
 		if (config.oauth) {
