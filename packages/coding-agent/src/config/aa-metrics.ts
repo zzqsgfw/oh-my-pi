@@ -19,6 +19,13 @@ const CACHE_VERSION = 1;
 const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 30_000;
 const CACHE_PATH = path.join(homedir(), ".omp", "cache", "aa-metrics.json");
+/**
+ * Bun's test runner sets NODE_ENV=test. Tests must not read the developer's AA
+ * cache or race the module-load refresh against the public AA site: both would
+ * make model picker assertions depend on the host and the network. Production
+ * behavior is unchanged; {@link refreshAaMetrics} stays callable explicitly.
+ */
+const TEST_MODE = process.env.NODE_ENV === "test";
 
 const NEXT_PUSH = /self\.__next_f\.push\(\[1,("(?:\\.|[^"\\])*")\]\)/g;
 const EFFORT_WORDS = /\b(max|xhigh|high|medium|low|default|fallback|preview|thinking|reasoning|non-reasoning)\b/g;
@@ -193,6 +200,7 @@ function buildCache(models: unknown[], agents: unknown[]): MetricsCache {
 }
 
 function loadCache(): MetricsCache | undefined {
+	if (TEST_MODE) return undefined;
 	try {
 		const parsed = JSON.parse(readFileSync(CACHE_PATH, "utf8")) as unknown;
 		if (
@@ -302,6 +310,6 @@ export function formatAaCostPerTask(model: Model): string {
 
 // Keep the picker warm: the first process after a stale cache refreshes in the
 // background; an existing cache is used synchronously for this frame.
-if (!cache || Date.now() - cache.fetchedAt > CACHE_TTL_MS) {
+if (!TEST_MODE && (!cache || Date.now() - cache.fetchedAt > CACHE_TTL_MS)) {
 	void refreshAaMetrics().catch(() => undefined);
 }

@@ -26,6 +26,8 @@ import { sanitizeText, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspPickerGroup, TspPickerItem, TspText } from "@oh-my-pi/pi-wire";
 import {
 	buildSearchAffinity,
+	formatCostDetail,
+	formatCostPair,
 	type HeldRole,
 	hasTieredPerf,
 	heldRoles,
@@ -661,10 +663,20 @@ export class ModelBrowserState {
 		if (model.maxTokens) facts.push(`${tokenCount(model.maxTokens)} out`);
 		const taskCost = formatAaCostPerTask(model);
 		if (taskCost) facts.push(`${taskCost}/task`);
+		// AA has no measured task cost for every row; keep upstream's
+		// pricingStatus-aware token price instead of dropping the fact.
+		else facts.push(formatCostDetail(model));
 		if (model.reasoning) facts.push("reasoning");
 		if (model.input.includes("image")) facts.push("vision");
 		const int = intelligenceOf(model);
 		if (int !== undefined) facts.push(`${(options.symbol ?? glyph)("icon.intelligence")} ${int}`);
+		const measured = this.measured(item);
+		if (measured) {
+			facts.push(`~${formatTps(measured.perf.tps)}${measured.tier ? ` ${measured.tier}` : ""}`);
+			if (measured.perf.ttftMs !== null) facts.push(`${formatTtft(measured.perf.ttftMs)} ttft`);
+		} else if (model.tps != null && Number.isFinite(model.tps) && model.tps > 0) {
+			facts.push(`~${formatTps(model.tps)}`);
+		}
 		const credits = nextCreditRateNote(model);
 		if (credits) facts.push(credits);
 		if (options.description) {
@@ -698,8 +710,8 @@ export class ModelBrowserState {
 			...(this.isOverContext(item) ? { overContext: tokenCount(window) } : {}),
 			...(intelligenceOf(model) !== undefined ? { intelligence: intelligenceOf(model) } : {}),
 			...(window > 0 ? { ctx: tokenCount(window) } : {}),
-			cost: formatAaCostPerTask(model) || (isFreeModel(model) ? "free" : ""),
-			perf: { tps: "", full: "" },
+			cost: formatAaCostPerTask(model) || formatCostPair(model),
+			perf: { tps: this.perfCell(item, "tps"), full: this.perfCell(item, "full") },
 		};
 	}
 
