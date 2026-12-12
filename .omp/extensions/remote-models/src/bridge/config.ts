@@ -14,9 +14,12 @@
  * concurrency, audit and pause/resume remain enforced.
  *
  * TLS: `bridge.tls.caFile/certFile/keyFile` (absolute paths, cert/key paired)
- * carry the device mTLS identity. When the bridge section omits them the
- * top-level `tls` files are inherited, so one device certificate serves both
- * the model API and the tools route. Any configured TLS file requires `wss`.
+ * carry the device mTLS identity, and `bridge.tls.pinFile` pins the SHA-256 of
+ * the server leaf certificate (DER), exactly like the model endpoint's
+ * `tls.pinFile`. When the bridge section omits them the top-level `tls` files
+ * are inherited, so one device certificate and one pin serve both the model
+ * API and the tools route. Any configured TLS file, including a pin alone,
+ * requires `wss`.
  */
 import * as path from "node:path";
 import { isRecord } from "./protocol";
@@ -27,6 +30,12 @@ export interface BridgeTlsConfig {
 	certFile?: string;
 	/** PEM private key for `certFile` (requires certFile). */
 	keyFile?: string;
+	/**
+	 * SHA-256 hex fingerprint of the edge's server leaf certificate (DER),
+	 * one fingerprint per file. A mismatch rejects the WebSocket handshake
+	 * even when the certificate chains to a trusted CA.
+	 */
+	pinFile?: string;
 	rejectUnauthorized?: boolean;
 }
 
@@ -35,6 +44,7 @@ export interface BridgeTlsFallback {
 	caFile?: string;
 	certFile?: string;
 	keyFile?: string;
+	pinFile?: string;
 }
 
 /**
@@ -270,9 +280,15 @@ export function parseBridgeGuard(raw: unknown): BridgeGuardConfig | undefined {
 	return { classifier };
 }
 
-/** True when the bridge presents any TLS material (CA or client identity). */
+/** True when the bridge presents any TLS material (CA, client identity or pin). */
 export function bridgeTlsConfigured(tls: BridgeTlsConfig | undefined): boolean {
-	return tls !== undefined && (tls.caFile !== undefined || tls.certFile !== undefined || tls.keyFile !== undefined);
+	return (
+		tls !== undefined &&
+		(tls.caFile !== undefined ||
+			tls.certFile !== undefined ||
+			tls.keyFile !== undefined ||
+			tls.pinFile !== undefined)
+	);
 }
 
 /** Hostnames that may use plain ws with `allowInsecureWs` (development). */
@@ -291,7 +307,7 @@ function assertBridgeTransport(url: URL, tls: BridgeTlsConfig | undefined, allow
 		throw new Error("url must use wss or ws");
 	}
 	if (bridgeTlsConfigured(tls) && url.protocol !== "wss:") {
-		throw new Error("url must use wss when tls.caFile/tls.certFile/tls.keyFile is configured");
+		throw new Error("url must use wss when tls.caFile/tls.certFile/tls.keyFile/tls.pinFile is configured");
 	}
 	if (url.protocol === "ws:") {
 		if (!allowInsecureWs) {
@@ -304,9 +320,9 @@ function assertBridgeTransport(url: URL, tls: BridgeTlsConfig | undefined, allow
 }
 
 /**
- * Parse `bridge.tls`, inheriting top-level device TLS files when the bridge
- * section does not set its own. Paths must be absolute and certFile/keyFile
- * must stay paired after inheritance.
+ * Parse `bridge.tls`, inheriting top-level device TLS files (including
+ * `pinFile`) when the bridge section does not set its own. Paths must be
+ * absolute and certFile/keyFile must stay paired after inheritance.
  */
 export function parseBridgeTls(raw: unknown, fallback?: BridgeTlsFallback): BridgeTlsConfig | undefined {
 	if (raw === undefined && fallback === undefined) return undefined;
@@ -323,21 +339,39 @@ export function parseBridgeTls(raw: unknown, fallback?: BridgeTlsFallback): Brid
 	if (keyFile !== undefined && !path.isAbsolute(keyFile)) {
 		throw new Error("tls.keyFile must be an absolute path");
 	}
+	let pinFile = optionalString(record, "pinFile");
+	if (pinFile !== undefined && !path.isAbsolute(pinFile)) {
+		throw new Error("tls.pinFile must be an absolute path");
+	}
 
 	caFile ??= fallback?.caFile;
 	certFile ??= fallback?.certFile;
 	keyFile ??= fallback?.keyFile;
+	pinFile ??= fallback?.pinFile;
 	if ((certFile === undefined) !== (keyFile === undefined)) {
 		throw new Error("tls.certFile and tls.keyFile must be provided together");
 	}
-	if (raw === undefined && caFile === undefined && certFile === undefined && keyFile === undefined) {
+	if (
+		raw === undefined &&
+		caFile === undefined &&
+		certFile === undefined &&
+		keyFile === undefined &&
+		pinFile === undefined
+	) {
 		return undefined;
 	}
 
-	const tls: BridgeTlsConfig = { rejectUnauthorized: optionalBool(record, "rejectUnauthorized", true) };
+	const rejectUnauthorized = optionalBool(record, "rejectUnauthorized", true);
+	// A pin is a hard transport requirement. Allowing rejectUnauthorized:false
+	// would let the runtime skip checkServerIdentity and silently bypass it.
+	if (pinFile !== undefined && !rejectUnauthorized) {
+		throw new Error("tls.rejectUnauthorized cannot be false when tls.pinFile is set");
+	}
+	const tls: BridgeTlsConfig = { rejectUnauthorized };
 	if (caFile !== undefined) tls.caFile = caFile;
 	if (certFile !== undefined) tls.certFile = certFile;
 	if (keyFile !== undefined) tls.keyFile = keyFile;
+	if (pinFile !== undefined) tls.pinFile = pinFile;
 	return tls;
 }
 

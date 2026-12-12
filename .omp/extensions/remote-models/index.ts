@@ -258,6 +258,15 @@ const STAGE_ORDER: readonly ConnectProgress["stage"][] = [
 	"health",
 	"local",
 ];
+/**
+ * `build` only runs when the local artifacts are stale/missing; keep it out of
+ * the tree until it emits an event so attach/normal connects are unchanged.
+ */
+const STAGE_ORDER_WITH_BUILD: readonly ConnectProgress["stage"][] = ["build", ...STAGE_ORDER];
+
+function stageOrder(stages: readonly ConnectProgress[]): readonly ConnectProgress["stage"][] {
+	return stages.some(event => event.stage === "build") ? STAGE_ORDER_WITH_BUILD : STAGE_ORDER;
+}
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const ANSI = {
@@ -311,6 +320,7 @@ interface TaskChild {
 }
 
 const ACTIVE_FALLBACK: Record<ConnectProgress["stage"], string> = {
+	build: "verify/build local artifacts",
 	ssh: "connect to relay",
 	upload: "upload artifacts",
 	certs: "prepare certificates",
@@ -331,6 +341,7 @@ function taskMark(state: TaskState, live: boolean, frame: number): string {
 }
 
 const STAGE_TOTAL: Record<ConnectProgress["stage"], number> = {
+	build: 2,
 	ssh: 4,
 	upload: 0,
 	certs: 6,
@@ -418,9 +429,8 @@ function formatTaskTree(
 	const frame = options.frame ?? 0;
 	const latest = new Map<ConnectProgress["stage"], ConnectProgress>();
 	for (const event of stages) latest.set(event.stage, event);
-	const present = options.includePending
-		? STAGE_ORDER
-		: STAGE_ORDER.filter(stage => latest.has(stage));
+	const order = stageOrder(stages);
+	const present = options.includePending ? order : order.filter(stage => latest.has(stage));
 	const artifacts = uploadArtifacts(stages);
 	const lines: string[] = [];
 	for (const [index, stage] of present.entries()) {
@@ -470,9 +480,10 @@ function formatLiveTaskTree(
 	const artifacts = uploadArtifacts(stages);
 	const header = `${ANSI.bold}${ANSI.cyan}${SPINNER_FRAMES[frame % SPINNER_FRAMES.length]} connect${ANSI.reset} ${ANSI.dim}${current} · ${elapsedSeconds}s${ANSI.reset}`;
 	const lines = [header];
-	for (const [index, stage] of STAGE_ORDER.entries()) {
+	const order = stageOrder(stages);
+	for (const [index, stage] of order.entries()) {
 		const event = latest.get(stage);
-		const lastStage = index === STAGE_ORDER.length - 1;
+		const lastStage = index === order.length - 1;
 		const branch = lastStage ? "└─" : "├─";
 		const state: TaskState =
 			event === undefined ? "pending" : event.status === "start" ? "active" : event.status;
@@ -641,11 +652,18 @@ export default async function remoteModelsExtension(
 	 * OMP's model registry must re-run runtime discovery. The extension's own
 	 * ModelDiscovery cache is not the registry the `/switch` picker reads.
 	 */
-	const refreshOmpModelCatalog = async (ctx: ExtensionCommandContext): Promise<void> => {
+	const refreshOmpModelCatalog = async (ctx: ExtensionCommandContext, provider?: string): Promise<void> => {
 		const registry = ctx.modelRegistry;
-		if (registry === undefined || typeof registry.refreshRuntimeProviders !== "function") return;
+		if (registry === undefined) return;
 		try {
-			await registry.refreshRuntimeProviders("online");
+			// A login/connect changes one remote's credentials; refresh that provider
+			// directly so the picker sees the new roster even when other runtime
+			// providers have fresh caches.
+			if (provider !== undefined && typeof registry.refreshProvider === "function") {
+				await registry.refreshProvider(provider, "online");
+			} else if (typeof registry.refreshRuntimeProviders === "function") {
+				await registry.refreshRuntimeProviders("online");
+			}
 		} catch (error) {
 			pi.logger.error(`[remote-models] model registry refresh failed: ${errorMessage(error)}`);
 		}
@@ -656,9 +674,14 @@ export default async function remoteModelsExtension(
 		// Status refreshes the model rosters (cache-respecting); `discovery`
 		// forces a probe. Neither prints token or certificate material.
 		await runtime.refreshModels(filter, { force });
-		// `discovery` is also the manual repair path for `/switch`: refresh
-		// OMP's own registry after the extension cache has the new roster.
-		if (force) await refreshOmpModelCatalog(ctx);
+		// Every status/discovery read must reach OMP's own registry too: `/switch`
+		// and `/model` never call /remote-models themselves. Refresh the selected
+		// remote(s) provider-specifically so a changed relay roster becomes visible
+		// without a second manual command.
+		const remotes = runtime.statusView().remotes;
+		const selected = filter === undefined ? remotes : remotes.filter(remote => remote.id === filter);
+		if (selected.length === 0) await refreshOmpModelCatalog(ctx);
+		else for (const remote of selected) await refreshOmpModelCatalog(ctx, remote.provider);
 		const result = formatRuntimeStatus(runtime.statusView(), {
 			...(filter === undefined ? {} : { remote: filter }),
 			detail: force || filter !== undefined,
@@ -803,7 +826,7 @@ export default async function remoteModelsExtension(
 			warnings.push(`inventory reload failed: ${errorMessage(error)}`);
 		}
 		await runtime.refreshModels(result.remoteId, { force: true }).catch(() => {});
-		await refreshOmpModelCatalog(ctx);
+		await refreshOmpModelCatalog(ctx, result.provider);
 
 		const view = runtime.statusView().remotes.find(remote => remote.id === result.remoteId);
 		for (const failure of [view?.providerError, view?.proxyError, view?.staleError]) {
@@ -1103,13 +1126,6 @@ export default async function remoteModelsExtension(
 				{
 					onStdout: chunk => stdout.push(chunk),
 					onStderr: chunk => stderr.push(chunk),
-					onSuccess: async loginResult => {
-						// Model catalog may have changed with the new relay login;
-						// refresh both the extension cache and OMP's model registry so
-						// `/switch` sees the new provider roster.
-						await runtime.refreshModels(loginResult.remoteId, { force: true });
-						await refreshOmpModelCatalog(ctx);
-					},
 				},
 			);
 		} catch (error) {
@@ -1129,6 +1145,12 @@ export default async function remoteModelsExtension(
 		} finally {
 			unsubscribeInput?.();
 		}
+		// A successful relay login changes the remote's provider roster; refresh
+		// both the extension cache and OMP's registry before reporting success.
+		await runtime.refreshModels(entry.id, { force: true }).catch(error => {
+			pi.logger.error(`[remote-models] login discovery failed for "${entry.id}": ${errorMessage(error)}`);
+		});
+		await refreshOmpModelCatalog(ctx, entry.provider);
 		clearProgress(ctx);
 		stdout.flush();
 		stderr.flush();
@@ -1185,6 +1207,7 @@ export default async function remoteModelsExtension(
 		await runtime.ensureLoaded();
 		const result = await runtime.remove(remoteId);
 		if (result.ok) {
+			await refreshOmpModelCatalog(ctx);
 			report(ctx, `remote-models: removed "${remoteId}" and unregistered its providers`);
 			return;
 		}

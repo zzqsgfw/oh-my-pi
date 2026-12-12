@@ -134,3 +134,63 @@ describe("bridge transport floor", () => {
 		).toThrow(/wss when tls/);
 	});
 });
+
+describe("bridge TLS certificate pin", () => {
+	const PIN = "/tmp/remote-models-test/server.pin";
+
+	test("parses an absolute pinFile into the returned tls object", () => {
+		const config = parseBridgeConfig({ ...TOOLS, tls: { pinFile: PIN } });
+		expect(config.tls).toEqual({ rejectUnauthorized: true, pinFile: PIN });
+	});
+
+	test("inherits the top-level pin when the bridge section omits it", () => {
+		const inherited = parseBridgeConfig(
+			{ ...TOOLS },
+			{
+				caFile: "/tmp/remote-models-test/ca.pem",
+				certFile: "/tmp/remote-models-test/client.pem",
+				keyFile: "/tmp/remote-models-test/client.key",
+				pinFile: PIN,
+			},
+		);
+		expect(inherited.tls).toEqual({
+			rejectUnauthorized: true,
+			caFile: "/tmp/remote-models-test/ca.pem",
+			certFile: "/tmp/remote-models-test/client.pem",
+			keyFile: "/tmp/remote-models-test/client.key",
+			pinFile: PIN,
+		});
+	});
+
+	test("a bridge tls pin overrides the inherited top-level pin", () => {
+		const config = parseBridgeConfig(
+			{ ...TOOLS, tls: { pinFile: "/tmp/remote-models-test/bridge.pin" } },
+			{ pinFile: PIN },
+		);
+		expect(config.tls?.pinFile).toBe("/tmp/remote-models-test/bridge.pin");
+	});
+
+	test("a pin-only configuration counts as TLS and still requires wss", () => {
+		expect(() =>
+			parseBridgeConfig({
+				...TOOLS,
+				url: "ws://127.0.0.1:8789/v1/tools/bridge",
+				allowInsecureWs: true,
+				tls: { pinFile: PIN },
+			}),
+		).toThrow(/wss when tls/);
+	});
+
+	test("rejects a relative pinFile and keeps certFile/keyFile paired", () => {
+		expect(() => parseBridgeConfig({ ...TOOLS, tls: { pinFile: "server.pin" } })).toThrow(/absolute path/);
+		expect(() =>
+			parseBridgeConfig({ ...TOOLS, tls: { pinFile: PIN, certFile: "/tmp/remote-models-test/client.pem" } }),
+		).toThrow(/provided together/);
+	});
+
+	test("rejects disabling certificate checks when a pin is configured", () => {
+		expect(() =>
+			parseBridgeConfig({ ...TOOLS, tls: { pinFile: PIN, rejectUnauthorized: false } }),
+		).toThrow(/rejectUnauthorized cannot be false/);
+	});
+});

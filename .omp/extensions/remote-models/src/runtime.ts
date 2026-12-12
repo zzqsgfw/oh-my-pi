@@ -305,10 +305,12 @@ function addEntryWatchDirs(dirs: Set<string>, entry: RemoteEntry): void {
 	addFileDir(dirs, entry.tls?.caFile);
 	addFileDir(dirs, entry.tls?.certFile);
 	addFileDir(dirs, entry.tls?.keyFile);
+	addFileDir(dirs, entry.tls?.pinFile);
 	addFileDir(dirs, entry.bridge.tokenFile);
 	addFileDir(dirs, entry.bridge.tls?.caFile);
 	addFileDir(dirs, entry.bridge.tls?.certFile);
 	addFileDir(dirs, entry.bridge.tls?.keyFile);
+	addFileDir(dirs, entry.bridge.tls?.pinFile);
 }
 
 // ---------------------------------------------------------------------------
@@ -782,7 +784,12 @@ export class RemoteRuntime {
 
 	async #prepareRemote(entry: RemoteEntry, old: RemoteState | undefined): Promise<RemoteState> {
 		const token = await this.#tokenState(entry.tokenEnv, entry.tokenFile);
-		const tlsSignature = await this.#signature([entry.tls?.caFile, entry.tls?.certFile, entry.tls?.keyFile]);
+		const tlsSignature = await this.#signature([
+			entry.tls?.caFile,
+			entry.tls?.certFile,
+			entry.tls?.keyFile,
+			entry.tls?.pinFile,
+		]);
 		const needProxy = tlsFilesConfigured(entry.tls);
 		// Advisory: insecure modes or symlinked token/cert files never block
 		// the provider; they are surfaced in status and connect warnings.
@@ -1042,7 +1049,12 @@ export class RemoteRuntime {
 			});
 		}
 
-		const tlsSignature = await this.#signature([config.tls?.caFile, config.tls?.certFile, config.tls?.keyFile]);
+		const tlsSignature = await this.#signature([
+			config.tls?.caFile,
+			config.tls?.certFile,
+			config.tls?.keyFile,
+			config.tls?.pinFile,
+		]);
 		const tokenValue =
 			resolvedToken ?? (section.tokenEnv === undefined ? undefined : this.#env[section.tokenEnv]?.trim());
 		// Full identity: remote id + complete config digest (policy included)
@@ -1111,9 +1123,11 @@ export class RemoteRuntime {
 			[entry.tls?.caFile, "tls.caFile"],
 			[entry.tls?.certFile, "tls.certFile"],
 			[entry.tls?.keyFile, "tls.keyFile"],
+			[entry.tls?.pinFile, "tls.pinFile"],
 			[entry.bridge.tls?.caFile, "bridge.tls.caFile"],
 			[entry.bridge.tls?.certFile, "bridge.tls.certFile"],
 			[entry.bridge.tls?.keyFile, "bridge.tls.keyFile"],
+			[entry.bridge.tls?.pinFile, "bridge.tls.pinFile"],
 		];
 		const warnings: string[] = [];
 		const seen = new Set<string>();
@@ -1141,6 +1155,7 @@ export class RemoteRuntime {
 				caFile: tls?.caFile,
 				certFile: tls?.certFile,
 				keyFile: tls?.keyFile,
+				pinFile: tls?.pinFile,
 				keyTag,
 			});
 			return { proxy: { keyTag, remoteBaseUrl, handle: acquired.handle, release: acquired.release } };

@@ -9,8 +9,10 @@
  * unchanged. The provider then points at the local proxy.
  *
  * `ca` verifies the gateway; `cert`/`key` are the client certificate pair for
- * mTLS. When the gateway rejects the handshake (for example because the pair
- * is missing), the proxy answers 502, records a coarse reason in its stats and
+ * mTLS; `pinFile` carries the SHA-256 of the gateway's leaf certificate (DER)
+ * so a different certificate is rejected even when it chains to the same CA.
+ * When the gateway rejects the handshake (for example because the pair is
+ * missing), the proxy answers 502, records a coarse reason in its stats and
  * the status command reports it — a TLS downgrade is never silent.
  *
  * The proxy is a process-level singleton keyed by remote base URL + TLS files:
@@ -19,6 +21,7 @@
  */
 import * as path from "node:path";
 import type { BunFile } from "bun";
+import { buildCertPinCheck, normalizeCertPin } from "./cert-pin";
 
 export interface TlsProxyOptions {
 	/** Remote http(s) base URL, path prefix included. */
@@ -29,6 +32,13 @@ export interface TlsProxyOptions {
 	certFile?: string;
 	/** Absolute path to the PEM private key for `certFile`. */
 	keyFile?: string;
+	/**
+	 * Absolute path to a file holding the SHA-256 hex fingerprint of the
+	 * remote leaf certificate (DER). When set, the chain must verify and the
+	 * leaf must match byte for byte, so a different certificate issued under
+	 * the same CA is rejected.
+	 */
+	pinFile?: string;
 	/**
 	 * Opaque identity of the loaded TLS material, normally a digest of the
 	 * file contents. It participates in the registry key, so rotated
@@ -44,6 +54,7 @@ export interface TlsProxyFiles {
 	caFile?: string;
 	certFile?: string;
 	keyFile?: string;
+	pinFile?: string;
 }
 
 export interface TlsProxyStats {
@@ -61,6 +72,7 @@ export interface TlsProxyHandle {
 	readonly caFile?: string;
 	readonly certFile?: string;
 	readonly keyFile?: string;
+	readonly pinFile?: string;
 	/** True when the proxy presents a client certificate pair. */
 	readonly mtls: boolean;
 	stats(): TlsProxyStats;
@@ -107,8 +119,13 @@ export async function startTlsProxy(options: TlsProxyOptions): Promise<TlsProxyH
 	if (remote.protocol !== "https:") {
 		throw new Error("remoteBaseUrl must use https when TLS files are configured");
 	}
-	if (options.caFile === undefined && options.certFile === undefined && options.keyFile === undefined) {
-		throw new Error("tls proxy requires caFile, certFile or keyFile");
+	if (
+		options.caFile === undefined &&
+		options.certFile === undefined &&
+		options.keyFile === undefined &&
+		options.pinFile === undefined
+	) {
+		throw new Error("tls proxy requires caFile, certFile, keyFile or pinFile");
 	}
 	if ((options.certFile === undefined) !== (options.keyFile === undefined)) {
 		throw new Error("certFile and keyFile must be provided together");
@@ -116,10 +133,12 @@ export async function startTlsProxy(options: TlsProxyOptions): Promise<TlsProxyH
 	await requireTlsFile(options.caFile, "caFile");
 	await requireTlsFile(options.certFile, "certFile");
 	await requireTlsFile(options.keyFile, "keyFile");
+	const pin = await readPinFile(options.pinFile);
 
 	const remoteOrigin = remote.origin;
 	const remotePath = remote.pathname.replace(/\/+$/, "");
 	const tlsOptions = buildTlsFetchOptions(options);
+	if (pin !== undefined) tlsOptions.checkServerIdentity = buildCertPinCheck(pin);
 	const mtls = options.certFile !== undefined && options.keyFile !== undefined;
 	let requests = 0;
 	let failures = 0;
@@ -197,6 +216,7 @@ export async function startTlsProxy(options: TlsProxyOptions): Promise<TlsProxyH
 		caFile: options.caFile,
 		certFile: options.certFile,
 		keyFile: options.keyFile,
+		pinFile: options.pinFile,
 		mtls,
 		stats: () => {
 			const stats: TlsProxyStats = { requests, failures };
@@ -224,12 +244,31 @@ async function requireTlsFile(file: string | undefined, label: string): Promise<
 }
 
 /**
+ * Read and validate the pinned leaf fingerprint. A missing, unreadable or
+ * malformed pin file is a startup error: it must never degrade to CA-only
+ * verification.
+ */
+async function readPinFile(file: string | undefined): Promise<string | undefined> {
+	const bunFile = await requireTlsFile(file, "pinFile");
+	if (bunFile === undefined) return undefined;
+	let text: string;
+	try {
+		text = await bunFile.text();
+	} catch {
+		throw new Error("pinFile does not exist or is not readable");
+	}
+	return normalizeCertPin(text, "pinFile");
+}
+
+/**
  * Reduce a fetch failure to a status-safe reason. TLS handshake failures name
  * the likely cause (missing mTLS material, rejected client certificate) so a
  * misconfigured connection is visible in `/remote-models status`.
  */
 function failureSummary(error: unknown, mtls: boolean): string {
 	const code = errorCode(error);
+	if (code === "CERT_PIN_MISMATCH") return "remote server certificate does not match tls.pinFile (possible MITM)";
+	if (code === "CERT_PIN_MISSING") return "remote server certificate has no DER encoding to pin";
 	if (code !== undefined && TLS_ERROR_CODE.test(code)) {
 		return mtls
 			? `TLS handshake failed (${code}); the gateway may reject the client certificate or CA`
@@ -270,7 +309,9 @@ export class TlsProxyRegistry {
 	readonly #entries = new Map<string, ProxyEntry>();
 
 	static key(remoteBaseUrl: string, files: TlsProxyFiles, keyTag?: string): string {
-		return `${remoteBaseUrl}\n${files.caFile ?? ""}\n${files.certFile ?? ""}\n${files.keyFile ?? ""}\n${keyTag ?? ""}`;
+		return `${remoteBaseUrl}\n${files.caFile ?? ""}\n${files.certFile ?? ""}\n${files.keyFile ?? ""}\n${
+			files.pinFile ?? ""
+		}\n${keyTag ?? ""}`;
 	}
 
 	async acquire(options: TlsProxyOptions): Promise<{ handle: TlsProxyHandle; release: () => void }> {

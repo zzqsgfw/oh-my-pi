@@ -17,28 +17,47 @@
  *
  * v7 install pipeline (docs/custom/uk-relay.md §5):
  *
- *   ssh preflight → upload the two precompiled binaries (`omp-relay`,
- *   `omp-auth`) and the `pi_natives` addon → generate CA/certificates/tokens →
- *   back up and stop the legacy layout, install the four `omp-relay-*` units,
- *   config, env files and TLS material → smoke → write the install manifest
- *   and the local inventory entry.
+ *   local build preflight (concurrent with the ssh preflight) → ssh preflight
+ *   → upload the two precompiled binaries (`omp-relay`, `omp-auth`) and the
+ *   `pi_natives` addon → generate CA/certificates/tokens → back up and stop
+ *   the legacy layout, install the four `omp-relay-*` units, config, env files
+ *   and TLS material → smoke → write the install manifest and the local
+ *   inventory entry.
  *
- * There is no remote build step: connect only ever uploads the local
- * `packages/remote-models/dist/omp-relay`, `dist/omp-auth` and the native
- * addon selected from the local machine. Binaries whose installed sha256
- * already matches are re-used (copied on the relay) instead of re-uploaded.
+ * There is no remote build step. Before uploading, connect verifies the
+ * recorded sha256 of every relay/auth source input, the installed
+ * `@oh-my-pi/pi-natives` version, and the artifact hashes. Uncommitted source
+ * edits are detected this way. Only stale targets are built locally by
+ * `bun run build:local --targets ...` (never remotely), and the upload waits
+ * for that build. Binaries whose installed sha256 already matches are re-used
+ * (copied on the relay) instead of re-uploaded.
  *
  * Everything is injectable for tests: `runner` (spawn/exec seam), `fetchImpl`
- * (no real network), remote home, dist binary/addon paths. Tests use fake
- * hosts, fake credentials and a fake fetch; no relay is contacted.
+ * (no real network), remote home, build directory/artifact paths, `gitHead` and
+ * `buildArtifacts`. Explicit `relayBinary`/`authBinary`/`addonBinary` overrides
+ * (or `prebuilt: true`) skip the freshness check and local build. Tests use
+ * fake hosts, fake credentials and a fake fetch; no relay is contacted.
  */
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import { createConnection, isIP } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import {
+	addonMatchesVersion,
+	addonStamps,
+	defaultGitHead,
+	defaultLocalArtifactBuilder,
+	ensureLocalArtifacts,
+	inspectLocalArtifacts,
+	localArtifactPaths,
+	sha256File,
+	type BuildManifest,
+	type LocalArtifactBuilder,
+	type LocalArtifactPaths,
+} from "./build";
 import { inspectSecretFile } from "./file-permissions";
 import {
 	loadAllRemotes,
@@ -226,6 +245,7 @@ export type ConnectErrorCode =
 	| "ssh"
 	| "unsupported-host"
 	| "missing-config"
+	| "build"
 	| "upload"
 	| "cert"
 	| "install"
@@ -246,7 +266,7 @@ export class ConnectError extends Error {
 }
 
 export type ConnectMode = "install" | "attach";
-export type ConnectStageName = "ssh" | "upload" | "certs" | "install" | "health" | "local";
+export type ConnectStageName = "build" | "ssh" | "upload" | "certs" | "install" | "health" | "local";
 export type ConnectStageStatus = "start" | "done" | "error";
 
 /** One staged progress event. Messages never contain tokens or certificate material. */
@@ -275,7 +295,7 @@ export interface ConnectCertFiles {
 
 /** Callbacks used while connect runs. */
 export interface ConnectCallbacks {
-	/** Staged progress: ssh → upload → certs → install → health → local. */
+	/** Staged progress: build → ssh → upload → certs → install → health → local. */
 	onProgress?: (event: ConnectProgress) => void;
 	/** Byte-level rsync progress; high frequency, never persisted in `stages`. */
 	onTransfer?: (progress: TransferProgress) => void;
@@ -412,12 +432,25 @@ export interface ConnectOptions {
 	env?: Record<string, string | undefined>;
 	/** Remote inventory home override (`OMP_REMOTE_HOME` equivalent). */
 	home?: string;
-	/** Local compiled relay binary; defaults to packages/remote-models/dist/omp-relay. */
-	distRelay?: string;
-	/** Local compiled auth binary; defaults to packages/remote-models/dist/omp-auth. */
-	distAuth?: string;
-	/** Local `pi_natives` addon; defaults to ~/.omp/natives/<pi-natives version>/** then packages/natives/native. */
+	/** Local compiled relay binary; defaults to packages/remote-models/build/omp-relay. An explicit path skips the local build preflight. */
+	relayBinary?: string;
+	/** Local compiled auth binary; defaults to packages/remote-models/build/omp-auth. An explicit path skips the local build preflight. */
+	authBinary?: string;
+	/** Local `pi_natives` addon; defaults to the build-staged copy. An explicit path skips the local build preflight. */
 	addonBinary?: string;
+	/**
+	 * Trust prebuilt artifacts: skip the manifest freshness check and local
+	 * build. The addon still must carry the expected pi-natives version stamp.
+	 */
+	prebuilt?: boolean;
+	/** Repository root used for `git rev-parse HEAD`; defaults to this checkout. */
+	repoRoot?: string;
+	/** Directory holding the uploadable artifacts and build.json; defaults to packages/remote-models/build. */
+	buildDir?: string;
+	/** Source HEAD seam; defaults to `git rev-parse HEAD` in `repoRoot`. */
+	gitHead?: () => Promise<string>;
+	/** Local artifact builder seam; defaults to spawning `bun run build:local`. */
+	buildArtifacts?: LocalArtifactBuilder;
 	sshPath?: string;
 	rsyncPath?: string;
 	opensslPath?: string;
@@ -707,65 +740,35 @@ async function writeLocalFile(file: string, data: string | Buffer, mode: number)
 	}
 }
 
-async function hashFile(file: string): Promise<string> {
-	const hash = createHash("sha256");
-	const stream = (await import("node:fs")).createReadStream(file);
-	await new Promise<void>((resolve, reject) => {
-		stream.on("data", chunk => hash.update(chunk));
-		stream.on("error", reject);
-		stream.on("end", resolve);
-	});
-	return hash.digest("hex");
-}
-
-/** Repository-relative default binary locations. */
-function defaultDistRelay(): string {
-	return path.resolve(import.meta.dir, "../../../../packages/remote-models/dist/omp-relay");
-}
-
-function defaultDistAuth(): string {
-	return path.resolve(import.meta.dir, "../../../../packages/remote-models/dist/omp-auth");
-}
-
-/** Recursively collect files named `name` under `dir` (sorted, deterministic). */
-async function findFilesNamed(dir: string, name: string): Promise<string[]> {
-	let entries;
-	try {
-		entries = await fs.readdir(dir, { withFileTypes: true });
-	} catch {
-		return [];
-	}
-	const files: string[] = [];
-	for (const entry of entries) {
-		const full = path.join(dir, entry.name);
-		if (entry.isDirectory()) {
-			files.push(...(await findFilesNamed(full, name)));
-		} else if (entry.isFile() && entry.name === name) {
-			files.push(full);
-		}
-	}
-	return files.sort();
-}
+/** Repository-relative default artifact locations. */
+const REMOTE_MODELS_PACKAGE_DIR = path.resolve(import.meta.dir, "../../../../packages/remote-models");
+const REMOTE_MODELS_REPO_ROOT = path.resolve(REMOTE_MODELS_PACKAGE_DIR, "../..");
 
 /**
- * Locate the native addon the compiled `omp-auth` needs:
- *   1. ~/.omp/natives/<pi-natives version>/pi_natives.linux-x64.node,
- *   2. any nested copy under ~/.omp/natives/<pi-natives version>/**,
- *   3. packages/natives/native/pi_natives.linux-x64.node.
+ * Locate the native addon the compiled `omp-auth` needs. Only the build-staged
+ * copy is accepted; the source tree's `packages/natives/native` cache is never
+ * an upload source. The addon must carry the exact `@oh-my-pi/pi-natives`
+ * version stamp, otherwise connect reports why it cannot upload it.
  */
-async function findLocalAddon(env: Record<string, string | undefined>): Promise<string> {
-	const versionDir = path.join(homeDirFromEnv(env), ".omp", "natives", ADDON_VERSION);
-	const candidates = [path.join(versionDir, ADDON_FILENAME)];
-	for (const nested of await findFilesNamed(versionDir, ADDON_FILENAME)) {
-		if (!candidates.includes(nested)) candidates.push(nested);
+async function findLocalAddon(paths: LocalArtifactPaths): Promise<string> {
+	const candidate = paths.addon;
+	let bytes: Buffer;
+	try {
+		bytes = await fs.readFile(candidate);
+	} catch {
+		throw new ConnectError(
+			`native addon ${ADDON_FILENAME} is missing from the build directory (${candidate}); ` +
+				"run `bun run build:local` in packages/remote-models",
+			"build",
+		);
 	}
-	candidates.push(path.resolve(import.meta.dir, "../../../../packages/natives/native", ADDON_FILENAME));
-	for (const candidate of candidates) {
-		if (await fileExists(candidate)) return candidate;
-	}
+	if (addonMatchesVersion(bytes, ADDON_VERSION)) return candidate;
+	const stamps = addonStamps(bytes);
 	throw new ConnectError(
-		`native addon ${ADDON_FILENAME} not found; looked in ${candidates.join(", ")}`,
-		"invalid-target",
+		`native addon ${candidate} is ` +
+			`${stamps.length === 0 ? "unstamped" : `stamped for ${stamps.join(", ")}`}; ` +
+			`expected @oh-my-pi/pi-natives ${ADDON_VERSION}. Run \`bun run build:local\` in packages/remote-models.`,
+		"build",
 	);
 }
 
@@ -1417,21 +1420,24 @@ function buildRemoteEntry(input: {
 	existing: RemoteEntry | undefined;
 	baseUrl: string;
 	tokenFile: string;
-	tls: { caFile: string; certFile: string; keyFile: string };
+	tls: { caFile: string; certFile: string; keyFile: string; pinFile?: string };
 	ssh: RemoteSshEntry | undefined;
 	bridge?: RemoteEntry["bridge"];
 	install?: RemoteInstallEntry;
 }): RemoteEntry {
+	const tls: NonNullable<RemoteEntry["tls"]> = {
+		caFile: input.tls.caFile,
+		certFile: input.tls.certFile,
+		keyFile: input.tls.keyFile,
+	};
+	if (input.tls.pinFile !== undefined) tls.pinFile = input.tls.pinFile;
+	else if (input.existing?.tls?.pinFile !== undefined) tls.pinFile = input.existing.tls.pinFile;
 	const entry: RemoteEntry = {
 		id: input.context.id,
 		provider: input.context.provider,
 		baseUrl: input.baseUrl,
 		tokenFile: input.tokenFile,
-		tls: {
-			caFile: input.tls.caFile,
-			certFile: input.tls.certFile,
-			keyFile: input.tls.keyFile,
-		},
+		tls,
 		bridge: input.bridge ?? input.existing?.bridge ?? { enabled: false },
 	};
 	if (input.ssh !== undefined) entry.ssh = input.ssh;
@@ -2536,7 +2542,7 @@ async function stageArtifact(input: {
 }): Promise<boolean> {
 	const { context, conn, stage, artifact } = input;
 	const reporter = context.reporter;
-	const localHash = await hashFile(artifact.local);
+	const localHash = await sha256File(artifact.local);
 	const stat = await fs.stat(artifact.local);
 	const size = formatUploadSize(stat.size);
 	const stagedPath = `${stage}/${artifact.staged}`;
@@ -2585,8 +2591,8 @@ async function uploadStage(input: {
 	context: ConnectContext;
 	conn: SshConnection;
 	stage: string;
-	distRelay: string;
-	distAuth: string;
+	relayBinary: string;
+	authBinary: string;
 	addon: string;
 	serviceHome: string;
 	uploadConcurrency?: number;
@@ -2594,8 +2600,8 @@ async function uploadStage(input: {
 	const { context, conn, stage } = input;
 	const uploadTimeoutMs = context.options.uploadTimeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS;
 	const artifacts: UploadArtifact[] = [
-		{ label: "omp-relay", local: input.distRelay, installed: REMOTE_RELAY_BINARY, staged: "omp-relay" },
-		{ label: "omp-auth", local: input.distAuth, installed: REMOTE_AUTH_BINARY, staged: "omp-auth" },
+		{ label: "omp-relay", local: input.relayBinary, installed: REMOTE_RELAY_BINARY, staged: "omp-relay" },
+		{ label: "omp-auth", local: input.authBinary, installed: REMOTE_AUTH_BINARY, staged: "omp-auth" },
 		{
 			label: ADDON_FILENAME,
 			local: input.addon,
@@ -2643,8 +2649,13 @@ async function uploadStage(input: {
 
 interface InstallPki {
 	stateDir: string;
+	/** Server CA: signs the relay server certificate; also the local TLS trust anchor. */
 	caPem: string;
 	caKey: string;
+	/** Client CA: signs only the device certificate; the relay trusts it via clientCaPath. */
+	clientCaPem: string;
+	clientCaKey: string;
+	clientCaSerial: string;
 	clientCrt: string;
 	clientKey: string;
 	clientCsr: string;
@@ -2657,6 +2668,7 @@ interface InstallPki {
 	serverCsrRemote: string;
 	serverCsrLocal: string;
 	serverCrtLocal: string;
+	serverPin: string;
 }
 
 async function assertNonEmptyFile(file: string, label: string): Promise<void> {
@@ -2693,7 +2705,27 @@ function certificateExtension(kind: "client" | "server", host: string): string {
 	].join("\n");
 }
 
-/** Create (or reuse) the local offline CA, then issue this device's certificate. */
+/**
+ * Check one CA pair. A lone certificate or key is a broken state that must be
+ * fixed by hand: regenerating the missing half would silently replace a CA the
+ * relay may still trust.
+ */
+async function assertCompleteCaPair(
+	label: string,
+	stateDir: string,
+	certFile: string,
+	keyFile: string,
+): Promise<boolean> {
+	const certPresent = await fileExists(certFile);
+	const keyPresent = await fileExists(keyFile);
+	if (certPresent !== keyPresent) {
+		const missing = certPresent ? keyFile : certFile;
+		throw new ConnectError(`${label} is incomplete: missing ${missing}; remove ${stateDir} to regenerate`, "cert");
+	}
+	return certPresent;
+}
+
+/** Create (or reuse) the local server/client CAs, then issue this device's certificate. */
 async function prepareLocalPki(context: ConnectContext, publicHost: string): Promise<InstallPki> {
 	await fs.mkdir(context.remoteHome, { recursive: true, mode: 0o700 });
 	await fs.chmod(context.remoteHome, 0o700).catch(() => {});
@@ -2704,6 +2736,9 @@ async function prepareLocalPki(context: ConnectContext, publicHost: string): Pro
 		stateDir,
 		caPem: path.join(stateDir, "ca.pem"),
 		caKey: path.join(stateDir, "ca.key"),
+		clientCaPem: path.join(stateDir, "client-ca.pem"),
+		clientCaKey: path.join(stateDir, "client-ca.key"),
+		clientCaSerial: path.join(stateDir, "client-ca.srl"),
 		clientCrt: path.join(stateDir, "client.crt"),
 		clientKey: path.join(stateDir, "client.key"),
 		clientCsr: path.join(context.tempDir, "client.csr"),
@@ -2716,21 +2751,32 @@ async function prepareLocalPki(context: ConnectContext, publicHost: string): Pro
 		serverCsrRemote: "",
 		serverCsrLocal: path.join(context.tempDir, "server.csr"),
 		serverCrtLocal: path.join(context.tempDir, "server.crt"),
+		serverPin: path.join(stateDir, "server.pin"),
 	};
 
-	// Track every local file this run may create or replace before touching it.
-	for (const file of [pki.caPem, pki.caKey, pki.clientCrt, pki.clientKey]) {
+	// Track both CA pairs (and their serials) before touching them: a failure
+	// must remove a CA this run created and restore one that existed before.
+	for (const file of [
+		pki.caPem,
+		pki.caKey,
+		pki.serial,
+		pki.clientCaPem,
+		pki.clientCaKey,
+		pki.clientCaSerial,
+		pki.clientCrt,
+		pki.clientKey,
+		pki.serverPin,
+	]) {
 		await context.tx.track(file);
 	}
 
-	const caPresent = await fileExists(pki.caPem);
-	const caKeyPresent = await fileExists(pki.caKey);
-	if (caPresent !== caKeyPresent) {
-		throw new ConnectError(
-			`local CA is incomplete (${caPresent ? "ca.pem without ca.key" : "ca.key without ca.pem"}); remove ${stateDir} to regenerate`,
-			"cert",
-		);
-	}
+	const caPresent = await assertCompleteCaPair("local server CA", stateDir, pki.caPem, pki.caKey);
+	const clientCaPresent = await assertCompleteCaPair(
+		"local client CA",
+		stateDir,
+		pki.clientCaPem,
+		pki.clientCaKey,
+	);
 	if (!caPresent) {
 		await runOpenSSL(
 			context,
@@ -2763,13 +2809,46 @@ async function prepareLocalPki(context: ConnectContext, publicHost: string): Pro
 	}
 	await assertNonEmptyFile(pki.caPem, "CA certificate");
 	await assertNonEmptyFile(pki.caKey, "CA key");
-	context.reporter.emit("certs", "start", "local CA ready", "create local CA");
+	if (!clientCaPresent) {
+		await runOpenSSL(
+			context,
+			["genpkey", "-algorithm", "ED25519", "-out", pki.clientCaKey],
+			"cannot generate the local client CA key",
+		);
+		await runOpenSSL(
+			context,
+			[
+				"req",
+				"-x509",
+				"-new",
+				"-key",
+				pki.clientCaKey,
+				"-days",
+				"3650",
+				"-subj",
+				`/CN=omp-relay-${context.id}-client-ca`,
+				"-addext",
+				"basicConstraints=critical,CA:TRUE",
+				"-addext",
+				"keyUsage=critical,keyCertSign,cRLSign",
+				"-out",
+				pki.clientCaPem,
+			],
+			"cannot generate the local client CA certificate",
+		);
+		await fs.chmod(pki.clientCaKey, SECRET_MODE);
+		await fs.chmod(pki.clientCaPem, PUBLIC_MODE);
+	}
+	await assertNonEmptyFile(pki.clientCaPem, "client CA certificate");
+	await assertNonEmptyFile(pki.clientCaKey, "client CA key");
+	context.reporter.emit("certs", "start", "local server and client CAs ready", "create local CAs");
 
 	await fs.writeFile(pki.clientExt, certificateExtension("client", publicHost), { mode: SECRET_MODE });
 	await fs.writeFile(pki.serverExt, certificateExtension("server", publicHost), { mode: SECRET_MODE });
 
-	// Rotate the device certificate on every connect; the CA stays stable so
-	// the server accepts it without touching the client CA bundle.
+	// Rotate the device certificate on every connect; the client CA stays
+	// stable so the relay accepts it without touching its client CA bundle.
+	// The server CA never signs client certificates.
 	await runOpenSSL(
 		context,
 		["genpkey", "-algorithm", "ED25519", "-out", pki.clientKey],
@@ -2788,11 +2867,11 @@ async function prepareLocalPki(context: ConnectContext, publicHost: string): Pro
 			"-in",
 			pki.clientCsr,
 			"-CA",
-			pki.caPem,
+			pki.clientCaPem,
 			"-CAkey",
-			pki.caKey,
+			pki.clientCaKey,
 			"-CAserial",
-			pki.serial,
+			pki.clientCaSerial,
 			"-CAcreateserial",
 			"-days",
 			"90",
@@ -2830,6 +2909,17 @@ async function prepareLocalPki(context: ConnectContext, publicHost: string): Pro
 	context.redactor.add(pki.token);
 	context.reporter.emit("certs", "start", "bearer token ready", "create bearer token");
 	return pki;
+}
+
+/** SHA-256 of the certificate's DER encoding, the same bytes Bun exposes as `cert.raw`. */
+function certificateSha256(pem: string): string {
+	let raw: Buffer;
+	try {
+		raw = new X509Certificate(pem).raw;
+	} catch (error) {
+		throw new ConnectError("cannot parse the signed server certificate as PEM", "cert", { cause: error });
+	}
+	return createHash("sha256").update(raw).digest("hex");
 }
 
 /** Generate the server key/CSR on the host, sign it locally with the offline CA. */
@@ -2888,6 +2978,9 @@ async function issueServerCertificate(input: {
 		"cannot upload the signed server certificate",
 		"cert",
 	);
+	// Pin the leaf that was just issued. Every connect reissues the server
+	// certificate, so this file always describes the currently deployed leaf.
+	await writeLocalFile(pki.serverPin, `${certificateSha256(serverCert)}\n`, SECRET_MODE);
 	context.reporter.emit("certs", "start", `server certificate signed for ${publicHost}`, "issue server certificate");
 }
 
@@ -3320,8 +3413,8 @@ async function writeInstallStageFiles(input: StageFileInput): Promise<void> {
 		"cannot upload the gateway token",
 		"install",
 	);
-	const ca = await fs.readFile(input.pki.caPem, "utf8");
-	await writeRemoteText(conn, `${stage}/client-ca.pem`, ca, "cannot upload the client CA bundle", "install");
+	const clientCa = await fs.readFile(input.pki.clientCaPem, "utf8");
+	await writeRemoteText(conn, `${stage}/client-ca.pem`, clientCa, "cannot upload the client CA bundle", "install");
 }
 
 interface RemoteFileBackup {
@@ -3590,9 +3683,9 @@ interface DryRunPlanInput {
 	ports: ConnectPorts;
 	bridge: boolean;
 	addon: string;
+	artifacts: string;
 	egress: string;
 	tokenState: {
-		caPresent: boolean;
 		modelTokenPresent: boolean;
 		brokerTokenPresent: boolean;
 		gatewayTokenPresent: boolean;
@@ -3608,16 +3701,18 @@ interface DryRunPlanInput {
  */
 async function buildInstallDryRunPlan(input: DryRunPlanInput): Promise<string[]> {
 	const stateDir = path.join(input.context.remoteHome, input.context.id);
-	const caPem = path.join(stateDir, "ca.pem");
-	const caKey = path.join(stateDir, "ca.key");
-	const caPresent = await fileExists(caPem);
-	const caKeyPresent = await fileExists(caKey);
-	if (caPresent !== caKeyPresent) {
-		throw new ConnectError(
-			`local CA is incomplete (${caPresent ? "ca.pem without ca.key" : "ca.key without ca.pem"}); remove ${stateDir} to regenerate`,
-			"cert",
-		);
-	}
+	const caPresent = await assertCompleteCaPair(
+		"local server CA",
+		stateDir,
+		path.join(stateDir, "ca.pem"),
+		path.join(stateDir, "ca.key"),
+	);
+	const clientCaPresent = await assertCompleteCaPair(
+		"local client CA",
+		stateDir,
+		path.join(stateDir, "client-ca.pem"),
+		path.join(stateDir, "client-ca.key"),
+	);
 	if (input.context.options.tokenFile !== undefined) {
 		await requireLocalFile(
 			resolveLocalPath(input.context.options.tokenFile, "tokenFile", input.context.env),
@@ -3644,6 +3739,7 @@ async function buildInstallDryRunPlan(input: DryRunPlanInput): Promise<string[]>
 		`service: user ${input.service.user}, group ${input.service.group}, HOME ${input.service.home}`,
 		`endpoint: ${input.context.baseUrl}`,
 		`443: ${input.ingress}`,
+		`artifacts: ${input.artifacts}`,
 		`upload: would send the precompiled ${REMOTE_RELAY_BINARY} and ${REMOTE_AUTH_BINARY} plus the native addon from ${input.addon}; ` +
 			"sha256-unchanged files are reused on the relay; remote build is not supported",
 		`ports: gateway ${input.ports.gateway}, broker ${input.ports.broker}${
@@ -3654,8 +3750,10 @@ async function buildInstallDryRunPlan(input: DryRunPlanInput): Promise<string[]>
 			"User/Group, HOME=/var/lib/omp-relay, StateDirectory=omp-relay",
 		`addon: would install ${ADDON_FILENAME} under ${input.service.home}/.omp/natives/${ADDON_VERSION}/`,
 		legacyLine,
-		`certificates: ${caPresent ? "reuse" : "create"} the local CA at ${stateDir}; rotate the device client certificate; ` +
-			`generate the server key on the relay and sign the server certificate for ${input.publicHostname}`,
+		`certificates: ${caPresent ? "reuse" : "create"} the local server CA and ${
+			clientCaPresent ? "reuse" : "create"
+		} the local client CA at ${stateDir}; rotate the device client certificate (signed by the client CA); ` +
+			`generate the server key on the relay and sign the server certificate (signed by the server CA) for ${input.publicHostname}`,
 		`tokens: ${input.tokenState.modelTokenPresent ? "reuse" : "create"} the model bearer token; ` +
 			`${input.tokenState.brokerTokenPresent ? "reuse" : "create"} the broker token; ` +
 			`${input.tokenState.gatewayTokenPresent ? "reuse" : "create"} the gateway token; ` +
@@ -3912,25 +4010,150 @@ async function probePublicRejections(input: {
 // ---------------------------------------------------------------------------
 
 interface InstallInputs {
-	distRelay: string;
-	distAuth: string;
+	relayBinary: string;
+	authBinary: string;
 	addon: string;
+	/** Verified build manifest when the default artifact paths were used. */
+	manifest?: BuildManifest;
+	/** True when this connect run rebuilt the artifacts locally. */
+	built?: boolean;
+	/** One-line freshness summary for the dry-run plan. */
+	artifactPlan: string;
 }
 
+/** Resolve the build layout used by the build manifest and uploadable artifacts. */
+function artifactPathsFor(options: ConnectOptions, env: Record<string, string | undefined>): LocalArtifactPaths {
+	const repoRoot =
+		options.repoRoot === undefined ? REMOTE_MODELS_REPO_ROOT : resolveLocalPath(options.repoRoot, "repoRoot", env);
+	const packageDir =
+		options.repoRoot === undefined ? REMOTE_MODELS_PACKAGE_DIR : path.join(repoRoot, "packages/remote-models");
+	const buildDir =
+		options.buildDir === undefined ? path.join(packageDir, "build") : resolveLocalPath(options.buildDir, "buildDir", env);
+	return localArtifactPaths({ repoRoot, packageDir, buildDir, addonFile: ADDON_FILENAME });
+}
+
+function shortSha(sha: string): string {
+	return sha.length <= 12 ? sha : `${sha.slice(0, 12)}…`;
+}
+
+function summarizeReasons(reasons: string[], limit = 240): string {
+	const text = reasons.join("; ");
+	return text.length <= limit ? text : `${text.slice(0, limit)}…`;
+}
+
+/** Emit the always-visible build step when no compilation happened. */
+function emitBuildCheck(reporter: StageReporter, message: string): void {
+	reporter.emit("build", "start", "verifying local build artifacts", "verify/build local artifacts");
+	reporter.emit("build", "done", message, "verify/build local artifacts");
+}
+
+/**
+ * Resolve the local binaries/addon for an install. A normal connect starts the
+ * build-manifest preflight immediately (concurrently with the SSH preflight)
+ * and only awaits it before the upload stage. Explicit artifact overrides and
+ * `prebuilt` skip the check/build; `--dry-run` reports freshness without
+ * building.
+ */
 async function prepareInstallInputs(
 	options: ConnectOptions,
 	env: Record<string, string | undefined>,
+	reporter: StageReporter,
+	dryRun: boolean,
 ): Promise<InstallInputs> {
-	const distRelay = options.distRelay ?? defaultDistRelay();
-	const distAuth = options.distAuth ?? defaultDistAuth();
-	await requireLocalFile(distRelay, "distRelay");
-	await requireLocalFile(distAuth, "distAuth");
-	const addon =
-		options.addonBinary === undefined
-			? await findLocalAddon(env)
-			: resolveLocalPath(options.addonBinary, "addonBinary", env);
-	await requireLocalFile(addon, "native addon");
-	return { distRelay, distAuth, addon };
+	const paths = artifactPathsFor(options, env);
+	const explicit =
+		options.relayBinary !== undefined || options.authBinary !== undefined || options.addonBinary !== undefined;
+
+	if (explicit) {
+		const relayBinary =
+			options.relayBinary === undefined ? paths.relay : resolveLocalPath(options.relayBinary, "relayBinary", env);
+		const authBinary =
+			options.authBinary === undefined ? paths.auth : resolveLocalPath(options.authBinary, "authBinary", env);
+		const addon =
+			options.addonBinary === undefined
+				? await findLocalAddon(paths)
+				: resolveLocalPath(options.addonBinary, "addonBinary", env);
+		await requireLocalFile(relayBinary, "relayBinary");
+		await requireLocalFile(authBinary, "authBinary");
+		await requireLocalFile(addon, "native addon");
+		const artifactPlan = "explicit artifact overrides; local build skipped";
+		emitBuildCheck(reporter, artifactPlan);
+		return { relayBinary, authBinary, addon, artifactPlan };
+	}
+
+	if (options.prebuilt === true) {
+		await requireLocalFile(paths.relay, "relayBinary");
+		await requireLocalFile(paths.auth, "authBinary");
+		const addon = await findLocalAddon(paths);
+		const artifactPlan = "prebuilt artifacts; freshness check and local build skipped";
+		emitBuildCheck(reporter, artifactPlan);
+		return { relayBinary: paths.relay, authBinary: paths.auth, addon, artifactPlan };
+	}
+
+	const gitHead = options.gitHead ?? (() => defaultGitHead(paths.repoRoot, env));
+	if (dryRun) {
+		let inspection;
+		try {
+			inspection = await inspectLocalArtifacts({ paths, expectedAddonVersion: ADDON_VERSION });
+		} catch (error) {
+			throw new ConnectError(`cannot verify local build freshness: ${errorText(error)}`, "build", {
+				cause: error,
+			});
+		}
+		const artifactPlan = inspection.fresh
+			? `local build inputs and pi-natives ${ADDON_VERSION} are current`
+			: `local artifacts are stale (${summarizeReasons(inspection.reasons)}); a real connect rebuilds only the stale targets before upload`;
+		emitBuildCheck(reporter, artifactPlan);
+		return { relayBinary: paths.relay, authBinary: paths.auth, addon: paths.addon, artifactPlan };
+	}
+
+	try {
+		const ensured = await ensureLocalArtifacts({
+			paths,
+			expectedAddonVersion: ADDON_VERSION,
+			env,
+			builder: options.buildArtifacts ?? defaultLocalArtifactBuilder,
+			gitHead,
+			...(options.signal === undefined ? {} : { signal: options.signal }),
+			onBuildStart: (reasons, _sourceSha, targets) => {
+				const targetLabel = targets.map(target => (target === "addon" ? "native" : target)).join(", ");
+				reporter.emit(
+					"build",
+					"start",
+					`local artifacts are stale (${summarizeReasons(reasons)}); rebuilding ${targetLabel}`,
+					targetLabel,
+				);
+			},
+			onBuildDone: (manifest, _sourceSha, targets) => {
+				const targetLabel = targets.map(target => (target === "addon" ? "native" : target)).join(", ");
+				reporter.emit(
+					"build",
+					"done",
+					`rebuilt ${targetLabel} for HEAD ${shortSha(manifest.sourceSha)} (pi-natives ${manifest.addonVersion})`,
+					targetLabel,
+				);
+			},
+		});
+		const artifactPlan = ensured.built
+			? `rebuilt ${ensured.targets.join(", ")} for HEAD ${shortSha(ensured.sourceSha)} (pi-natives ${ADDON_VERSION})`
+			: `local build inputs and pi-natives ${ADDON_VERSION} are current`;
+		if (!ensured.built) {
+			emitBuildCheck(reporter, "local artifacts are fresh; skipping local build");
+		}
+		return {
+			relayBinary: paths.relay,
+			authBinary: paths.auth,
+			addon: paths.addon,
+			manifest: ensured.manifest,
+			built: ensured.built,
+			artifactPlan,
+		};
+	} catch (error) {
+		if (options.signal?.aborted === true) throw new ConnectError("connect was cancelled", "cancelled");
+		const message = `cannot upload stale local artifacts: ${errorText(error)}`;
+		reporter.failAt("build", message);
+		throw error instanceof ConnectError ? error : new ConnectError(message, "build", { cause: error });
+	}
 }
 
 function firstNonEmpty(...values: Array<string | undefined>): string | undefined {
@@ -3988,9 +4211,14 @@ async function installRemote(input: {
 	target: SshTarget;
 	existing: ExistingRemote | undefined;
 	callbacks: ConnectCallbacks;
-	inputs: InstallInputs;
+	/**
+	 * Resolved in parallel with the SSH preflight. It must resolve before the
+	 * upload stage; a rejection (stale artifacts + failed build) aborts with
+	 * nothing uploaded or installed.
+	 */
+	inputs: Promise<InstallInputs>;
 }): Promise<ConnectOutcome> {
-	const { context, conn, target, existing, callbacks, inputs } = input;
+	const { context, conn, target, existing, callbacks, inputs: inputsPromise } = input;
 	const options = context.options;
 	const reporter = context.reporter;
 	const bridge = options.installTools !== false;
@@ -4139,6 +4367,7 @@ async function installRemote(input: {
 		};
 		const stateDir = path.join(context.remoteHome, context.id);
 		if (options.dryRun === true) {
+			const inputs = await inputsPromise;
 			const ports = allocatePorts({
 				preferred: options.preferredPorts,
 				existing: existingPorts,
@@ -4164,9 +4393,9 @@ async function installRemote(input: {
 				ports,
 				bridge,
 				addon: inputs.addon,
+				artifacts: inputs.artifactPlan,
 				egress: egressPlan,
 				tokenState: {
-					caPresent: await fileExists(path.join(stateDir, "ca.pem")),
 					modelTokenPresent: await fileExists(modelTokenFile),
 					brokerTokenPresent:
 						firstNonEmpty(
@@ -4195,6 +4424,12 @@ async function installRemote(input: {
 
 		// -- upload -----------------------------------------------------------
 		throwIfAborted(options.signal);
+		// The local build may still be compiling while the SSH preflight runs.
+		// Await it only here: a failure aborts before any remote mutation.
+		const inputs = await inputsPromise;
+		if (inputs.built === true) {
+			context.warnings.push(`local artifacts were rebuilt for this connect (${inputs.artifactPlan})`);
+		}
 		reporter.start(
 			"upload",
 			"uploading precompiled omp-relay, omp-auth and the native addon (no remote build)",
@@ -4209,8 +4444,8 @@ async function installRemote(input: {
 			context,
 			conn,
 			stage,
-			distRelay: inputs.distRelay,
-			distAuth: inputs.distAuth,
+			relayBinary: inputs.relayBinary,
+			authBinary: inputs.authBinary,
 			addon: inputs.addon,
 			serviceHome: service.home,
 			uploadConcurrency: options.uploadConcurrency,
@@ -4464,7 +4699,7 @@ async function installRemote(input: {
 			existing: existing?.entry,
 			baseUrl: context.baseUrl,
 			tokenFile: pki.tokenFile,
-			tls: { caFile: pki.caPem, certFile: pki.clientCrt, keyFile: pki.clientKey },
+			tls: { caFile: pki.caPem, certFile: pki.clientCrt, keyFile: pki.clientKey, pinFile: pki.serverPin },
 			ssh: sshEntryFor(target, existing?.entry),
 			...(bridgeEntry === undefined ? {} : { bridge: bridgeEntry }),
 			install,
@@ -4498,7 +4733,8 @@ async function installRemote(input: {
 			);
 		}
 		context.warnings.push(
-			`CA private key kept locally at ${pki.caKey} (mode 600); back it up if you need to reissue certificates`,
+			`CA private keys kept locally at ${pki.caKey} and ${pki.clientCaKey} (mode 600); ` +
+				"back them up if you need to reissue certificates",
 		);
 		return {
 			health: {
@@ -4642,7 +4878,11 @@ export async function connectRemote(options: ConnectOptions, callbacks: ConnectC
 		if (target.kind === "attach") {
 			outcome = await attachRemote(context);
 		} else {
-			const inputs = await prepareInstallInputs(options, env);
+			// Start the local artifact preflight before the SSH handshake so a
+			// rebuild overlaps the remote inspection. Rejections are consumed
+			// again when installRemote awaits it before upload.
+			const inputs = prepareInstallInputs(options, env, reporter, options.dryRun === true);
+			void inputs.catch(() => {});
 			conn = new SshConnection(context, target);
 			outcome = await installRemote({ context, conn, target, existing, callbacks, inputs });
 		}

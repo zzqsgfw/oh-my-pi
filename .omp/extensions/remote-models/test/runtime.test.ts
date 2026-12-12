@@ -613,6 +613,73 @@ describe("RemoteRuntime bridge", () => {
 		expect(view.bridge.error).toMatch(/allowlist/);
 		expect(view.bridge.statusText).toBeUndefined();
 	});
+
+	test("inherits the top-level tls pin and passes it to the bridge socket", async () => {
+		const home = tempHome();
+		process.env.OMP_RUNTIME_TEST_BRIDGE_TOKEN = "test-bridge-token";
+		FakeWebSocket.instances = [];
+		(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+		const pinFile = join(home, "server.pin");
+		writeFileSync(pinFile, `${"ab".repeat(32)}\n`, { mode: 0o600 });
+		writeRemote(
+			home,
+			"uk.json",
+			remote("uk", {
+				baseUrl: "https://gateway.example",
+				tls: { pinFile },
+				bridge: {
+					url: "wss://edge.example/v1/tools/bridge",
+					tokenEnv: "OMP_RUNTIME_TEST_BRIDGE_TOKEN",
+					allowlist: [process.execPath],
+					cwdRoot: home,
+				},
+			}),
+		);
+
+		const manager = new BridgeManager();
+		const runtime = makeRuntime(home, { bridgeManager: manager, watch: false });
+		await runtime.ensureLoaded();
+		runtime.bind(recordingBinding().api);
+		await runtime.sessionStart();
+
+		expect(FakeWebSocket.instances).toHaveLength(1);
+		const tls = FakeWebSocket.instances[0]!.options.tls as
+			| { checkServerIdentity?: unknown }
+			| boolean
+			| undefined;
+		expect(tls).toBeDefined();
+		expect(typeof (tls as { checkServerIdentity?: unknown }).checkServerIdentity).toBe("function");
+		expect(runtime.statusView().remotes[0]!.bridge.statusText).toContain("tls.pinFile");
+	});
+
+	test("a missing bridge pin fails closed without opening a socket", async () => {
+		const home = tempHome();
+		process.env.OMP_RUNTIME_TEST_BRIDGE_TOKEN = "test-bridge-token";
+		FakeWebSocket.instances = [];
+		(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+		writeRemote(
+			home,
+			"uk.json",
+			remote("uk", {
+				bridge: {
+					url: "wss://edge.example/v1/tools/bridge",
+					tokenEnv: "OMP_RUNTIME_TEST_BRIDGE_TOKEN",
+					tls: { pinFile: join(home, "absent.pin") },
+				},
+			}),
+		);
+
+		const manager = new BridgeManager();
+		const runtime = makeRuntime(home, { bridgeManager: manager, watch: false });
+		await runtime.ensureLoaded();
+		runtime.bind(recordingBinding().api);
+		await runtime.sessionStart();
+
+		expect(FakeWebSocket.instances).toHaveLength(0);
+		const view = runtime.statusView().remotes[0]!;
+		expect(view.bridge.state).toBe("error");
+		expect(view.bridge.statusText).toContain("tls.pinFile");
+	});
 });
 
 describe("RemoteRuntime status formatting", () => {

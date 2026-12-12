@@ -8,8 +8,9 @@
  */
 import { X509Certificate, createPrivateKey, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
+import { buildCertPinCheck, readPinFileSync } from "../cert-pin";
 import { AuditLog } from "./audit";
-import { bridgeTlsConfigured, type BridgeConfig } from "./config";
+import { bridgeTlsConfigured, type BridgeConfig, type BridgeTlsConfig } from "./config";
 import { sanitizeRelayText } from "./sanitize";
 import { prepareExec, resolvePolicy, type Policy, type PreparedExec } from "./policy";
 import {
@@ -80,7 +81,10 @@ const MAX_GENERIC_TLS_HANDSHAKE_FAILURES = 2;
  * 1006 and an empty reason. The classified failure is kept until `onclose`
  * decides whether a retry could ever succeed.
  */
-type SocketFailure = { kind: "certificate"; code?: string } | { kind: "tls"; code?: string } | { kind: "transient" };
+type SocketFailure =
+	| { kind: "certificate"; code?: string; pin?: boolean }
+	| { kind: "tls"; code?: string }
+	| { kind: "transient" };
 
 /**
  * One outbound WSS connection to the tool broker. The broker creates jobs;
@@ -219,9 +223,7 @@ export class RemoteBridge {
 		const status = this.status();
 		const lines = [`remote-models bridge: ${status.state}${status.paused ? " (paused)" : ""}`];
 		lines.push(`  url: ${displayUrl(status.url)}`);
-		lines.push(
-			`  tls: ${bridgeTlsConfigured(this.#config.tls) ? "CA + client certificate configured (mTLS at the edge; bridge.tls or top-level tls)" : "system trust; no client certificate"}`,
-		);
+		lines.push(`  tls: ${bridgeTlsStatusText(this.#config.tls)}`);
 		lines.push(`  bridge id: ${sanitizeRelayText(status.bridgeId, 64)}`);
 		if (status.server) lines.push(`  server: ${sanitizeRelayText(status.server, 128)}`);
 		if (status.connectedAt) lines.push(`  connected: ${new Date(status.connectedAt).toISOString()}`);
@@ -269,12 +271,34 @@ export class RemoteBridge {
 			return;
 		}
 
+		const tls = this.#config.tls;
+		if (tls?.pinFile !== undefined && tls.rejectUnauthorized === false) {
+			this.#stopped = true;
+			this.#setError("tls.pinFile is set but tls.rejectUnauthorized is false; refusing to connect with the pin bypassed");
+			return;
+		}
+		let pin: string | undefined;
+		if (tls?.pinFile !== undefined) {
+			try {
+				pin = readPinFileSync(tls.pinFile, "tls.pinFile");
+			} catch (error) {
+				// A configured pin is mandatory: a missing, unreadable or
+				// malformed file must never downgrade the bridge to CA-only
+				// trust. This is a permanent configuration error, not a
+				// transient dial failure, so no reconnect is scheduled.
+				this.#stopped = true;
+				this.#setError(
+					`${error instanceof Error ? error.message : String(error)}; refusing to connect without the certificate pin`,
+				);
+				return;
+			}
+		}
+
 		this.#state = "connecting";
 		this.#socketFailure = undefined;
 		this.#socketOpened = false;
 		let ws: WebSocket;
 		try {
-			const tls = this.#config.tls;
 			ws = new WebSocket(this.#config.url, {
 				// The edge tools token authenticates this device; it is a
 				// different credential from the model token and is never part
@@ -286,6 +310,7 @@ export class RemoteBridge {
 							ca: tls.caFile ? Bun.file(tls.caFile) : undefined,
 							cert: tls.certFile ? Bun.file(tls.certFile) : undefined,
 							key: tls.keyFile ? Bun.file(tls.keyFile) : undefined,
+							...(pin === undefined ? {} : { checkServerIdentity: buildCertPinCheck(pin) }),
 						}
 					: undefined,
 			});
@@ -344,15 +369,15 @@ export class RemoteBridge {
 			const failure: SocketFailure = this.#socketOpened
 				? { kind: "transient" }
 				: classifySocketFailure(event, this.#config.url);
+			// Bun wraps an error returned by checkServerIdentity as a generic
+			// hostname failure (ERR_TLS_CERT_ALTNAME_INVALID), so the pin code is
+			// lost. When a pin is configured, a pre-open certificate failure is
+			// still a pin-relevant failure; report it as such.
+			if (!this.#socketOpened && failure.kind === "certificate" && this.#config.tls?.pinFile !== undefined) {
+				failure.pin = true;
+			}
 			this.#socketFailure = failure;
-			this.#lastError = sanitizeRelayText(
-				failure.kind === "certificate"
-					? `TLS certificate verification failed${failure.code ? ` (${failure.code})` : ""}`
-					: failure.kind === "tls"
-						? `TLS handshake failed${failure.code ? ` (${failure.code})` : ""}`
-						: "websocket error (handshake or transport failure)",
-				300,
-			);
+			this.#lastError = sanitizeRelayText(describeSocketFailure(failure), 300);
 		};
 		ws.onclose = event => {
 			if (this.#ws !== ws) return;
@@ -883,6 +908,8 @@ function clamp(value: number, min: number, max: number): number {
 /** Certificate verification codes (OpenSSL/BoringSSL) that retrying cannot fix. */
 const CERTIFICATE_FAILURE_PREFIX = /^(CERT_|X509_|DEPTH_ZERO_|SELF_SIGNED_|ERR_TLS_CERT_)/;
 const CERTIFICATE_FAILURE_NAMES = new Set([
+	"CERT_PIN_MISMATCH",
+	"CERT_PIN_MISSING",
 	"HOSTNAME_MISMATCH",
 	"UNABLE_TO_VERIFY_LEAF_SIGNATURE",
 	"UNABLE_TO_GET_ISSUER_CERT",
@@ -892,6 +919,12 @@ const CERTIFICATE_FAILURE_NAMES = new Set([
 ]);
 const GENERIC_TLS_FAILURE_CODE = /^ERR_(SSL|TLS)_/;
 const TLS_HANDSHAKE_MESSAGE = /TLS handshake failed/i;
+/**
+ * Text that identifies a server-leaf pin failure even when the runtime drops
+ * the `CERT_PIN_*` code. A pin mismatch is a certificate failure, never a
+ * transient dial fault.
+ */
+const CERTIFICATE_PIN_MESSAGE = /CERT_PIN_(MISMATCH|MISSING)|tls\.pinFile/i;
 /**
  * Network errnos that Bun may attach to a failure that happened during the
  * TLS phase (e.g. a peer resetting mid-handshake still reads "TLS handshake
@@ -959,9 +992,14 @@ function classifySocketFailure(event: Event, url: string): SocketFailure {
 		// reset "TLS handshake failed", but the fault is still the network.
 		if (TRANSIENT_NETWORK_CODES.has(detail.code)) return { kind: "transient" };
 		if (CERTIFICATE_FAILURE_PREFIX.test(detail.code) || CERTIFICATE_FAILURE_NAMES.has(detail.code)) {
-			return { kind: "certificate", code: detail.code };
+			return {
+				kind: "certificate",
+				code: detail.code,
+				pin: CERTIFICATE_PIN_MESSAGE.test(detail.message) || isPinCode(detail.code),
+			};
 		}
 		if (GENERIC_TLS_FAILURE_CODE.test(detail.code)) return { kind: "tls", code: detail.code };
+		if (CERTIFICATE_PIN_MESSAGE.test(detail.message)) return { kind: "certificate", code: detail.code, pin: true };
 		// EPROTO is OpenSSL's protocol error for TLS alerts and for a
 		// plaintext peer on a TLS port. On a plaintext `ws:` bridge the same
 		// errno is not evidence of a certificate problem, so keep it transient.
@@ -970,8 +1008,10 @@ function classifySocketFailure(event: Event, url: string): SocketFailure {
 		// TLS; keep reconnecting rather than latching on a guess.
 		return { kind: "transient" };
 	}
-	// No code at all: only explicit TLS handshake text is used, and even that
-	// needs a second consecutive failure before the bridge stops.
+	// No code at all: a pin message is still a definitive certificate
+	// failure; explicit TLS handshake text needs a second consecutive
+	// failure before the bridge stops.
+	if (CERTIFICATE_PIN_MESSAGE.test(detail.message)) return { kind: "certificate", pin: true };
 	if (TLS_HANDSHAKE_MESSAGE.test(detail.message)) return { kind: "tls" };
 	return { kind: "transient" };
 }
@@ -984,12 +1024,54 @@ function isSecureBridgeUrl(url: string): boolean {
 	}
 }
 
-function describeTlsFailure(failure: { kind: "certificate" | "tls"; code?: string }, count: number): string {
+/** True for the two pin-specific certificate codes (never chain errors). */
+function isPinCode(code: string | undefined): boolean {
+	return code === "CERT_PIN_MISMATCH" || code === "CERT_PIN_MISSING";
+}
+
+/** True when a certificate failure came from the configured leaf pin. */
+function isPinFailure(failure: { code?: string; pin?: boolean }): boolean {
+	return failure.pin === true || isPinCode(failure.code);
+}
+
+/** Last-error line for a pre-open socket failure (status and audit safe). */
+function describeSocketFailure(failure: SocketFailure): string {
+	if (failure.kind === "transient") return "websocket error (handshake or transport failure)";
 	const detail = failure.code === undefined ? "" : ` (${failure.code})`;
 	if (failure.kind === "certificate") {
-		return `TLS certificate verification failed${detail}; reconnect cannot succeed until tls.caFile or the broker certificate is fixed`;
+		return isPinFailure(failure)
+			? `TLS certificate verification failed${detail}: the broker certificate does not match tls.pinFile (possible MITM)`
+			: `TLS certificate verification failed${detail}`;
 	}
-	return `TLS handshake failed${detail} ${count} times in a row; reconnect cannot succeed until the client certificate or the broker TLS listener is fixed`;
+	return `TLS handshake failed${detail}`;
+}
+
+function describeTlsFailure(
+	failure: { kind: "certificate" | "tls"; code?: string; pin?: boolean },
+	count: number,
+): string {
+	const detail = failure.code === undefined ? "" : ` (${failure.code})`;
+	if (failure.kind === "certificate") {
+		if (isPinFailure(failure)) {
+			return `TLS certificate verification failed${detail}: the broker certificate does not match tls.pinFile (possible MITM); reconnect cannot succeed until tls.pinFile is updated to the broker leaf certificate`;
+		}
+		return `TLS certificate verification failed${detail}; reconnect cannot succeed until tls.caFile/tls.pinFile or the broker certificate is fixed`;
+	}
+	return `TLS handshake failed${detail} ${count} times in a row; reconnect cannot succeed until tls.pinFile, the client certificate or the broker TLS listener is fixed`;
+}
+
+/** Status line for the configured bridge TLS material, including a pin. */
+function bridgeTlsStatusText(tls: BridgeTlsConfig | undefined): string {
+	if (!bridgeTlsConfigured(tls)) return "system trust; no client certificate";
+	const parts: string[] = [];
+	if (tls?.caFile !== undefined) parts.push("CA");
+	if (tls?.certFile !== undefined && tls?.keyFile !== undefined) parts.push("client certificate");
+	if (tls?.pinFile !== undefined) parts.push("leaf pin (tls.pinFile)");
+	const summary = parts.join(" + ");
+	if (tls?.certFile !== undefined && tls?.keyFile !== undefined) {
+		return `${summary} configured (mTLS at the edge; bridge.tls or top-level tls)`;
+	}
+	return `${summary} configured`;
 }
 
 /** Display-only URL: credentials, query and fragment are dropped. */

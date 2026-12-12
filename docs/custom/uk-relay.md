@@ -212,7 +212,7 @@ login 解析顺序，严格三级 + 报错，不猜：
 
 - `status`：预览 remote、provider、endpoint、mTLS/证书/token、gateway 状态、模型数、bridge 状态。自动刷新模型目录。
 - `connect`：
-  - `ssh-alias` / `user@host`：走系统 `ssh`/`rsync`，继承 `~/.ssh/config` 的 HostName/User/Port/IdentityFile/ProxyJump；已 `ssh-copy-id` 的机器不需要再输入密码。自动安装/升级远端二进制与服务，显示阶段进度；生成/更新 CA、server cert、client cert、tokens，写本地 remote 与 `/etc/omp-relay` 配置；安装后 health/mTLS/model 检查。
+  - `ssh-alias` / `user@host`：走系统 `ssh`/`rsync`，继承 `~/.ssh/config` 的 HostName/User/Port/IdentityFile/ProxyJump；已 `ssh-copy-id` 的机器不需要再输入密码。自动安装/升级远端二进制与服务，显示阶段进度；生成/更新 server CA、client CA、server cert、client cert、server 叶证书 pin、tokens，写本地 remote 与 `/etc/omp-relay` 配置；安装后 health/mTLS/model 检查。
   - `https://host`：attach 已安装 server，只写本地配置并检查。
   - 首次 install 不再需要 `--server-config`：forward 的 upstream、模型发现、TLS、tokens、客户条目全部生成；安装 `omp-relay` + `omp-auth`，不再复制 sidecar，不复用外来 OMP。
   - 首次 install 要求 Linux x86_64、systemd、openssl、`sudo -n`（passwordless sudo）、公网 443 可达；`tools broker` 随 bridge 默认安装。
@@ -323,9 +323,11 @@ dry-run：只读探测或跳过，不监听
 
 本地生成，用户不填 YAML：
 
-- 复用或创建 CA；
-- server cert，SAN 为 `publicHost`；
-- 当前设备的 client cert/key；
+- 复用或创建 server CA（`ca.pem`/`ca.key`），只作本地信任锚；
+- 复用或创建独立的 client CA（`client-ca.pem`/`client-ca.key`），只把 client CA 上传为 relay 的 `clientCaPath`；
+- server cert 由 server CA 签，SAN 为 `publicHost`；
+- 当前设备的 client cert/key，由 client CA 签；
+- server 叶证书 SHA-256 pin（`server.pin`）；
 - model token；
 - tools token；
 - gateway/broker token；
@@ -480,7 +482,8 @@ bridge 默认开启；如果 tools broker 安装失败，edge 仍可安装，但
 - 远端 `/etc/omp-relay/install.json`（含 legacyCleanup 与最终端口）；
 - 本地 remote：baseUrl；
 - tokenFile；
-- CA/client cert/key；
+- server CA/client CA/client cert/key；
+- server 叶证书 pin；
 - bridge 配置；
 - provider 名称；
 - `install` 块（binaries/login/services/ports）。
@@ -520,7 +523,7 @@ connect 不登录。
 
 #### S9 再次 connect
 
-- 复用 CA、证书、client token 与 broker 数据；
+- 复用 server CA、client CA、证书、client token 与 broker 数据；
 - 从现有 `/etc/omp-relay` env 文件读取并保留 gateway/tools token，声明式重建 env，避免凭据漂移；
 - 按 sha256 只上传变化的二进制；
 - 重新生成 managed config 与 unit（声明式）；
@@ -597,13 +600,17 @@ argv 透传规则：
    - `packages/coding-agent/src/cli/shutdown-signal.ts`
    - `packages/coding-agent/src/session/auth-broker-config.ts`（如被 login/broker 依赖）
    - `packages/ai/src/auth-broker/*`、`packages/ai/src/auth-gateway/*`（服务端实现）
-2. 编译：`bun build --compile --target=bun-linux-x64 --outfile dist/omp-auth --metafile=dist/omp-auth.meta.json`。
+2. 编译：`bun build --compile --target=bun-linux-x64 --outfile build/omp-auth --metafile=build/omp-auth.meta.json`。
 3. 闭包审计（警告模式）：读取 metafile，报告 agent 模块（当前 585 个：tools/session/modes/sdk/main）。
    当前接受该结果：v1 直接复用 coding-agent 的 auth CLI，不修改 upstream。
    `--strict` 保留给未来 lite 化/CI 强制。
 4. `packages/remote-models/package.json` 不增加对 `@oh-my-pi/pi-coding-agent` 的依赖；入口 `src/auth/index.ts` 只做 argv 解析与调用。
-5. 原生 addon：`omp-auth` 当前需要 `pi_natives`；部署时放在服务 HOME 的
-   `~/.omp/natives/<pi-natives 版本>/`（跟随 `@oh-my-pi/pi-natives` 包版本），connect 负责安装；后续若要单文件自包含，再嵌入 addon。
+5. relay/auth 的 `build.json` 记录各自 Bun metafile 的仓库内输入文件 sha256；connect
+   按内容 hash 检测 stale（未提交改动也算），只把 stale target 传给
+   `build:local --targets ...`。
+6. 原生 addon：`omp-auth` 当前需要 `pi_natives`；`build:local` 把它构建到
+   `packages/remote-models/build/native/` 并复制到 `build/`，connect 只从该目录上传；
+   运行时放在服务 HOME 的 `~/.omp/natives/<pi-natives 版本>/`。
 
 action 级拆分/DI 化（`runBrokerServe` 等）已推迟：它需要修改 coding-agent upstream，
 与“贴近上游、能不动就不动”的约束冲突。当前接受包含 agent config 子图的 142MB 二进制；
@@ -644,7 +651,7 @@ action 级拆分/DI 化（`runBrokerServe` 等）已推迟：它需要修改 cod
 配置文件：`/etc/omp-relay/config.yaml`；secret env 文件 600。该文件由 `connect` 生成，标记为 managed，用户不手写。
 
 - `server.listen`：生产只允许 `0.0.0.0:443`；loopback profile 仅用于测试/本地开发，不提供 connect tunnel 模式。
-- 公网必须 TLS + `clientCaPath` + `requireClientCert` + `auth.mode: mtls+bearer`。
+- 公网必须 TLS + `clientCaPath` + `requireClientCert` + `auth.mode: mtls+bearer`；client CA 与签 server 证书的 server CA 分离，两个私钥都不上传。
 - northbound：
   - `/v1/pi/models`：模型目录，按 edge client 的 `allowModels` 过滤；
   - `/v1/pi/stream`：pi-native 请求/SSE 响应，校验模型后注入 gateway bearer；
@@ -665,10 +672,10 @@ action 级拆分/DI 化（`runBrokerServe` 等）已推迟：它需要修改 cod
 2026-12-12 host-uk / `host-uk/google/gemini-4-hydrogen` 实测链路：
 
 ```text
-本机 inventory（provider host-uk，install manifest，mTLS 三件套，model token）
+本机 inventory（provider host-uk，install manifest，server CA/client cert/pin，model token）
   → 模型目录 75 cached
   → 选择 host-uk/google/gemini-4-hydrogen
-  → 本机 TLS proxy 127.0.0.1:44385（CA/client cert，edge bearer；upstream fetch proxy:""）
+  → 本机 TLS proxy 127.0.0.1:44385（server CA + 叶证书 pin/client cert，edge bearer；upstream fetch proxy:""）
   → HTTPS /v1/pi/models、/v1/pi/stream（mTLS + bearer）
   → omp-relay edge：pi.models 200；pi.stream 200，upstream=gateway，model=google/gemini-4-hydrogen
   → omp-auth gateway 127.0.0.1:8787：解析 model/provider，从 broker 取 provider key
@@ -909,7 +916,7 @@ OMP 内置的 `transport: pi-native` 模型发现按 gateway 返回的 `provider
 
 ### 11.2 L1 server 单元/集成
 
-- mTLS：无 client cert/错误 CA 握手失败；有效 cert + 错误 bearer 401；有效 cert + bearer 200。
+- mTLS：无 client cert/错误 client CA 握手失败；有效 cert + 错误 bearer 401；有效 cert + bearer 200；server cert 只由 server CA 签发，client cert 只由 client CA 签发。
 - pi-native：`/v1/pi/models` 过滤、`/v1/pi/stream` SSE 透传、model 校验、客户端凭证剥离、gateway bearer 注入。
 - forward：gateway 404/413/429、egress enforce/drift、gateway token 注入、客户端凭证剥离。
 - tools bridge：独立 tools token、模型 token 不能进 tools、单桥 4429、帧缓存、关闭传播、broker token 注入。
@@ -921,7 +928,7 @@ OMP 内置的 `transport: pi-native` 模型发现按 gateway 返回的 `provider
 - 实时应用：connect/remove/login 和文件 watcher 新增/删除/改名 provider、重建 TLS 代理、重读 tokenFile；活动流不崩，新请求走新配置。
 - pi-native 自定义 stream：模型 id、thinking/cache 字段、SSE 错误传播、本地 alias 不泄漏到 gateway。
 - bridge：默认自动连接、pause/resume、断线重连、心跳超时、single-flight、subagent 不重复连接。
-- TLS proxy：CA 钉扎、客户端证书、代理失败 fail-closed。
+- TLS proxy 与 tools bridge：server CA 校验证书链 + 精确 pin server 叶证书、客户端证书、代理/bridge 失败 fail-closed。
 - login：manifest 三级解析、`--remote-login` 覆盖、缺失报错、不再有路径探测。
 
 ### 11.4 L3 E2E
@@ -993,6 +1000,7 @@ bun run build  # packages/remote-models
 - host-uk 已完成真实 v7 connect：`/usr/local/bin/omp-relay`、`omp-auth`、addon、`/etc/omp-relay/{config.yaml,tools.json,auth.env,edge.env,tools.env,tls/,install.json}`；四个 `omp-relay-*` unit active；443 与 8787/8788/8789 监听；本地 inventory 写入 install 块。
 - 真实 provider login 已完成（google）；catalog 75；host-uk 真实推理 200（`pi.stream model=google/gemini-4-hydrogen`）。
 - WSS bridge 已有本地 OMP session online；多个本地 OMP 进程会触发 409 busy（单桥设计，见 §8.2）。
+- 2026-12-12 host-uk 已切换为 client CA / server CA 分离；relay 只信任 client CA，本机只信任 server CA；模型 TLS proxy 与 tools WSS 都 pin server 叶证书。四 unit 仍 active，catalog 79。**已在运行的 OMP 进程需重启一次**，才会加载新的 bridge pin 代码。
 - `omp-auth` 闭包审计为警告（585 agent modules，142MB）；coding-agent upstream 未修改。
 - 远端本地构建明确不支持；所有产物在开发机构建后直传。
 - connect 已实现 legacy cleanup（v6 三二进制/四 unit 与 `/opt/omp-uk` 备份后停用/删除）；host-uk 上没有 legacy（此前已手工清理，备份 `/root/omp-legacy-backup-20261211-135753.tar.zst`）。

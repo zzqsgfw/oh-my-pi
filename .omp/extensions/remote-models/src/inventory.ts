@@ -343,7 +343,10 @@ interface TlsFallbackContext {
  * Parse one `tls` object. certFile/keyFile stay paired, every path must be
  * absolute (a leading `~/` is expanded first), and an omitted bridge `tls`
  * can inherit the top-level device files. `scope` is `""` for the top-level
- * object and `"bridge."` for the bridge section.
+ * object and `"bridge."` for the bridge section. `pinFile` pins the peer's
+ * leaf certificate (SHA-256 of the DER): the model endpoint at the top level,
+ * or the bridge WebSocket under `bridge.tls`, inherited from the top-level
+ * value when the bridge section omits it.
  */
 function parseTlsValue(raw: unknown, scope: string, context: TlsFallbackContext): RemoteTlsConfig | undefined {
 	if (raw === undefined && context.fallback === undefined) return undefined;
@@ -361,17 +364,27 @@ function parseTlsValue(raw: unknown, scope: string, context: TlsFallbackContext)
 	const caFile = readPath("caFile") ?? context.fallback?.caFile;
 	const certFile = readPath("certFile") ?? context.fallback?.certFile;
 	const keyFile = readPath("keyFile") ?? context.fallback?.keyFile;
+	const pinFile = readPath("pinFile") ?? context.fallback?.pinFile;
 	if ((certFile === undefined) !== (keyFile === undefined)) {
 		throw new RemoteInventoryError(`${tlsPrefix}certFile and ${tlsPrefix}keyFile must be provided together`);
 	}
 
-	if (raw === undefined && caFile === undefined && certFile === undefined && keyFile === undefined) return undefined;
+	if (
+		raw === undefined &&
+		caFile === undefined &&
+		certFile === undefined &&
+		keyFile === undefined &&
+		pinFile === undefined
+	) {
+		return undefined;
+	}
 
 	// Always return a fresh object: callers may attach bridge-only fields.
 	const tls: RemoteTlsConfig = {};
 	if (caFile !== undefined) tls.caFile = caFile;
 	if (certFile !== undefined) tls.certFile = certFile;
 	if (keyFile !== undefined) tls.keyFile = keyFile;
+	if (pinFile !== undefined) tls.pinFile = pinFile;
 	return tls;
 }
 
@@ -408,7 +421,10 @@ function assertBridgeTransport(url: string, tls: RemoteTlsConfig | undefined, al
 }
 
 function tlsConfigured(tls: RemoteTlsConfig | undefined): boolean {
-	return tls !== undefined && (tls.caFile !== undefined || tls.certFile !== undefined || tls.keyFile !== undefined);
+	return (
+		tls !== undefined &&
+		(tls.caFile !== undefined || tls.certFile !== undefined || tls.keyFile !== undefined || tls.pinFile !== undefined)
+	);
 }
 
 // ---------------------------------------------------------------------------

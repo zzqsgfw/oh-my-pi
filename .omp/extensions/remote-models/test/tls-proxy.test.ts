@@ -1,10 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, X509Certificate } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { PeerCertificate } from "node:tls";
 import { gzipSync } from "node:zlib";
 import type { BunFile } from "bun";
+import { buildCertPinCheck, normalizeCertPin } from "../src/cert-pin";
 import { buildTlsFetchOptions, startTlsProxy, TlsProxyRegistry, type TlsProxyHandle } from "../src/tls-proxy";
 
 function opensslAvailable(): boolean {
@@ -101,17 +104,23 @@ function generateCerts(dir: string): TestCerts {
 	return { ca: caCrt, cert: srvCrt, key: srvKey, clientCert: cliCrt, clientKey: cliKey };
 }
 
+/** SHA-256 of the leaf DER, matching what Bun exposes as `cert.raw`. */
+function certificatePin(pemFile: string): string {
+	return createHash("sha256").update(new X509Certificate(readFileSync(pemFile)).raw).digest("hex");
+}
+
 const describeTls = opensslAvailable() ? describe : describe.skip;
 
 describeTls("TLS CA proxy", () => {
 	let dir = "";
+	let certs: TestCerts;
 	let upstream: ReturnType<typeof Bun.serve> | undefined;
 	let remoteBaseUrl = "";
 	let handle: TlsProxyHandle | undefined;
 
 	beforeAll(async () => {
 		dir = mkdtempSync(join(tmpdir(), "omp-remote-models-tls-"));
-		const certs = generateCerts(dir);
+		certs = generateCerts(dir);
 		const encoder = new TextEncoder();
 		upstream = Bun.serve({
 			hostname: "127.0.0.1",
@@ -214,6 +223,90 @@ describeTls("TLS CA proxy", () => {
 		expect(response.headers.get("location")).toBe("/v1/pi/models");
 	});
 
+	test("pins the server leaf certificate even when the CA chain verifies", async () => {
+		const pinFile = join(dir, "leaf.pin");
+		writeFileSync(pinFile, `${certificatePin(certs.cert)}\n`);
+		const pinned = await startTlsProxy({ remoteBaseUrl, caFile: certs.ca, pinFile });
+		try {
+			expect(pinned.pinFile).toBe(pinFile);
+			const response = await fetch(`${pinned.baseUrl}/pi/models`);
+			expect(response.status).toBe(200);
+			expect(pinned.stats().failures).toBe(0);
+		} finally {
+			pinned.close();
+		}
+	});
+
+	test("rejects a different leaf issued under the same CA", async () => {
+		const pinFile = join(dir, "wrong.pin");
+		writeFileSync(pinFile, `${"00".repeat(32)}\n`);
+		const pinned = await startTlsProxy({ remoteBaseUrl, caFile: certs.ca, pinFile });
+		try {
+			const response = await fetch(`${pinned.baseUrl}/pi/models`);
+			expect(response.status).toBe(502);
+			const payload = (await response.json()) as { error?: { message?: string } };
+			expect(payload.error?.message).toContain("tls.pinFile");
+			expect(payload.error?.message).toContain("MITM");
+			const stats = pinned.stats();
+			expect(stats.failures).toBe(1);
+			expect(stats.lastFailure).toContain("does not match tls.pinFile");
+		} finally {
+			pinned.close();
+		}
+	});
+
+	test("fails fast on a missing or malformed pin file", async () => {
+		await expect(
+			startTlsProxy({ remoteBaseUrl, caFile: certs.ca, pinFile: join(dir, "absent.pin") }),
+		).rejects.toThrow(/does not exist/);
+
+		const malformed = join(dir, "malformed.pin");
+		writeFileSync(malformed, "not-a-fingerprint\n");
+		await expect(startTlsProxy({ remoteBaseUrl, caFile: certs.ca, pinFile: malformed })).rejects.toThrow(
+			/SHA-256 hex/,
+		);
+	});
+
+	test("the shared pin helper matches the leaf DER and classifies failures", () => {
+		const x509 = new X509Certificate(readFileSync(certs.cert));
+		const peer = {
+			subject: { CN: "localhost" },
+			subjectaltname: x509.subjectAltName,
+			raw: x509.raw,
+		} as unknown as PeerCertificate;
+		const check = buildCertPinCheck(certificatePin(certs.cert));
+		expect(check("127.0.0.1", peer)).toBeUndefined();
+		expect(check("localhost", peer)).toBeUndefined();
+
+		const mismatch = check("127.0.0.1", { ...peer, raw: Buffer.from([1, 2, 3]) } as PeerCertificate);
+		expect((mismatch as Error & { code?: string }).code).toBe("CERT_PIN_MISMATCH");
+		expect(mismatch?.message).toContain("tls.pinFile");
+		expect(mismatch?.message).toContain("MITM");
+
+		const missing = check("127.0.0.1", { ...peer, raw: undefined } as unknown as PeerCertificate);
+		expect((missing as Error & { code?: string }).code).toBe("CERT_PIN_MISSING");
+		expect(missing?.message).toContain("tls.pinFile");
+		expect(missing?.message).toContain("MITM");
+
+		// The hostname check runs first, as in node:tls.
+		const hostname = check("wrong.example", peer);
+		expect(hostname).toBeDefined();
+		expect((hostname as Error & { code?: string }).code).not.toBe("CERT_PIN_MISMATCH");
+	});
+
+	test("starts with a pin-only TLS configuration", async () => {
+		const pinFile = join(dir, "pinonly.pin");
+		writeFileSync(pinFile, certificatePin(certs.cert));
+		const pinned = await startTlsProxy({ remoteBaseUrl, pinFile });
+		try {
+			expect(pinned.pinFile).toBe(pinFile);
+			expect(pinned.mtls).toBe(false);
+			expect(pinned.caFile).toBeUndefined();
+		} finally {
+			pinned.close();
+		}
+	});
+
 	test("rejects a missing CA file", async () => {
 		await expect(startTlsProxy({ remoteBaseUrl, caFile: join(dir, "absent.pem") })).rejects.toThrow(/does not exist/);
 	});
@@ -247,6 +340,14 @@ describeTls("TLS CA proxy", () => {
 		} finally {
 			registry.closeAll();
 		}
+	});
+});
+
+describe("cert-pin helper", () => {
+	test("normalizes pin text and rejects malformed fingerprints", () => {
+		expect(normalizeCertPin(`  ${"AB".repeat(32)}\n`)).toBe("ab".repeat(32));
+		expect(() => normalizeCertPin("not-a-fingerprint", "tls.pinFile")).toThrow(/tls\.pinFile must contain/);
+		expect(() => normalizeCertPin("ab".repeat(31))).toThrow(/SHA-256 hex/);
 	});
 });
 

@@ -12,7 +12,8 @@
 	},
 	"scripts": {
 		"build": "bun run build:relay && bun run build:auth",
-		"build:relay": "bun build src/relay/cli.ts --compile --target=bun-linux-x64 --outfile dist/omp-relay",
+		"build:local": "bun scripts/build-artifacts.ts",
+		"build:relay": "bun scripts/build-relay.ts",
 		"build:auth": "bun run scripts/build-auth-lite.ts",
 		"check:types": "bun check --no-script -p tsconfig.json",
 		"test": "bun test"

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+import { createHash, X509Certificate } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -26,6 +26,7 @@ import {
 	type ConnectResult,
 	type TransferProgress,
 } from "../src/connect";
+import { parseBuildManifest, type LocalArtifactBuildRequest } from "../src/build";
 import { readRemoteEntry, writeRemoteEntryAtomic } from "../src/inventory";
 
 // ---------------------------------------------------------------------------
@@ -57,6 +58,8 @@ interface FakePlan {
 	sshFailure?: (script: string) => ConnectExecResult | undefined;
 	/** Remote installed path -> sha256; absent means the file does not exist. */
 	installedHashes?: Record<string, string>;
+	/** Staged-path hash overrides (by artifact role), used by local-build tests. */
+	artifactHashes?: { relay?: string; auth?: string; addon?: string };
 	/** Fail an rsync whose destination ends with `/<target>`. */
 	rsyncFailure?: { target: string; stderr: string };
 	/** Emit rsync progress2 chunks through options.onOutput. */
@@ -104,18 +107,56 @@ function scriptOf(call: RecordedCall): string {
 	return call.args[call.args.length - 1] ?? "";
 }
 
+/** `-out` target of a recorded openssl command. */
+function opensslOut(call: RecordedCall): string {
+	const index = call.args.indexOf("-out");
+	return index >= 0 ? (call.args[index + 1] ?? "") : "";
+}
+
+function argAfter(call: RecordedCall, flag: string): string {
+	return call.args[call.args.indexOf(flag) + 1] ?? "";
+}
+
+/** A syntactically valid throwaway certificate so connect can hash the leaf DER. */
+const TEST_CERT_PEM = `-----BEGIN CERTIFICATE-----
+MIIBZzCCARmgAwIBAgIUFM99tm3+xel1vUeslSzS2+70FKgwBQYDK2VwMBsxGTAX
+BgNVBAMMEG9tcC1jb25uZWN0LXRlc3QwHhcNMjYxMjEyMTU0NzM1WhcNMzYxMjA5
+MTU0NzM1WjAbMRkwFwYDVQQDDBBvbXAtY29ubmVjdC10ZXN0MCowBQYDK2VwAyEA
+98ucDziWPaxhn6kSJgkZW5OtfXJfCzyiCDQLBvM7F3WjbzBtMB0GA1UdDgQWBBT7
+FOiZdPDeDzsJvZsTzb4woBhljTAfBgNVHSMEGDAWgBT7FOiZdPDeDzsJvZsTzb4w
+oBhljTAPBgNVHRMBAf8EBTADAQH/MBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAA
+ATAFBgMrZXADQQCwxi9kJJYPMtQNtGCak22jcXhc+UQG7X4Cr7T7lvZS9W6FH21T
++6RpKGh8fzF4/LOFDDDAzG4whe2J8JswIoUC
+-----END CERTIFICATE-----
+`;
+const TEST_CERT_PIN = createHash("sha256").update(new X509Certificate(TEST_CERT_PEM).raw).digest("hex");
+
+/**
+ * Distinct client-CA bundle emitted for `req -x509` with a `-client-ca`
+ * subject. connect only treats it as an opaque upload source, so a plain PEM
+ * marker is enough to prove which CA the relay receives.
+ */
+const TEST_CLIENT_CA_PEM = `-----BEGIN CERTIFICATE-----
+FAKE-CLIENT-CA-CERTIFICATE
+-----END CERTIFICATE-----
+`;
+
 /** Local openssl fake: creates every requested `-out` file with dummy PEM. */
 function fakeOpenSSL(command: string, args: string[]): ConnectExecResult {
 	const outIndex = args.indexOf("-out");
 	const out = outIndex >= 0 ? args[outIndex + 1] : undefined;
 	if (out === undefined) return exit(command, 1, "missing -out");
-	let content = "-----BEGIN CERTIFICATE-----\nFAKE-CERT\n-----END CERTIFICATE-----\n";
+	const subjectIndex = args.indexOf("-subj");
+	const subject = subjectIndex >= 0 ? (args[subjectIndex + 1] ?? "") : "";
+	let content = TEST_CERT_PEM;
 	if (args[0] === "genpkey") {
 		content = "-----BEGIN PRIVATE KEY-----\nFAKE-KEY\n-----END PRIVATE KEY-----\n";
-	} else if (args[0] === "req" && args.includes("-x509")) {
-		content = "-----BEGIN CERTIFICATE-----\nFAKE-CA\n-----END CERTIFICATE-----\n";
-	} else if (args[0] === "req") {
+	} else if (args[0] === "req" && !args.includes("-x509")) {
 		content = "-----BEGIN CERTIFICATE REQUEST-----\nFAKE-CSR\n-----END CERTIFICATE REQUEST-----\n";
+	} else if (args[0] === "req" && subject.endsWith("-client-ca")) {
+		// The client CA bundle must be distinguishable from the server CA so
+		// upload assertions can prove which one is shipped to the relay.
+		content = TEST_CLIENT_CA_PEM;
 	}
 	mkdirSync(dirname(out), { recursive: true });
 	writeFileSync(out, content, { mode: 0o600 });
@@ -144,9 +185,9 @@ function fakeRunner(plan: FakePlan = {}) {
 		// always answer with the local artifact hash.
 		if (target.startsWith("/usr/local/bin/") || target.startsWith("/var/lib/omp-relay/")) return undefined;
 		const name = target.split("/").pop();
-		if (name === "omp-relay") return relayHash;
-		if (name === "omp-auth") return authHash;
-		if (name === "pi_natives.linux-x64.node") return addonHash;
+		if (name === "omp-relay") return plan.artifactHashes?.relay ?? relayHash;
+		if (name === "omp-auth") return plan.artifactHashes?.auth ?? authHash;
+		if (name === "pi_natives.linux-x64.node") return plan.artifactHashes?.addon ?? addonHash;
 		return undefined;
 	};
 	const runner: ConnectRunner = {
@@ -346,8 +387,8 @@ interface Fixture {
 	root: string;
 	home: string;
 	env: Record<string, string | undefined>;
-	distRelay: string;
-	distAuth: string;
+	relayBinary: string;
+	authBinary: string;
 	addon: string;
 	tokenFile: string;
 	certFiles: { caFile: string; certFile: string; keyFile: string };
@@ -371,8 +412,8 @@ function makeFixture(): Fixture {
 	fixtures.push(root);
 	const home = join(root, "remote-home");
 	const env = { HOME: join(root, "user-home") };
-	const distRelay = writeFile(join(root, "dist", "omp-relay"), "fake-relay-binary", 0o755);
-	const distAuth = writeFile(join(root, "dist", "omp-auth"), "fake-auth-binary", 0o755);
+	const relayBinary = writeFile(join(root, "build", "omp-relay"), "fake-relay-binary", 0o755);
+	const authBinary = writeFile(join(root, "build", "omp-auth"), "fake-auth-binary", 0o755);
 	const addon = writeFile(
 		join(root, "addon", "pi_natives.linux-x64.node"),
 		"fake-addon",
@@ -385,7 +426,7 @@ function makeFixture(): Fixture {
 		keyFile: writeFile(join(certsDir, "client.key"), "FAKE-CLIENT-KEY\n", 0o600),
 	};
 	const tokenFile = writeFile(join(root, "attach-token"), "attach-token-1234567890\n", 0o600);
-	return { root, home, env, distRelay, distAuth, addon, tokenFile, certFiles };
+	return { root, home, env, relayBinary, authBinary, addon, tokenFile, certFiles };
 }
 
 function installHarness(
@@ -402,8 +443,8 @@ function installHarness(
 		env: fixture.env,
 		runner: fakes.runner,
 		fetchImpl: fetch.impl,
-		distRelay: fixture.distRelay,
-		distAuth: fixture.distAuth,
+		relayBinary: fixture.relayBinary,
+		authBinary: fixture.authBinary,
 		addonBinary: fixture.addon,
 		installTools: true,
 		skipIngressProbe: true,
@@ -445,6 +486,171 @@ function stdinOf(calls: RecordedCall[], marker: string): string | undefined {
 		.map(call => call.options?.stdin)
 		.filter((value): value is string => typeof value === "string")
 		.find(value => value.includes(marker));
+}
+
+// ---------------------------------------------------------------------------
+// Local build manifest fixtures (hermetic: no real git, no bun build)
+// ---------------------------------------------------------------------------
+
+interface BuildFixture {
+	root: string;
+	repoRoot: string;
+	packageDir: string;
+	buildDir: string;
+	head: string;
+	relaySource: string;
+	authSource: string;
+	sharedSource: string;
+	relayBinary: string;
+	authBinary: string;
+	addon: string;
+	addonVersion: string;
+	hashes: { relay: string; auth: string; addon: string };
+}
+
+interface BuildFixtureSeed {
+	head?: string;
+	addonVersion?: string;
+	addonVersionInManifest?: string;
+	addonText?: string;
+}
+
+function sha256Text(text: string): string {
+	return createHash("sha256").update(text).digest("hex");
+}
+
+function stampedAddonText(version = ADDON_VERSION): string {
+	return `fake-addon-build\0PI_NATIVES_VERSION_STAMP:${version}\0`;
+}
+
+function writeBuildFixtureManifest(
+	fixture: BuildFixture,
+	overrides: { sourceSha?: string; addonVersion?: string } = {},
+): Record<string, unknown> {
+	const inputs = (source: string) => [
+		{
+			path: `packages/remote-models/src/shared/common.ts`,
+			sha256: sha256Text(readFileSync(fixture.sharedSource, "utf8")),
+		},
+		{
+			path: `packages/remote-models/src/${source}`,
+			sha256: sha256Text(readFileSync(source === "relay/cli.ts" ? fixture.relaySource : fixture.authSource, "utf8")),
+		},
+	];
+	const manifest = {
+		schema: 2,
+		sourceSha: overrides.sourceSha ?? fixture.head,
+		sourceDirty: false,
+		addonVersion: overrides.addonVersion ?? fixture.addonVersion,
+		addonFile: ADDON_FILENAME,
+		artifacts: {
+			relay: {
+				file: "omp-relay",
+				sha256: fixture.hashes.relay,
+				bytes: statSync(fixture.relayBinary).size,
+				inputs: inputs("relay/cli.ts"),
+			},
+			auth: {
+				file: "omp-auth",
+				sha256: fixture.hashes.auth,
+				bytes: statSync(fixture.authBinary).size,
+				inputs: inputs("auth/index.ts"),
+			},
+			addon: { file: ADDON_FILENAME, sha256: fixture.hashes.addon, bytes: statSync(fixture.addon).size },
+		},
+		builtAt: new Date().toISOString(),
+		build: { bun: "1.4.5-test", platform: "linux", arch: "x64", target: "linux-x64" },
+	};
+	writeFile(join(fixture.buildDir, "build.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+	return manifest;
+}
+
+function makeBuildFixture(seed: BuildFixtureSeed = {}): BuildFixture {
+	const root = mkdtempSync(join(tmpdir(), "omp-connect-build-"));
+	fixtures.push(root);
+	const repoRoot = join(root, "repo");
+	const packageDir = join(repoRoot, "packages", "remote-models");
+	const buildDir = join(packageDir, "build");
+	const head = seed.head ?? "a".repeat(40);
+	const relayText = "build-fixture-relay-v1";
+	const authText = "build-fixture-auth-v1";
+	const addonText = seed.addonText ?? stampedAddonText(seed.addonVersion ?? ADDON_VERSION);
+	const relaySource = writeFile(join(packageDir, "src/relay/cli.ts"), "relay-source-v1");
+	const authSource = writeFile(join(packageDir, "src/auth/index.ts"), "auth-source-v1");
+	const sharedSource = writeFile(join(packageDir, "src/shared/common.ts"), "shared-source-v1");
+	const relayBinary = writeFile(join(buildDir, "omp-relay"), relayText, 0o755);
+	const authBinary = writeFile(join(buildDir, "omp-auth"), authText, 0o755);
+	const addon = writeFile(join(buildDir, ADDON_FILENAME), addonText, 0o644);
+	const fixture: BuildFixture = {
+		root,
+		repoRoot,
+		packageDir,
+		buildDir,
+		head,
+		relaySource,
+		authSource,
+		sharedSource,
+		relayBinary,
+		authBinary,
+		addon,
+		addonVersion: ADDON_VERSION,
+		hashes: { relay: sha256Text(relayText), auth: sha256Text(authText), addon: sha256Text(addonText) },
+	};
+	writeBuildFixtureManifest(fixture, {
+		...(seed.addonVersionInManifest === undefined ? {} : { addonVersion: seed.addonVersionInManifest }),
+	});
+	return fixture;
+}
+
+/** Rewrite the build artifacts/manifest as a successful local build would. */
+function rebuildBuildFixture(
+	fixture: BuildFixture,
+	hashes: { relay?: string; auth?: string; addon?: string },
+	revision: string,
+	sourceSha = fixture.head,
+): void {
+	const relayText = `build-fixture-relay-${revision}`;
+	const authText = `build-fixture-auth-${revision}`;
+	const addonText = stampedAddonText(fixture.addonVersion);
+	writeFile(fixture.relayBinary, relayText, 0o755);
+	writeFile(fixture.authBinary, authText, 0o755);
+	writeFile(fixture.addon, addonText, 0o644);
+	fixture.hashes = {
+		relay: sha256Text(relayText),
+		auth: sha256Text(authText),
+		addon: sha256Text(addonText),
+	};
+	Object.assign(hashes, fixture.hashes);
+	fixture.head = sourceSha;
+	writeBuildFixtureManifest(fixture, { sourceSha });
+}
+
+function buildHarness(fixture: BuildFixture, plan: FakePlan = {}, extra: Partial<ConnectOptions> = {}) {
+	const artifactHashes = { ...(plan.artifactHashes ?? {}), ...fixture.hashes };
+	plan.artifactHashes = artifactHashes;
+	const fakes = fakeRunner(plan);
+	const fetch = fakeFetch();
+	const builds: LocalArtifactBuildRequest[] = [];
+	const options: ConnectOptions = {
+		target: "relay",
+		home: join(fixture.root, "remote-home"),
+		env: { HOME: join(fixture.root, "user-home") },
+		runner: fakes.runner,
+		fetchImpl: fetch.impl,
+		repoRoot: fixture.repoRoot,
+		buildDir: fixture.buildDir,
+		gitHead: async () => fixture.head,
+		buildArtifacts: async request => {
+			builds.push(request);
+		},
+		installTools: true,
+		skipIngressProbe: true,
+		healthRetries: 0,
+		healthRetryDelayMs: 0,
+		timeoutMs: 5000,
+		...extra,
+	};
+	return { ...fakes, fetch, options, builds, plan, artifactHashes };
 }
 
 // ---------------------------------------------------------------------------
@@ -731,13 +937,14 @@ describe("connectRemote attach", () => {
 
 	test("preserves an existing install block on attach", async () => {
 		const fixture = makeFixture();
+		const pinFile = join(fixture.home, "relay", "server.pin");
 		await writeRemoteEntryAtomic(
 			{
 				id: "relay.example",
 				provider: "relay.example",
 				baseUrl: "https://relay.example",
 				tokenFile: fixture.tokenFile,
-				tls: fixture.certFiles,
+				tls: { ...fixture.certFiles, pinFile },
 				bridge: { enabled: false },
 				install: {
 					schema: 2,
@@ -754,6 +961,7 @@ describe("connectRemote attach", () => {
 		expect((await connectRemote(harness.options)).ok).toBe(true);
 		const entry = await readRemoteEntry(entryFile(fixture, "relay.example"), { homeDir: fixture.env.HOME! });
 		expect(entry.install).toMatchObject({ schema: 2, login: { command: ["/usr/local/bin/omp-relay", "login"] } });
+		expect(entry.tls?.pinFile).toBe(pinFile);
 	});
 });
 
@@ -769,7 +977,7 @@ describe("connectRemote install", () => {
 
 		expect(result.ok).toBe(true);
 		expect(result.mode).toBe("install");
-		expect(startStages(result)).toEqual(["ssh", "upload", "certs", "install", "health", "local"]);
+		expect(startStages(result)).toEqual(["ssh", "build", "upload", "certs", "install", "health", "local"]);
 		expect(result.health).toEqual({ healthz: true, ready: true, models: 1, serverVersion: "0.1.0" });
 
 		// Uploads: exactly the two binaries + addon; no template tree.
@@ -777,7 +985,7 @@ describe("connectRemote install", () => {
 		expect(rsyncCalls).toHaveLength(3);
 		// The pool runs three rsyncs concurrently, so completion (and call) order
 		// is not guaranteed; compare the uploaded source set, not positions.
-		const expectedSources = [fixture.distRelay, fixture.distAuth, fixture.addon];
+		const expectedSources = [fixture.relayBinary, fixture.authBinary, fixture.addon];
 		const uploadedSources = rsyncCalls.map(call => expectedSources.find(source => call.args.includes(source)));
 		expect(uploadedSources.sort()).toEqual([...expectedSources].sort());
 		for (const call of rsyncCalls) {
@@ -894,6 +1102,10 @@ describe("connectRemote install", () => {
 		const file = entryFile(fixture, "relay");
 		expect(statSync(file).mode & 0o777).toBe(0o600);
 		const entry = await readRemoteEntry(file, { homeDir: fixture.env.HOME! });
+		const pinFile = join(fixture.home, "relay", "server.pin");
+		expect(entry.tls?.pinFile).toBe(pinFile);
+		expect(statSync(pinFile).mode & 0o777).toBe(0o600);
+		expect(readFileSync(pinFile, "utf8").trim()).toBe(TEST_CERT_PIN);
 		expect(entry.install).toEqual({
 			schema: 2,
 			binaries: { relay: "/usr/local/bin/omp-relay", auth: "/usr/local/bin/omp-auth" },
@@ -916,7 +1128,45 @@ describe("connectRemote install", () => {
 		const argv = harness.calls.map(callText).join("\n");
 		expect(argv).not.toContain(token);
 		expect(JSON.stringify(result)).not.toContain(token);
-		expect(statSync(join(fixture.home, "relay", "ca.key")).mode & 0o777).toBe(0o600);
+		const stateDir = join(fixture.home, "relay");
+		for (const file of ["ca.pem", "ca.key", "client-ca.pem", "client-ca.key"]) {
+			expect(statSync(join(stateDir, file)).mode & 0o777).toBe(0o600);
+		}
+
+		// Separate CAs: the device certificate is signed by the client CA, the
+		// server certificate by the server CA.
+		const serverCaPem = readFileSync(join(stateDir, "ca.pem"), "utf8");
+		const clientCaPem = readFileSync(join(stateDir, "client-ca.pem"), "utf8");
+		expect(clientCaPem).toBe(TEST_CLIENT_CA_PEM);
+		expect(clientCaPem).not.toBe(serverCaPem);
+		const x509Signs = harness.calls.filter(
+			call => call.command === "openssl" && call.args[0] === "x509" && call.args.includes("-req"),
+		);
+		const clientSign = x509Signs.find(call => opensslOut(call).endsWith("/client.crt"));
+		const serverSign = x509Signs.find(call => opensslOut(call).endsWith("/server.crt"));
+		expect(clientSign).toBeDefined();
+		expect(serverSign).toBeDefined();
+		expect(argAfter(clientSign!, "-CA")).toBe(join(stateDir, "client-ca.pem"));
+		expect(argAfter(clientSign!, "-CAkey")).toBe(join(stateDir, "client-ca.key"));
+		expect(argAfter(clientSign!, "-CAserial")).toBe(join(stateDir, "client-ca.srl"));
+		expect(clientSign!.args).not.toContain(join(stateDir, "ca.pem"));
+		expect(argAfter(serverSign!, "-CA")).toBe(join(stateDir, "ca.pem"));
+		expect(argAfter(serverSign!, "-CAkey")).toBe(join(stateDir, "ca.key"));
+		expect(argAfter(serverSign!, "-CAserial")).toBe(join(stateDir, "ca.srl"));
+		expect(serverSign!.args).not.toContain(join(stateDir, "client-ca.pem"));
+
+		// The relay's client CA bundle is the client CA, not the server CA.
+		const clientCaUpload = harness.calls.find(
+			call =>
+				call.command === "ssh" &&
+				typeof call.options?.stdin === "string" &&
+				scriptOf(call).includes("/client-ca.pem"),
+		);
+		expect(clientCaUpload).toBeDefined();
+		expect(clientCaUpload!.options!.stdin).toBe(clientCaPem);
+		expect(clientCaUpload!.options!.stdin).not.toBe(serverCaPem);
+		// The pin still describes the server leaf issued by the server CA.
+		expect(readFileSync(join(stateDir, "server.pin"), "utf8").trim()).toBe(TEST_CERT_PIN);
 	});
 
 	test("is idempotent: reuses the CA, model token and remote gateway/tools tokens on upgrade", async () => {
@@ -924,6 +1174,8 @@ describe("connectRemote install", () => {
 		const first = installHarness(fixture);
 		expect((await connectRemote(first.options)).ok).toBe(true);
 		const caBefore = readFileSync(join(fixture.home, "relay", "ca.pem"), "utf8");
+		const clientCaBefore = readFileSync(join(fixture.home, "relay", "client-ca.pem"), "utf8");
+		const clientCaKeyBefore = readFileSync(join(fixture.home, "relay", "client-ca.key"), "utf8");
 		const tokenBefore = readFileSync(join(fixture.home, "relay", "model.token"), "utf8");
 		const toolsTokenBefore = readFileSync(join(fixture.home, "relay", "tools.token"), "utf8").trim();
 
@@ -947,6 +1199,14 @@ describe("connectRemote install", () => {
 		const result = await connectRemote(second.options);
 		expect(result.ok).toBe(true);
 		expect(readFileSync(join(fixture.home, "relay", "ca.pem"), "utf8")).toBe(caBefore);
+		expect(readFileSync(join(fixture.home, "relay", "client-ca.pem"), "utf8")).toBe(clientCaBefore);
+		expect(readFileSync(join(fixture.home, "relay", "client-ca.key"), "utf8")).toBe(clientCaKeyBefore);
+		// No CA is regenerated: neither the server nor the client pair.
+		expect(
+			second.calls.some(
+				call => call.command === "openssl" && call.args[0] === "req" && call.args.includes("-x509"),
+			),
+		).toBe(false);
 		expect(readFileSync(join(fixture.home, "relay", "model.token"), "utf8")).toBe(tokenBefore);
 		expect(readFileSync(join(fixture.home, "relay", "tools.token"), "utf8").trim()).toBe(toolsTokenBefore);
 		const authEnv = stdinOf(second.calls, "OMP_AUTH_BROKER_URL=");
@@ -1230,11 +1490,45 @@ describe("connectRemote install", () => {
 		expect(existsSync(entryFile(fixture, "relay"))).toBe(false);
 		expect(existsSync(join(fixture.home, "relay", "model.token"))).toBe(false);
 		expect(existsSync(join(fixture.home, "relay", "ca.key"))).toBe(false);
+		expect(existsSync(join(fixture.home, "relay", "client-ca.pem"))).toBe(false);
+		expect(existsSync(join(fixture.home, "relay", "client-ca.key"))).toBe(false);
+		expect(existsSync(join(fixture.home, "relay", "client-ca.srl"))).toBe(false);
 
 		const scripts = harness.calls.map(scriptOf).join("\n");
 		expect(scripts).toContain("exit $ok");
 		expect(scripts).toContain("systemctl stop omp-relay");
 		expect(scripts).toMatch(/rm -rf \/tmp\/omp-connect-relay-/);
+	});
+
+	test("refuses an incomplete client CA pair instead of regenerating one", async () => {
+		for (const [present, missing] of [
+			["client-ca.pem", "client-ca.key"],
+			["client-ca.key", "client-ca.pem"],
+		] as const) {
+			const fixture = makeFixture();
+			const stateDir = join(fixture.home, "relay");
+			const content = present.endsWith(".pem") ? TEST_CLIENT_CA_PEM : "FAKE-CLIENT-CA-KEY\n";
+			writeFile(join(stateDir, present), content, 0o600);
+
+			const harness = installHarness(fixture);
+			const result = await connectRemote(harness.options);
+			expect(result.ok).toBe(false);
+			expect(result.errorCode).toBe("cert");
+			expect(result.error).toContain("local client CA is incomplete");
+			expect(result.error).toContain(join(stateDir, missing));
+			expect(result.error).toContain(stateDir);
+			// The lone half is left exactly as it was; connect never invents the sibling.
+			expect(readFileSync(join(stateDir, present), "utf8")).toBe(content);
+			expect(existsSync(join(stateDir, missing))).toBe(false);
+
+			// A dry run reports the same broken state before planning any mutation.
+			const dryRun = installHarness(fixture, {}, {}, { dryRun: true });
+			const dryRunResult = await connectRemote(dryRun.options);
+			expect(dryRunResult.ok).toBe(false);
+			expect(dryRunResult.errorCode).toBe("cert");
+			expect(dryRunResult.error).toContain("local client CA is incomplete");
+			expect(dryRunResult.error).toContain(join(stateDir, missing));
+		}
 	});
 
 	test("reuses an existing gateway token from the broker token file without exposing it", async () => {
@@ -1343,7 +1637,7 @@ describe("connectRemote install", () => {
 		expect(result.dryRun).toBe(true);
 		expect(result.remoteFile).toBeUndefined();
 		expect(result.health).toBeUndefined();
-		expect(startStages(result)).toEqual(["ssh"]);
+		expect(startStages(result)).toEqual(["ssh", "build"]);
 		const plan = result.plan?.join("\n") ?? "";
 		expect(plan).toContain("first install");
 		expect(plan).toContain("remote build is not supported");
@@ -1426,5 +1720,289 @@ describe("connectRemote progress and target forms", () => {
 			},
 		});
 		expect(result.ok).toBe(true);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Local build manifest preflight
+// ---------------------------------------------------------------------------
+
+describe("connectRemote local build preflight", () => {
+	test("uses a fresh build manifest without running the local build", async () => {
+		const fixture = makeBuildFixture();
+		const harness = buildHarness(fixture);
+		const result = await connectRemote(harness.options);
+
+		expect(result.ok).toBe(true);
+		expect(harness.builds).toHaveLength(0);
+		expect(result.stages.filter(event => event.stage === "build").map(event => event.status)).toEqual([
+			"start",
+			"done",
+		]);
+		expect(result.stages.find(event => event.stage === "build" && event.status === "done")?.message).toContain("fresh");
+
+		const sources = harness.calls
+			.filter(call => call.command === "rsync")
+			.map(call => [fixture.relayBinary, fixture.authBinary, fixture.addon].find(source => call.args.includes(source)));
+		expect(sources.sort()).toEqual([fixture.relayBinary, fixture.authBinary, fixture.addon].sort());
+	});
+
+	test("rebuilds only relay when relay code changes", async () => {
+		const fixture = makeBuildFixture();
+		const newHead = "b".repeat(40);
+		fixture.head = newHead;
+		writeFile(fixture.relaySource, "relay-source-v2");
+		const harness = buildHarness(fixture);
+		harness.options.buildArtifacts = async request => {
+			harness.builds.push(request);
+			rebuildBuildFixture(fixture, harness.artifactHashes, "v2", newHead);
+		};
+
+		const result = await connectRemote(harness.options);
+
+		expect(result.ok).toBe(true);
+		expect(harness.builds).toHaveLength(1);
+		expect(harness.builds[0]!.sourceSha).toBe(newHead);
+		expect(harness.builds[0]!.targets).toEqual(["relay"]);
+		expect(harness.builds[0]!.includeAddon).toBe(false);
+		expect(harness.builds[0]!.reasons.join(" ")).toContain("build input for relay");
+		expect(result.stages.filter(event => event.stage === "build").map(event => event.status)).toEqual([
+			"start",
+			"done",
+		]);
+		const buildStart = result.stages.findIndex(event => event.stage === "build" && event.status === "start");
+		const uploadStart = result.stages.findIndex(event => event.stage === "upload" && event.status === "start");
+		expect(buildStart).toBeGreaterThanOrEqual(0);
+		expect(uploadStart).toBeGreaterThan(buildStart);
+	});
+
+	test("rebuilds only auth when auth code changes", async () => {
+		const fixture = makeBuildFixture();
+		writeFile(fixture.authSource, "auth-source-v2");
+		const harness = buildHarness(fixture);
+		harness.options.buildArtifacts = async request => {
+			harness.builds.push(request);
+			rebuildBuildFixture(fixture, harness.artifactHashes, "v2");
+		};
+
+		const result = await connectRemote(harness.options);
+
+		expect(result.ok).toBe(true);
+		expect(harness.builds).toHaveLength(1);
+		expect(harness.builds[0]!.targets).toEqual(["auth"]);
+		expect(harness.builds[0]!.includeAddon).toBe(false);
+	});
+
+	test("a shared source change rebuilds both targets", async () => {
+		const fixture = makeBuildFixture();
+		writeFile(fixture.sharedSource, "shared-source-v2");
+		const harness = buildHarness(fixture);
+		harness.options.buildArtifacts = async request => {
+			harness.builds.push(request);
+			rebuildBuildFixture(fixture, harness.artifactHashes, "v2");
+		};
+
+		const result = await connectRemote(harness.options);
+
+		expect(result.ok).toBe(true);
+		expect(harness.builds).toHaveLength(1);
+		expect(harness.builds[0]!.targets).toEqual(["relay", "auth"]);
+	});
+
+	test("a missing build manifest triggers a local rebuild", async () => {
+		const fixture = makeBuildFixture();
+		rmSync(join(fixture.buildDir, "build.json"));
+		const harness = buildHarness(fixture);
+		harness.options.buildArtifacts = async request => {
+			harness.builds.push(request);
+			rebuildBuildFixture(fixture, harness.artifactHashes, "v2");
+		};
+
+		const result = await connectRemote(harness.options);
+
+		expect(result.ok).toBe(true);
+		expect(harness.builds).toHaveLength(1);
+		expect(harness.builds[0]!.targets).toEqual(["relay", "auth"]);
+		expect(harness.builds[0]!.includeAddon).toBe(true);
+		expect(harness.builds[0]!.reasons.join(" ")).toContain("build manifest");
+		expect(harness.builds[0]!.reasons.join(" ")).toContain("missing");
+	});
+
+	test("aborts before upload when the local build fails", async () => {
+		const fixture = makeBuildFixture();
+		writeFile(fixture.relaySource, "relay-source-v2");
+		const harness = buildHarness(fixture);
+		harness.options.buildArtifacts = async request => {
+			harness.builds.push(request);
+			throw new Error("native linker exploded");
+		};
+
+		const result = await connectRemote(harness.options);
+
+		expect(result.ok).toBe(false);
+		expect(result.errorCode).toBe("build");
+		expect(result.error).toContain("cannot upload stale local artifacts");
+		expect(result.error).toContain("local build failed");
+		expect(result.error).toContain("native linker exploded");
+		expect(harness.calls.some(call => call.command === "rsync")).toBe(false);
+		expect(harness.calls.map(scriptOf).join("\n")).not.toContain("install -D");
+		expect(result.stages.filter(event => event.status === "error").map(event => event.stage)).toEqual(["build"]);
+	});
+
+	test("refuses to upload when the builder leaves stale artifacts behind", async () => {
+		const fixture = makeBuildFixture();
+		writeFile(fixture.relaySource, "relay-source-v2");
+		// The default injected builder records the request but writes nothing.
+		const harness = buildHarness(fixture);
+
+		const result = await connectRemote(harness.options);
+
+		expect(result.ok).toBe(false);
+		expect(result.errorCode).toBe("build");
+		expect(result.error).toContain("still stale");
+		expect(harness.calls.some(call => call.command === "rsync")).toBe(false);
+	});
+
+	test("explicit artifact overrides skip the build preflight entirely", async () => {
+		const fixture = makeFixture();
+		const harness = installHarness(
+			fixture,
+			{},
+			{},
+			{
+				repoRoot: "/definitely/missing/repo",
+				buildDir: "/definitely/missing/build",
+				gitHead: async () => {
+					throw new Error("git must not run with explicit artifact overrides");
+				},
+				buildArtifacts: async () => {
+					throw new Error("build must not run with explicit artifact overrides");
+				},
+			},
+		);
+
+		const result = await connectRemote(harness.options);
+
+		expect(result.ok).toBe(true);
+		expect(result.stages.filter(event => event.stage === "build").map(event => event.status)).toEqual([
+			"start",
+			"done",
+		]);
+		expect(result.stages.find(event => event.stage === "build" && event.status === "done")?.message).toContain(
+			"explicit artifact overrides",
+		);
+		const sources = harness.calls
+			.filter(call => call.command === "rsync")
+			.map(call => [fixture.relayBinary, fixture.authBinary, fixture.addon].find(source => call.args.includes(source)));
+		expect(sources.sort()).toEqual([fixture.relayBinary, fixture.authBinary, fixture.addon].sort());
+	});
+
+	test("a manifest addon-version mismatch triggers a rebuild", async () => {
+		const fixture = makeBuildFixture({ addonVersionInManifest: "0.0.1" });
+		const harness = buildHarness(fixture);
+		harness.options.buildArtifacts = async request => {
+			harness.builds.push(request);
+			rebuildBuildFixture(fixture, harness.artifactHashes, "v2");
+		};
+
+		const result = await connectRemote(harness.options);
+
+		expect(result.ok).toBe(true);
+		expect(harness.builds).toHaveLength(1);
+		expect(harness.builds[0]!.targets).toEqual([]);
+		expect(harness.builds[0]!.includeAddon).toBe(true);
+		expect(harness.builds[0]!.reasons.join(" ")).toContain("manifest addon version 0.0.1");
+	});
+
+	test("prebuilt mode refuses a mismatched native addon instead of uploading it", async () => {
+		const fixture = makeBuildFixture({ addonText: "addon-without-a-release-stamp" });
+		const harness = buildHarness(fixture, {}, { prebuilt: true });
+
+		const result = await connectRemote(harness.options);
+
+		expect(result.ok).toBe(false);
+		expect(result.errorCode).toBe("build");
+		expect(result.error).toContain("is unstamped");
+		expect(harness.calls.some(call => call.command === "rsync")).toBe(false);
+	});
+
+	test("a matching addon outside the build dir is not an upload source", async () => {
+		const fixture = makeBuildFixture();
+		rmSync(fixture.addon);
+		writeFile(join(fixture.repoRoot, "packages", "natives", "native", ADDON_FILENAME), stampedAddonText(), 0o644);
+		const harness = buildHarness(fixture, {}, { prebuilt: true });
+
+		const result = await connectRemote(harness.options);
+
+		expect(result.ok).toBe(false);
+		expect(result.errorCode).toBe("build");
+		expect(result.error).toContain("missing from the build directory");
+		expect(harness.calls.some(call => call.command === "rsync")).toBe(false);
+	});
+
+	test("the local build overlaps the SSH preflight", async () => {
+		const fixture = makeBuildFixture();
+		writeFile(fixture.relaySource, "relay-source-v2");
+		const harness = buildHarness(fixture);
+		let releaseBuild!: () => void;
+		const buildGate = new Promise<void>(resolve => {
+			releaseBuild = resolve;
+		});
+		let markBuildStarted!: () => void;
+		const buildStarted = new Promise<void>(resolve => {
+			markBuildStarted = resolve;
+		});
+		harness.options.buildArtifacts = async request => {
+			harness.builds.push(request);
+			markBuildStarted();
+			await buildGate;
+			rebuildBuildFixture(fixture, harness.artifactHashes, "v2");
+		};
+
+		const pending = connectRemote(harness.options);
+		try {
+			await buildStarted;
+			// The blocked build must not hold up the SSH preflight.
+			for (let attempt = 0; attempt < 200; attempt++) {
+				if (harness.calls.some(call => call.command === "ssh" && call.args[0] === "-G")) break;
+				await Bun.sleep(5);
+			}
+			expect(harness.calls.some(call => call.command === "ssh" && call.args[0] === "-G")).toBe(true);
+			// ...but nothing may be uploaded while it is still compiling.
+			expect(harness.calls.some(call => call.command === "rsync")).toBe(false);
+		} finally {
+			releaseBuild();
+		}
+
+		const result = await pending;
+		expect(result.ok).toBe(true);
+		expect(harness.builds).toHaveLength(1);
+	});
+
+	test("build manifest records source, addon version and artifact hashes", () => {
+		const fixture = makeBuildFixture();
+		const text = readFileSync(join(fixture.buildDir, "build.json"), "utf8");
+		const raw = JSON.parse(text) as Record<string, unknown>;
+		expect(raw.schema).toBe(2);
+		expect(raw.sourceSha).toBe(fixture.head);
+		expect(raw.addonVersion).toBe(ADDON_VERSION);
+		expect(raw.addonFile).toBe(ADDON_FILENAME);
+		expect((raw.artifacts as { relay: { inputs: unknown[] } }).relay.inputs.length).toBeGreaterThan(0);
+		expect(typeof raw.builtAt).toBe("string");
+		expect(Number.isNaN(Date.parse(raw.builtAt as string))).toBe(false);
+
+		const parsed = parseBuildManifest(text);
+		expect(parsed.ok).toBe(true);
+		if (!parsed.ok) return;
+		expect(parsed.manifest.sourceSha).toBe(fixture.head);
+		expect(parsed.manifest.addonVersion).toBe(ADDON_VERSION);
+		expect(parsed.manifest.artifacts.relay.sha256).toBe(fixture.hashes.relay);
+		expect(parsed.manifest.artifacts.auth.sha256).toBe(fixture.hashes.auth);
+		expect(parsed.manifest.artifacts.addon.sha256).toBe(fixture.hashes.addon);
+		expect(parsed.manifest.build.target).toBe("linux-x64");
+
+		const unsupported = parseBuildManifest(JSON.stringify({ ...(raw as object), schema: 99 }));
+		expect(unsupported.ok).toBe(false);
+		if (!unsupported.ok) expect(unsupported.error).toContain("schema 99");
 	});
 });

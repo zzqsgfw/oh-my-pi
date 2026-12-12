@@ -160,6 +160,88 @@ describe("parseRemoteEntry", () => {
 		});
 	});
 
+	test("resolves tls.pinFile and allows a pin-only TLS block", () => {
+		const home = tempDir();
+		expect(() =>
+			parseRemoteEntry({ ...minimal, tls: { pinFile: "relative/server.pin" } }, { homeDir: home }),
+		).toThrow(/absolute path/);
+
+		const entry = parseRemoteEntry({ ...minimal, tls: { pinFile: "~/server.pin" } }, { homeDir: home });
+		expect(entry.tls).toEqual({ pinFile: join(home, "server.pin") });
+		expect(
+			parseRemoteEntry(
+				{ ...minimal, tls: { caFile: "~/ca.pem", pinFile: "~/server.pin" } },
+				{ homeDir: home },
+			).tls,
+		).toEqual({ caFile: join(home, "ca.pem"), pinFile: join(home, "server.pin") });
+
+		expect(() =>
+			parseRemoteEntry(
+				{ ...minimal, baseUrl: "http://127.0.0.1:8080", tls: { pinFile: join(home, "server.pin") } },
+				{ homeDir: home },
+			),
+		).toThrow(/must use https/);
+	});
+
+	test("accepts bridge.tls.pinFile and inherits the top-level pin", () => {
+		const home = tempDir();
+		const own = parseRemoteEntry(
+			{
+				...minimal,
+				bridge: {
+					url: "wss://gateway.example/v1/tools/bridge",
+					tokenEnv: "UK_TOOLS_TOKEN",
+					tls: { pinFile: "~/bridge.pin" },
+				},
+			},
+			{ homeDir: home },
+		);
+		expect(own.bridge.tls).toEqual({ pinFile: join(home, "bridge.pin") });
+
+		const inherited = parseRemoteEntry(
+			{
+				...minimal,
+				tls: { caFile: "~/ca.pem", pinFile: "~/server.pin" },
+				bridge: {
+					url: "wss://gateway.example/v1/tools/bridge",
+					tokenEnv: "UK_TOOLS_TOKEN",
+				},
+			},
+			{ homeDir: home },
+		);
+		expect(inherited.bridge.tls).toEqual({ caFile: join(home, "ca.pem"), pinFile: join(home, "server.pin") });
+
+		// A pin-only bridge TLS configuration still forces wss.
+		expect(() =>
+			parseRemoteEntry(
+				{
+					...minimal,
+					bridge: {
+						url: "ws://127.0.0.1:8789/v1/tools/bridge",
+						allowInsecureWs: true,
+						tokenEnv: "UK_TOOLS_TOKEN",
+						tls: { pinFile: join(home, "server.pin") },
+					},
+				},
+				{ homeDir: home },
+			),
+		).toThrow(/must use wss/);
+
+		expect(() =>
+			parseRemoteEntry(
+				{
+					...minimal,
+					bridge: {
+						url: "wss://gateway.example/v1/tools/bridge",
+						tokenEnv: "UK_TOOLS_TOKEN",
+						tls: { pinFile: "relative/server.pin" },
+					},
+				},
+				{ homeDir: home },
+			),
+		).toThrow(/absolute path/);
+	});
+
 	test("requires https except for a loopback host without TLS files", () => {
 		expect(() => parseRemoteEntry({ ...minimal, baseUrl: "http://gateway.example" })).toThrow(
 			/https for a non-loopback host/,

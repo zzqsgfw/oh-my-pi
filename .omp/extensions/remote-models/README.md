@@ -25,9 +25,10 @@ Example entry (placeholders only):
 	"baseUrl": "https://<gateway-host>",
 	"tokenFile": "<absolute-path-to-model.token>",
 	"tls": {
-		"caFile": "<absolute-path-to-ca.pem>",
+		"caFile": "<absolute-path-to-server-ca.pem>",
 		"certFile": "<absolute-path-to-client.crt>",
-		"keyFile": "<absolute-path-to-client.key>"
+		"keyFile": "<absolute-path-to-client.key>",
+		"pinFile": "<absolute-path-to-server.pin>"
 	},
 	"bridge": {
 		"enabled": true,
@@ -43,9 +44,12 @@ Example entry (placeholders only):
   `baseUrl` ending in `/v1` is a legacy OpenAI remote and is rejected with a
   validation error; use the relay origin instead. baseUrl must be `https`
   unless the host is loopback and no TLS file is set. Any
-  `tls.caFile`/`certFile`/`keyFile` forces `https` and starts a loopback proxy
-  that carries the CA and client identity; the provider points at that proxy.
-  `certFile` and `keyFile` must be paired.
+  `tls.caFile`/`certFile`/`keyFile`/`pinFile` forces `https` and starts a
+  loopback proxy that carries the server CA, client identity and exact server
+  leaf pin; the provider points at that proxy. `certFile` and `keyFile` must
+  be paired. `pinFile` holds one SHA-256 hex fingerprint of the server leaf
+  certificate (DER); a different leaf is rejected even when it chains to the
+  configured CA.
 - `tokenEnv` names environment variables; `tokenFile` points at a local file.
   They are mutually exclusive per token. A model token is never accepted by
   the tools route and vice versa.
@@ -76,9 +80,11 @@ configuration.
   `cwdRoot` mean no restriction. Status highlights
   `policy: permissive (no allowlist, no cwdRoot)`. Timeouts, the output cap,
   concurrency, env filtering and the local audit log remain enforced.
-- `bridge.tls` falls back to the top-level device certificate; any TLS file
-  requires `wss`. `bridge.allowInsecureWs` is a loopback-only development
-  escape hatch.
+- `bridge.tls` falls back to the top-level device certificate and `pinFile`;
+  any TLS file requires `wss`. The bridge pins the exact server leaf like the
+  model proxy: a configured but missing/unreadable/mismatched pin stops the
+  bridge instead of silently accepting CA-only TLS. `bridge.allowInsecureWs`
+  is a loopback-only development escape hatch.
 - `/remote-models bridge pause|resume|status [remote]` controls the shared
   socket. Pause survives session boundaries until resumed; status lists the
   paused state.
@@ -166,11 +172,36 @@ prints token values, certificate contents or bridge token paths.
   with the upstream at `http://127.0.0.1:<gateway port>` and installs four
   units: `omp-relay-broker`, `omp-relay-gateway`, `omp-relay-tools` (unless
   `--bridge off`) and `omp-relay`.
-- Connect only uploads precompiled artifacts: `packages/remote-models/dist/omp-relay`,
-  `dist/omp-auth` and the `pi_natives` addon. There is no remote build. The
-  addon comes from `~/.omp/natives/<pi-natives version>/**/pi_natives.linux-x64.node`, then
-  `packages/natives/native/`, and is installed under the service HOME at
+- Connect only uploads precompiled artifacts from
+  `packages/remote-models/build/`: `omp-relay`, `omp-auth`,
+  `pi_natives.linux-x64.node`. There is no remote build. Before uploading,
+  connect verifies each relay/auth source input's sha256 from
+  `build/build.json`, the installed `@oh-my-pi/pi-natives` version and the
+  artifact hashes. Uncommitted source edits are therefore detected. Only the
+  stale targets are passed to `bun run build:local --targets ...` locally;
+  that build runs concurrently with the SSH preflight, and the upload waits
+  for it. A failed build aborts before any upload or install, so stale
+  binaries are never sent.
+- `bun run build:local` (in `packages/remote-models`) is the one-command local
+  build: `build:relay` and `build:auth` run in parallel with the native step.
+  A source change rebuilds only its affected target (`--targets relay` or
+  `auth`); untouched artifacts keep their existing manifest inputs. The
+  native addon is built into `build/native/` and reused when
+  `build/native/native-build.json` matches its own source fingerprint,
+  addon version and sha256 (a dirty native source or `--force-native` rebuilds it).
+  The addon is staged next to the binaries and `build.json` is written last,
+  only after every build succeeds. Connect targets linux-x64 and never builds
+  on the relay.
+- The addon must carry the expected version stamp. Connect reads only the
+  build-staged `build/pi_natives.linux-x64.node`; it never falls back to
+  `packages/natives/native/` or `~/.omp`. The installed addon lives under the
+  service HOME at
   `/var/lib/omp-relay/.omp/natives/<pi-natives version>/`.
+- Test/embedder overrides: explicit `relayBinary`/`authBinary`/`addonBinary`
+  paths (or `prebuilt: true`) skip the freshness check and auto-build;
+  `gitHead` and `buildArtifacts` are injectable seams, and tests never spawn
+  git or a build. The default build finds `bun` on `PATH` (or `OMP_BUN_PATH`)
+  and times out after 30 minutes (`OMP_BUILD_TIMEOUT_MS`).
 - Every unit sets `User=`/`Group=` (SSH login user by default, reused from the
   manifest on upgrade), `Environment=HOME=/var/lib/omp-relay`,
   `StateDirectory=omp-relay` and `StateDirectoryMode=0700`, plus its
@@ -216,6 +247,11 @@ prints token values, certificate contents or bridge token paths.
   starts nothing, and writes no local remote state. A first install's
   temporary 443 listener is skipped and reported; an existing relay listener
   is checked with a read-only TCP probe.
+- Connect keeps two independent CAs locally: `ca.pem`/`ca.key` signs the
+  relay server certificate and is only the local trust anchor;
+  `client-ca.pem`/`client-ca.key` signs the device client certificate and only
+  that CA is uploaded as the relay's `clientCaPath`. Neither private key ever
+  leaves local state. The relay server leaf is pinned separately.
 - Generated local token/key/certificate files are mode `600`; state
   directories are `700`.
 
@@ -256,3 +292,8 @@ streamed to the local transcript but credentials stay on the relay.
   length-capped.
 - The CA proxy listens on loopback only, pins the configured origin, does not
   follow redirects and never injects credentials.
+- Client and server certificates use separate CAs; the relay trusts only the
+  client CA and the client trusts only the server CA. The model proxy and the
+  tools bridge both pin the exact server leaf. A leaked client CA key cannot
+  impersonate the relay, and a leaked server CA key cannot mint a client
+  certificate the relay accepts.

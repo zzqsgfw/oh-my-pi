@@ -8,11 +8,13 @@
  * appear in source and docs.
  *
  * TLS: `caFile` verifies the gateway certificate; `certFile` + `keyFile` are
- * the client certificate pair presented for mTLS. All three are optional, but
- * certFile and keyFile must be provided together. When any of them is set the
- * provider is pointed at a loopback TLS proxy that carries them; a gateway
- * that demands mTLS rejects a connection without the client pair, and status
- * reports that failure instead of silently connecting without it.
+ * the client certificate pair presented for mTLS; `pinFile` holds the SHA-256
+ * of the gateway's leaf certificate (DER) for pinning even when the CA chain
+ * verifies. All four are optional, but certFile and keyFile must be provided
+ * together. When any of them is set the provider is pointed at a loopback TLS
+ * proxy that carries them; a gateway that demands mTLS rejects a connection
+ * without the client pair, and a pinned certificate that changes is rejected
+ * instead of silently trusted through the same CA.
  */
 
 export interface RemoteTlsConfig {
@@ -22,6 +24,8 @@ export interface RemoteTlsConfig {
 	certFile?: string;
 	/** PEM private key for `certFile` (requires certFile). */
 	keyFile?: string;
+	/** SHA-256 hex of the server leaf certificate (DER), one fingerprint per file. */
+	pinFile?: string;
 }
 
 export class RemoteConfigError extends Error {
@@ -49,7 +53,10 @@ export function normalizeBaseUrl(raw: string): string {
 
 /** True when any TLS file is configured and the loopback proxy is needed. */
 export function tlsFilesConfigured(tls: RemoteTlsConfig | undefined): boolean {
-	return tls !== undefined && (tls.caFile !== undefined || tls.certFile !== undefined || tls.keyFile !== undefined);
+	return (
+		tls !== undefined &&
+		(tls.caFile !== undefined || tls.certFile !== undefined || tls.keyFile !== undefined || tls.pinFile !== undefined)
+	);
 }
 
 /** Hostnames that may use plain http when no TLS files are configured. */
@@ -69,7 +76,9 @@ export function assertBaseUrlTransport(baseUrl: string, tls: RemoteTlsConfig | u
 	const url = new URL(baseUrl);
 	if (url.protocol === "https:") return;
 	if (tlsFilesConfigured(tls)) {
-		throw new RemoteConfigError(`${label} must use https when tls.caFile/tls.certFile/tls.keyFile is configured`);
+		throw new RemoteConfigError(
+			`${label} must use https when tls.caFile/tls.certFile/tls.keyFile/tls.pinFile is configured`,
+		);
 	}
 	if (!isLoopbackHostname(url.hostname)) {
 		throw new RemoteConfigError(`${label} must use https for a non-loopback host`);

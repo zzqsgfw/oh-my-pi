@@ -556,3 +556,191 @@ describe("RemoteBridge X509 precheck", () => {
 		}
 	});
 });
+
+describe("RemoteBridge certificate pin", () => {
+	test("passes a checkServerIdentity hook to the WebSocket tls options", () => {
+		process.env[TOKEN_ENV] = TOKEN;
+		(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+		const dir = mkdtempSync(join(tmpdir(), "omp-bridge-pin-"));
+		try {
+			const pinFile = join(dir, "server.pin");
+			// Uppercase hex is normalized to lowercase by the pin reader.
+			writeFileSync(pinFile, `${"AB".repeat(32)}\n`, { mode: 0o600 });
+			const config = bridgeConfig({ bridgeId: "ws-pin-valid", tls: { pinFile } });
+			const bridge = new RemoteBridge(config, new AuditLog(undefined), log);
+			bridge.start();
+			try {
+				expect(captured).toBeDefined();
+				const tls = captured!.options.tls!;
+				expect(typeof tls.checkServerIdentity).toBe("function");
+				expect(bridge.state).toBe("connecting");
+				expect(bridge.statusText()).toContain("tls.pinFile");
+			} finally {
+				bridge.stop();
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a missing pin file is a permanent error and never dials", () => {
+		process.env[TOKEN_ENV] = TOKEN;
+		(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+		const dir = mkdtempSync(join(tmpdir(), "omp-bridge-pin-missing-"));
+		try {
+			const config = bridgeConfig({ bridgeId: "ws-pin-missing", tls: { pinFile: join(dir, "absent.pin") } });
+			const bridge = new RemoteBridge(config, new AuditLog(undefined), log);
+			bridge.start();
+			try {
+				expect(FakeWebSocket.instances).toBe(0);
+				expect(bridge.state).toBe("error");
+				expect(bridge.status().reconnectAttempts).toBe(0);
+				expect(bridge.status().lastError).toMatch(/tls\.pinFile/);
+				// An explicit start retries (the pin may be provisioned later)
+				// but still never downgrades to CA-only trust.
+				bridge.start();
+				expect(FakeWebSocket.instances).toBe(0);
+				expect(bridge.state).toBe("error");
+			} finally {
+				bridge.stop();
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a direct config cannot bypass the pin with rejectUnauthorized:false", () => {
+		process.env[TOKEN_ENV] = TOKEN;
+		(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+		const dir = mkdtempSync(join(tmpdir(), "omp-bridge-pin-insecure-"));
+		try {
+			const pinFile = join(dir, "server.pin");
+			writeFileSync(pinFile, "ab".repeat(32), { mode: 0o600 });
+			// Bypass the parser guard on purpose: RemoteBridge itself must also
+			// refuse a direct config that would disable the pin check.
+			const parsed = bridgeConfig({ bridgeId: "ws-pin-insecure", tls: { pinFile } });
+			const config = { ...parsed, tls: { ...parsed.tls!, rejectUnauthorized: false } };
+			const bridge = new RemoteBridge(config, new AuditLog(undefined), log);
+			bridge.start();
+			try {
+				expect(FakeWebSocket.instances).toBe(0);
+				expect(bridge.state).toBe("error");
+				expect(bridge.status().lastError).toMatch(/rejectUnauthorized/);
+			} finally {
+				bridge.stop();
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a malformed pin file fails closed before dialing", () => {
+		process.env[TOKEN_ENV] = TOKEN;
+		(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+		const dir = mkdtempSync(join(tmpdir(), "omp-bridge-pin-bad-"));
+		try {
+			const pinFile = join(dir, "malformed.pin");
+			writeFileSync(pinFile, "not-a-fingerprint\n", { mode: 0o600 });
+			const config = bridgeConfig({ bridgeId: "ws-pin-malformed", tls: { pinFile } });
+			const bridge = new RemoteBridge(config, new AuditLog(undefined), log);
+			bridge.start();
+			try {
+				expect(FakeWebSocket.instances).toBe(0);
+				expect(bridge.state).toBe("error");
+				expect(bridge.status().lastError).toMatch(/tls\.pinFile/);
+				expect(bridge.status().lastError).toMatch(/SHA-256 hex/);
+			} finally {
+				bridge.stop();
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a pin mismatch is a certificate failure that stops the reconnect loop", () => {
+		process.env[TOKEN_ENV] = TOKEN;
+		(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+		const dir = mkdtempSync(join(tmpdir(), "omp-bridge-pin-mismatch-"));
+		try {
+			const pinFile = join(dir, "server.pin");
+			writeFileSync(pinFile, "ab".repeat(32), { mode: 0o600 });
+			const config = bridgeConfig({ bridgeId: "ws-pin-mismatch", tls: { pinFile } });
+			const bridge = new RemoteBridge(config, new AuditLog(undefined), log);
+			bridge.start();
+			try {
+				expect(FakeWebSocket.instances).toBe(1);
+				failConnection(FakeWebSocket.current!, {
+					code: "CERT_PIN_MISMATCH",
+					message:
+						"WebSocket connection to 'wss://edge.example/v1/tools/bridge' failed: the server certificate does not match tls.pinFile (possible MITM)",
+				});
+				expect(bridge.state).toBe("error");
+				expect(bridge.status().reconnectAttempts).toBe(0);
+				const status = bridge.statusText();
+				expect(status).toContain("TLS certificate verification failed");
+				expect(status).toContain("CERT_PIN_MISMATCH");
+				expect(status).toContain("tls.pinFile");
+				expect(status).toContain("possible MITM");
+			} finally {
+				bridge.stop();
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("Bun's generic hostname wrapping is still reported against the configured pin", () => {
+		process.env[TOKEN_ENV] = TOKEN;
+		(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+		const dir = mkdtempSync(join(tmpdir(), "omp-bridge-pin-wrapped-"));
+		try {
+			const pinFile = join(dir, "server.pin");
+			writeFileSync(pinFile, "ef".repeat(32), { mode: 0o600 });
+			const config = bridgeConfig({ bridgeId: "ws-pin-wrapped", tls: { pinFile } });
+			const bridge = new RemoteBridge(config, new AuditLog(undefined), log);
+			bridge.start();
+			try {
+				// This is what Bun 1.4.5 actually reports when checkServerIdentity
+				// rejects a pin: the custom code/message are replaced.
+				failConnection(FakeWebSocket.current!, {
+					code: "ERR_TLS_CERT_ALTNAME_INVALID",
+					message: "WebSocket connection failed: TLS handshake failed: Hostname/IP does not match certificate's altnames",
+				});
+				expect(bridge.state).toBe("error");
+				expect(bridge.status().reconnectAttempts).toBe(0);
+				const status = bridge.statusText();
+				expect(status).toContain("tls.pinFile");
+				expect(status).toContain("possible MITM");
+			} finally {
+				bridge.stop();
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("pin text without an error code still classifies as a certificate failure", () => {
+		process.env[TOKEN_ENV] = TOKEN;
+		(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+		const dir = mkdtempSync(join(tmpdir(), "omp-bridge-pin-text-"));
+		try {
+			const pinFile = join(dir, "server.pin");
+			writeFileSync(pinFile, "cd".repeat(32), { mode: 0o600 });
+			const config = bridgeConfig({ bridgeId: "ws-pin-text", tls: { pinFile } });
+			const bridge = new RemoteBridge(config, new AuditLog(undefined), log);
+			bridge.start();
+			try {
+				failConnection(FakeWebSocket.current!, {
+					message: "WebSocket handshake failed: the server certificate does not match tls.pinFile (possible MITM)",
+				});
+				expect(bridge.state).toBe("error");
+				expect(bridge.status().reconnectAttempts).toBe(0);
+				expect(bridge.statusText()).toContain("possible MITM");
+			} finally {
+				bridge.stop();
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});

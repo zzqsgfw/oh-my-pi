@@ -43,6 +43,7 @@ describe("tlsFilesConfigured", () => {
 		expect(tlsFilesConfigured({})).toBe(false);
 		expect(tlsFilesConfigured({ caFile: "/tmp/ca.pem" })).toBe(true);
 		expect(tlsFilesConfigured({ certFile: "/tmp/client.pem", keyFile: "/tmp/client.key" })).toBe(true);
+		expect(tlsFilesConfigured({ pinFile: "/tmp/server.pin" })).toBe(true);
 	});
 });
 
@@ -57,6 +58,7 @@ describe("transport security", () => {
 		for (const tls of [
 			{ caFile: "/tmp/remote-models-test/ca.pem" },
 			{ certFile: "/tmp/remote-models-test/client.pem", keyFile: "/tmp/remote-models-test/client.key" },
+			{ pinFile: "/tmp/remote-models-test/server.pin" },
 		]) {
 			expect(() => assertBaseUrlTransport("http://127.0.0.1:8080", tls)).toThrow(/must use https when tls\./);
 		}

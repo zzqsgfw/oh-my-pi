@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Build `dist/omp-auth` (single-file, Bun-compiled) and audit its module
+ * Build `build/omp-auth` (single-file, Bun-compiled) and audit its module
  * closure against the agent runtime.
  *
  * The metafile emitted by `bun build --compile` lists every module that made
@@ -10,18 +10,23 @@
  * serve/login wiring, so the closure includes the agent config graph; the
  * audit is a warning by default and `--strict` fails for future lite work.
  *
- *   bun scripts/build-auth-lite.ts
+ *   bun scripts/build-auth-lite.ts [--outdir <dir>]
  */
 
 import { mkdir, stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const SCRIPT_DIR = import.meta.dir;
 const PACKAGE_DIR = resolve(SCRIPT_DIR, "..");
 const REPO_ROOT = resolve(PACKAGE_DIR, "../..");
-const DIST_DIR = resolve(PACKAGE_DIR, "dist");
-const OUTFILE = "dist/omp-auth";
-const METAFILE = "dist/omp-auth.meta.json";
+const outdirIndex = process.argv.indexOf("--outdir");
+const outdirArg = outdirIndex >= 0 ? process.argv[outdirIndex + 1] : undefined;
+const BUILD_DIR = resolve(
+	PACKAGE_DIR,
+	outdirArg?.trim() || process.env.OMP_REMOTE_BUILD_DIR?.trim() || "build",
+);
+const OUTFILE = join(BUILD_DIR, "omp-auth");
+const METAFILE = join(BUILD_DIR, "omp-auth.meta.json");
 const MAX_REPORTED_VIOLATIONS = 40;
 
 interface MetafileInput {
@@ -103,7 +108,7 @@ const args = [
 	"omp-legacy-pi-modules",
 ];
 
-await mkdir(DIST_DIR, { recursive: true });
+await mkdir(BUILD_DIR, { recursive: true });
 
 console.log(`[build-auth-lite] bun ${args.slice(1).join(" ")}`);
 const proc = Bun.spawn(args, { cwd: PACKAGE_DIR, stdout: "inherit", stderr: "inherit" });
@@ -113,7 +118,7 @@ if (exitCode !== 0) {
 	process.exit(1);
 }
 
-const metaPath = resolve(PACKAGE_DIR, METAFILE);
+const metaPath = METAFILE;
 let metafile: Metafile;
 try {
 	metafile = (await Bun.file(metaPath).json()) as Metafile;
@@ -122,7 +127,7 @@ try {
 	process.exit(1);
 }
 
-const outPath = resolve(PACKAGE_DIR, OUTFILE);
+const outPath = OUTFILE;
 let outSize: number;
 try {
 	outSize = (await stat(outPath)).size;
@@ -147,7 +152,7 @@ const codingAgentInputs = inputs
 	.filter(path => path.startsWith("packages/coding-agent/src/"));
 
 console.log(`[build-auth-lite] closure: ${inputs.length} modules (${codingAgentInputs.length} coding-agent src)`);
-console.log(`[build-auth-lite] artifact: ${OUTFILE} ${formatBytes(outSize)}`);
+console.log(`[build-auth-lite] artifact: ${relative(PACKAGE_DIR, OUTFILE)} ${formatBytes(outSize)}`);
 
 if (violations.length > 0) {
 	const strict = process.argv.includes("--strict");

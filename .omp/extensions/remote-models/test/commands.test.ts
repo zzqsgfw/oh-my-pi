@@ -78,6 +78,9 @@ function fakeContext(capture: Capture, hasUI: boolean): ExtensionCommandContext 
 	return {
 		hasUI,
 		modelRegistry: {
+			refreshProvider: async (provider: string, strategy: string) => {
+				capture.registryRefreshes.push(`${strategy}:${provider}`);
+			},
 			refreshRuntimeProviders: async (strategy: string) => {
 				capture.registryRefreshes.push(strategy);
 			},
@@ -493,8 +496,9 @@ describe("/remote-models login", () => {
 		expect(text).toContain("https://login.example/device");
 		expect(text).toContain("ABCD-1234");
 		expect(text).toContain("stderr: waiting for approval");
-		// onSuccess refreshed this remote's roster.
+		// The command refreshes this remote's provider in OMP's registry.
 		expect(text).toContain("models: 1 available");
+		expect(capture.registryRefreshes).toContain("online:uk");
 		expect(text).not.toContain("█");
 		expect(text).not.toContain("secret-token-value");
 		// The local provider registration is untouched by a relay login.
@@ -762,7 +766,7 @@ describe("/remote-models status", () => {
 		mockModels(["demo-model"]);
 		const handler = await install();
 		await handler("discovery alpha", fakeContext(capture, false));
-		expect(capture.registryRefreshes).toContain("online");
+		expect(capture.registryRefreshes).toContain("online:alpha");
 		expect(lastMessage(capture)).toContain("1 cached");
 	});
 
