@@ -1211,6 +1211,13 @@ describe("connectRemote install", () => {
 		expect(result.ok).toBe(false);
 		expect(result.errorCode).toBe("install");
 		expect(result.error).toContain("cannot stop the legacy relay units");
+		// stopLegacy may already have disabled old units before the failure;
+		// the catch path must restore the legacy backup rather than claiming a
+		// clean rollback.
+		expect(result.rolledBack).toBe(true);
+		const scripts = harness.calls.map(scriptOf).join("\n");
+		expect(scripts).toContain("tar -C / -xzf");
+		expect(result.warnings.join("\n")).toContain("backed up the legacy relay layout");
 	});
 
 	test("rolls back remote files and local state when health fails", async () => {

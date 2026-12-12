@@ -201,6 +201,7 @@ describe("/remote-models connect", () => {
 			const stages: ConnectProgress[] = [
 				{ stage: "ssh", status: "start", message: "checking target", label: "resolve target" },
 				{ stage: "ssh", status: "done", message: "host reachable" },
+				{ stage: "upload", status: "start", message: "uploading precompiled omp-relay, omp-auth and the native addon (no remote build)" },
 				{ stage: "upload", status: "start", message: "uploading omp-relay (105 MB)" },
 				{ stage: "upload", status: "start", message: "omp-relay: verified" },
 				{ stage: "upload", status: "start", message: "uploading omp-auth (142 MB)" },
@@ -319,7 +320,8 @@ describe("/remote-models connect", () => {
 			provider: "uk",
 			baseUrl: "",
 			stages: [{ stage: "health", status: "error", message: "healthz answered 500" }],
-			warnings: [],
+			rolledBack: false,
+			warnings: ["remote rollback did not complete; kept the staging directory for recovery"],
 			error: "relay /healthz answered 500",
 			errorCode: "health",
 		});
@@ -332,6 +334,8 @@ describe("/remote-models connect", () => {
 		expect(text).toContain("relay /healthz answered 500");
 		expect(text).toContain("✗");
 		expect(text).toContain("healthz answered 500");
+		expect(text).toContain("WARNING: rollback incomplete");
+		expect(text).toContain("remote rollback did not complete");
 		expect(capture.providers.size).toBe(0);
 		expect(existsSync(join(home, "remotes", "uk.json"))).toBe(false);
 	});

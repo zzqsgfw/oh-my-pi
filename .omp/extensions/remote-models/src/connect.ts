@@ -4003,6 +4003,7 @@ async function installRemote(input: {
 	let pki: InstallPki | undefined;
 	let legacy: LegacyLayout = { units: [], v6Paths: [], optPaths: [], artifacts: [] };
 	let legacyBackup: LegacyBackup | undefined;
+	let legacyStopAttempted = false;
 	let legacyRemoved = false;
 	let removedPaths: string[] = [];
 	let keptPaths: string[] = [];
@@ -4260,13 +4261,14 @@ async function installRemote(input: {
 		if (legacy.units.length > 0 || legacy.artifacts.length > 0) {
 			reporter.emit("install", "start", "backing up the legacy relay layout", "back up legacy relay");
 			legacyBackup = await backupLegacy(conn, legacy);
+			context.warnings.push(`backed up the legacy relay layout to ${legacyBackup.dir}`);
 			reporter.emit("install", "start", `legacy backup written to ${legacyBackup.dir}; stopping the old services`, "back up legacy relay");
+			legacyStopAttempted = true;
 			await stopLegacy(conn, legacy);
 			const cleanup = await removeLegacy(conn, legacy, options.keepLegacyOmp === true);
 			removedPaths = cleanup.removed;
 			keptPaths = cleanup.kept;
 			legacyRemoved = true;
-			context.warnings.push(`backed up the legacy relay layout to ${legacyBackup.dir}`);
 			if (removedPaths.length > 0) {
 				reporter.emit("install", "start", `removed the legacy relay layout (${removedPaths.length} path(s))`, "remove legacy relay");
 			}
@@ -4516,7 +4518,7 @@ async function installRemote(input: {
 			} else if (beforeStack !== undefined) {
 				remoteOk = await restoreServiceStates(conn, beforeStack).catch(() => false);
 			}
-			if (legacyRemoved && legacyBackup !== undefined) {
+			if (legacyStopAttempted && legacyBackup !== undefined) {
 				legacyOk = await restoreLegacy(conn, legacyBackup).catch(() => false);
 			}
 			if (!remoteOk) {

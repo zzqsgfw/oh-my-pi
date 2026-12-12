@@ -279,12 +279,15 @@ function formatTransferBytes(bytes: number): string {
 }
 
 /** Artifact labels seen in upload-stage events, in first-seen order. */
+const UPLOAD_SIZE = String.raw`\d+(?:\.\d+)? (?:MB|kB|B)`;
 function uploadArtifacts(stages: readonly ConnectProgress[]): string[] {
 	const labels = new Set<string>();
 	for (const event of stages) {
 		if (event.stage !== "upload") continue;
-		const match = /^(?:uploading )?(.+?)(?::| \()/.exec(event.message);
-		if (match?.[1] !== undefined && !match[1].includes(":")) labels.add(match[1].trim());
+		const uploading = new RegExp(`^uploading (.+?) \\(${UPLOAD_SIZE}\\)$`).exec(event.message);
+		if (uploading?.[1] !== undefined) labels.add(uploading[1].trim());
+		const verified = /^(.+?): (?:verified|upload finished in|installed copy already matches)/.exec(event.message);
+		if (verified?.[1] !== undefined) labels.add(verified[1].trim());
 	}
 	return [...labels];
 }
@@ -292,9 +295,10 @@ function uploadArtifacts(stages: readonly ConnectProgress[]): string[] {
 /** Source sizes advertised by `uploading <label> (<size>)` events. */
 function uploadSizes(stages: readonly ConnectProgress[]): Map<string, string> {
 	const sizes = new Map<string, string>();
+	const pattern = new RegExp(`^uploading (.+?) \\((${UPLOAD_SIZE})\\)$`);
 	for (const event of stages) {
 		if (event.stage !== "upload") continue;
-		const match = /^uploading (.+?) \(([^)]+)\)/.exec(event.message);
+		const match = pattern.exec(event.message);
 		if (match?.[1] !== undefined && match[2] !== undefined) sizes.set(match[1].trim(), match[2]);
 	}
 	return sizes;
@@ -760,9 +764,12 @@ export default async function remoteModelsExtension(
 				`  ${result.error ?? "unknown error"}`,
 			];
 			if (result.rolledBack === true) lines.push("  rolled back: previous local/remote state restored");
+			if (result.rolledBack === false) {
+				lines.push("  WARNING: rollback incomplete; relay/local state may have been partially modified");
+			}
 			appendStageTree(lines, history);
+			for (const warning of result.warnings) lines.push(`  warning: ${warning}`);
 			pi.logger.error(`[remote-models] connect failed: ${result.error ?? "unknown error"}`);
-			// Nothing was written and nothing is applied on this path.
 			report(ctx, lines.join("\n"), "error");
 			return;
 		}
