@@ -451,6 +451,14 @@ function stdinOf(calls: RecordedCall[], marker: string): string | undefined {
 // Target parsing and pure helpers
 // ---------------------------------------------------------------------------
 
+test("addon version tracks the installed pi-natives package", () => {
+	const pkg = JSON.parse(
+		readFileSync(join(import.meta.dir, "../../../../packages/natives/package.json"), "utf8"),
+	) as { name: string; version: string };
+	expect(pkg.name).toBe("@oh-my-pi/pi-natives");
+	expect(ADDON_VERSION).toBe(pkg.version);
+});
+
 describe("parseConnectTarget", () => {
 	test("classifies ssh aliases and user@host without reading ssh config", () => {
 		expect(parseConnectTarget("relay-uk")).toMatchObject({
