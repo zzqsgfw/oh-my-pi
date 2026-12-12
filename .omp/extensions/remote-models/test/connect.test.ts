@@ -1040,6 +1040,57 @@ describe("connectRemote install", () => {
 		expect(result.error).toContain("upload of omp-auth failed");
 		expect(result.error).toContain("connection reset by peer");
 		expect(result.error).not.toContain("upload of omp-relay failed");
+		// Upload and PKI issuance overlap; the failure must be reported under
+		// the stage that actually failed, not whichever stage started last.
+		expect(result.stages.filter(event => event.status === "error").map(event => event.stage)).toEqual(["upload"]);
+	});
+
+	test("keeps a certificate failure beside an upload failure and attributes both stages", async () => {
+		const fixture = makeFixture();
+		const harness = installHarness(fixture, {
+			badChecksum: true,
+			// Fail the relay-side server key/CSR command while the upload is
+			// still in flight, so both concurrent stages reject.
+			sshFailure: script =>
+				script.includes("server.csr") ? exit("ssh", 1, "csr generation failed") : undefined,
+		});
+		const result = await connectRemote(harness.options);
+		expect(result.ok).toBe(false);
+		expect(result.errorCode).toBe("upload");
+		expect(result.error).toContain("checksum mismatch");
+		expect(result.stages.filter(event => event.status === "error").map(event => event.stage).sort()).toEqual([
+			"certs",
+			"upload",
+		]);
+		// The secondary failure is not silently dropped.
+		expect(result.warnings.join("\n")).toMatch(/certs also failed: .*csr/i);
+	});
+
+	test("keeps the staging backup when the remote rollback cannot complete", async () => {
+		const fixture = makeFixture();
+		const harness = installHarness(fixture, {
+			// The rollback script is the only ssh call carrying `ok=1`; make it
+			// fail so the install is left partially applied.
+			sshFailure: script =>
+				script.includes("ok=1") && script.includes("systemctl daemon-reload")
+					? exit("ssh", 1, "rollback cp failed")
+					: undefined,
+		}, { modelsStatus: 401 });
+		const result = await connectRemote(harness.options);
+		expect(result.ok).toBe(false);
+		expect(result.errorCode).toBe("health");
+		expect(result.rolledBack).toBe(false);
+		const warnings = result.warnings.join("\n");
+		expect(warnings).toMatch(/remote rollback did not complete/);
+		expect(warnings).toMatch(/kept the staging directory \/tmp\/omp-connect-/);
+
+		// The backup under <stage>/backup is the only copy of the replaced
+		// files; the cleanup must not delete it after a failed rollback.
+		const stage = harness.calls
+			.map(call => /\/tmp\/omp-connect-[A-Za-z0-9-]+/.exec(scriptOf(call))?.[0])
+			.find(candidate => candidate !== undefined);
+		expect(stage).toBeDefined();
+		expect(harness.calls.some(call => scriptOf(call).includes(`rm -rf ${stage}`))).toBe(false);
 	});
 
 	test("chooses free loopback ports when 8787/8789 are occupied", async () => {

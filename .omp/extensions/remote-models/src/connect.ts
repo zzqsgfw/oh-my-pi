@@ -1066,6 +1066,17 @@ class StageReporter {
 		this.emit(this.#current, "error", message);
 		this.#current = undefined;
 	}
+
+	/**
+	 * Report a failure under the stage that actually failed. Upload and PKI
+	 * issuance run concurrently, so `#current` can point at the other stage
+	 * when one of them rejects; this keeps the error event (and the task tree)
+	 * on the right stage and stops the outer catch from double-reporting it.
+	 */
+	failAt(stage: ConnectStageName, message: string): void {
+		this.emit(stage, "error", message);
+		if (this.#current === stage) this.#current = undefined;
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -2610,8 +2621,13 @@ async function uploadStage(input: {
 		}
 	};
 	const results = await Promise.allSettled(Array.from({ length: concurrency }, () => worker()));
-	const failure = results.find(result => result.status === "rejected");
-	if (failure !== undefined) throw (failure as PromiseRejectedResult).reason;
+	const failures = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+	if (failures.length > 0) {
+		for (const secondary of failures.slice(1)) {
+			context.warnings.push(`another artifact upload also failed: ${context.redactor.redact(errorText(secondary.reason))}`);
+		}
+		throw failures[0]!.reason;
+	}
 	context.reporter.done(
 		"upload",
 		unchanged.size === artifacts.length
@@ -4213,8 +4229,24 @@ async function installRemote(input: {
 		const parallel = await Promise.allSettled([uploadPromise, certsPromise]);
 		const uploadResult = parallel[0]!;
 		const certsResult = parallel[1]!;
-		if (uploadResult.status === "rejected") throw uploadResult.reason;
-		if (certsResult.status === "rejected") throw certsResult.reason;
+		if (uploadResult.status === "rejected" && certsResult.status === "rejected") {
+			// Both stages overlap, so settle first and then attribute each error
+			// to its own stage: the shared reporter's "current" stage is whichever
+			// started last, not necessarily the one that failed. Keep both
+			// messages; the upload error stays the primary result code.
+			reporter.failAt("upload", context.redactor.redact(errorText(uploadResult.reason)));
+			reporter.failAt("certs", context.redactor.redact(errorText(certsResult.reason)));
+			context.warnings.push(`certs also failed: ${context.redactor.redact(errorText(certsResult.reason))}`);
+			throw uploadResult.reason;
+		}
+		if (uploadResult.status === "rejected") {
+			reporter.failAt("upload", context.redactor.redact(errorText(uploadResult.reason)));
+			throw uploadResult.reason;
+		}
+		if (certsResult.status === "rejected") {
+			reporter.failAt("certs", context.redactor.redact(errorText(certsResult.reason)));
+			throw certsResult.reason;
+		}
 		const unchanged = uploadResult.value;
 		pki = certsResult.value;
 
@@ -4504,7 +4536,16 @@ async function installRemote(input: {
 		else if (localMutated) context.rolledBack = true;
 		throw error;
 	} finally {
-		if (stage !== undefined) {
+		// An incomplete rollback leaves the backup under <stage>/backup as the
+		// only copy of the files the install replaced. Deleting the stage there
+		// would destroy the evidence and the restore source, so keep it.
+		const keepStage = stage !== undefined && context.rolledBack === false;
+		if (stage !== undefined && keepStage) {
+			context.warnings.push(
+				`remote rollback did not complete; kept the staging directory ${stage} for recovery ` +
+					`(any pre-install file backup is under ${stage}/backup)`,
+			);
+		} else if (stage !== undefined) {
 			try {
 				const cleanup = await conn.exec(`${conn.sudo}rm -rf ${quoteShellWord(stage)}`);
 				if (cleanup.exitCode !== 0) {
