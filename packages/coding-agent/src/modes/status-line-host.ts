@@ -59,18 +59,21 @@ export const statusLineHost: StatusLineHost<StatusLineHostSession> = {
 		const authStorage = session.modelRegistry?.authStorage;
 		const oauth = authStorage?.oauth;
 		if (oauth && typeof oauth.accounts === "function") {
-			const chosen = accountForStatus(oauth.accounts(provider, session.sessionId), account =>
-				oauth.policy?.(provider, {
-					email: account.email,
-					accountId: account.accountId,
-					projectId: account.projectId,
-					orgId: account.orgId,
-				})?.priority,
+			const chosen = accountForStatus(
+				oauth.accounts(provider, session.sessionId),
+				account =>
+					oauth.policy?.(provider, {
+						email: account.email,
+						accountId: account.accountId,
+						projectId: account.projectId,
+						orgId: account.orgId,
+					})?.priority,
 			);
 			if (chosen) return chosen;
 		}
 		return sessionActiveAccount(authStorage, provider, session.sessionId);
 	},
+	usageRefreshIntervalMs: () => usageRefreshIntervalMs(settings),
 	canFetchUsageReports: session => typeof session.fetchUsageReports === "function",
 	fetchUsageReports: (session, signal, background) =>
 		session.fetchUsageReports?.(signal, background) ?? Promise.resolve(null),

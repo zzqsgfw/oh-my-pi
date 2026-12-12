@@ -6,7 +6,6 @@ import { pathToFileURL } from "node:url";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { GitProtocolHandler, InternalUrlRouter, listGitTags } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { getInternalUrlSuggestions } from "@oh-my-pi/pi-coding-agent/internal-urls/completion";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
