@@ -1136,12 +1136,11 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		this.unsubscribe = undefined;
 		if (this.aliasOf) return;
 		const scoped = this.#local();
-		const closeOwned = (): void => {
-			for (const memory of scoped.owned) {
-				try {
-					memory.close();
-				} catch (error) {
-					logger.warn("Mnemopi: failed to close an owned bank on dispose.", { error: String(error) });
+		const closeOwned = async (): Promise<void> => {
+			const results = await Promise.allSettled(scoped.owned.map(memory => memory.close()));
+			for (const result of results) {
+				if (result.status === "rejected") {
+					logger.warn("Mnemopi: closing a bank failed", { error: String(result.reason) });
 				}
 			}
 		};
