@@ -350,23 +350,26 @@ describe("RemoteRuntime multi-session lifecycle", () => {
 		expect(socket.frames("result", "job-a")[0]!.exitCode).toBe(0);
 		expect(socket.frames("result", "job-b")[0]!.exitCode).toBe(0);
 
-		// Pause issued from one session stops the shared socket for both.
+		// Pause issued from one session pauses the shared bridge for both.
 		runtime.pauseBridge("alpha");
 		const paused = runtime.statusView().remotes[0]!;
 		expect(paused.bridge.paused).toBe(true);
 		expect(paused.bridge.state).toBe("stopped");
-		// runtime.pauseBridge stops the shared socket; the paused flag lives on
-		// the remote state so session_start cannot reconnect it.
-		expect(socket.closes.at(-1)).toMatchObject({ code: 1000, reason: "bridge stopped" });
+		// The manager-level hold is recorded and RemoteBridge.pause() closes the
+		// socket with its own reason so the transition is auditable; the paused
+		// flag also lives on the remote state so session_start cannot reconnect it.
+		expect(manager.pausedKeys()).toHaveLength(1);
+		expect(socket.closes.at(-1)).toMatchObject({ code: 1000, reason: "bridge paused" });
 
 		// A third session starting while paused must not reconnect.
 		await runtime.sessionStart();
 		expect(FakeWebSocket.instances).toHaveLength(1);
 		expect(manager.count()).toBe(1);
 
-		// Resume reconnects once and the new socket serves jobs again.
+		// Resume clears the hold, reconnects once and the new socket serves jobs again.
 		runtime.resumeBridge("alpha");
 		expect(runtime.statusView().remotes[0]!.bridge.paused).toBe(false);
+		expect(manager.pausedKeys()).toHaveLength(0);
 		expect(FakeWebSocket.instances).toHaveLength(2);
 		const resumed = FakeWebSocket.instances[1]!;
 		resumed.open();

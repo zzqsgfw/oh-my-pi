@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderConfig } from "@oh-my-pi/pi-coding-agent";
@@ -97,6 +97,14 @@ function makeRuntime(home: string, options: Partial<RemoteRuntimeOptions> = {}):
 	});
 	runtimes.push(runtime);
 	return runtime;
+}
+
+function readFileSafe(file: string): string | undefined {
+	try {
+		return readFileSync(file, "utf8");
+	} catch {
+		return undefined;
+	}
 }
 
 async function waitFor(check: () => boolean, timeoutMs = 20_000): Promise<void> {
@@ -532,6 +540,7 @@ describe("RemoteRuntime bridge", () => {
 					allowlist: [process.execPath],
 					cwdRoot: home,
 					safePath: "/usr/bin:/bin",
+					auditLog: join(home, "bridge-audit.jsonl"),
 				},
 			}),
 		);
@@ -556,9 +565,16 @@ describe("RemoteRuntime bridge", () => {
 		runtime.pauseBridge("uk");
 		expect(runtime.statusView().remotes[0]!.bridge.paused).toBe(true);
 		expect(runtime.statusView().remotes[0]!.bridge.state).toBe("stopped");
+		// The manager-level hold and the bridge's own pause flag are both set,
+		// and the transition is audited by RemoteBridge.pause().
+		expect(manager.list()[0]!.paused).toBe(true);
+		const auditFile = join(home, "bridge-audit.jsonl");
+		await waitFor(() => readFileSafe(auditFile)?.includes('"event":"bridge_paused"') === true);
 
 		runtime.resumeBridge("uk");
 		expect(runtime.statusView().remotes[0]!.bridge.paused).toBe(false);
+		expect(manager.list()[0]!.paused).toBe(false);
+		await waitFor(() => readFileSafe(auditFile)?.includes('"event":"bridge_resumed"') === true);
 		expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(2);
 
 		// The second session shares the same process-level bridge.

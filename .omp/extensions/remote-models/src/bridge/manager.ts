@@ -151,6 +151,17 @@ export class BridgeManager {
 		return key;
 	}
 
+	/**
+	 * Forget a pause hold without reconnecting. Used when the remote or its
+	 * bridge configuration disappears, so a later remote with the same key is
+	 * not silently paused by a hold left from the removed one.
+	 */
+	clearPause(target: string | BridgeKeySource): string {
+		const key = this.#resolveKey(target);
+		this.#paused.delete(key);
+		return key;
+	}
+
 	isPaused(target: string | BridgeKeySource): boolean {
 		return this.#paused.has(this.#resolveKey(target));
 	}

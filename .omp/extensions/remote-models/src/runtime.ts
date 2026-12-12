@@ -423,6 +423,9 @@ export class RemoteRuntime {
 			this.#refs = 0;
 			this.#stopWatcher();
 			this.#stopBridges();
+			for (const state of this.#states.values()) {
+				if (state.bridge !== undefined) this.#bridgeManager.clearPause(state.bridge.key);
+			}
 			this.#releaseProxies();
 			this.#bindings.clear();
 		});
@@ -543,7 +546,10 @@ export class RemoteRuntime {
 				continue;
 			}
 			state.bridge.paused = true;
-			state.bridge.shared?.bridge.stop();
+			// Manager-level hold: RemoteBridge.pause() closes the live socket,
+			// records the audit event and keeps acquire/start from reconnecting
+			// until resume.
+			this.#bridgeManager.pause(state.bridge.key);
 			lines.push(`${state.id}: bridge paused (new jobs blocked)`);
 		}
 		return lines;
@@ -558,6 +564,9 @@ export class RemoteRuntime {
 				continue;
 			}
 			state.bridge.paused = false;
+			// Clears the manager hold and reconnects a live instance through
+			// RemoteBridge.resume() (which records bridge_resumed).
+			this.#bridgeManager.resume(state.bridge.key);
 			if (this.#refs > 0) {
 				this.#ensureBridge(state);
 				lines.push(`${state.id}: bridge ${state.bridge.shared?.bridge.state ?? "resuming"}`);
@@ -737,6 +746,7 @@ export class RemoteRuntime {
 		for (const [id, old] of previous) {
 			if (next.has(id)) continue;
 			if (old.proxy !== undefined) this.#retired.push(old.proxy.release);
+			if (old.bridge !== undefined) this.#bridgeManager.clearPause(old.bridge.key);
 			old.bridge?.shared?.release();
 		}
 
@@ -1050,11 +1060,15 @@ export class RemoteRuntime {
 		for (const state of next.values()) {
 			const before = previous.get(state.id);
 			if (state.bridge === undefined) {
+				if (before?.bridge !== undefined) this.#bridgeManager.clearPause(before.bridge.key);
 				if (before?.bridge?.shared !== undefined) before.bridge.shared.release();
 				continue;
 			}
 			if (before?.bridge !== undefined && before.bridge.key === state.bridge.key) {
 				state.bridge.shared = before.bridge.shared;
+			}
+			if (before?.bridge !== undefined && before.bridge.key !== state.bridge.key) {
+				this.#bridgeManager.clearPause(before.bridge.key);
 			}
 			if (before?.bridge?.shared !== undefined && before.bridge.shared !== state.bridge.shared) {
 				before.bridge.shared.release();
