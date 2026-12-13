@@ -721,7 +721,7 @@ function retainModelIds<TApi extends Api>(
 	return models.filter(model => modelKind(model) !== "chat" || retainedIds.has(model.id));
 }
 
-const MODEL_CACHE_FINGERPRINT_VERSION = `merge-v5:${VERSION}`;
+const MODEL_CACHE_FINGERPRINT_VERSION = `merge-v6:${VERSION}`;
 
 /**
  * Merge policy that is part of a cache's identity in

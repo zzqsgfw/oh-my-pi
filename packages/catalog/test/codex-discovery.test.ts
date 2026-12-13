@@ -590,7 +590,7 @@ describe("Codex model discovery", () => {
 				Date.now() - 3 * 60 * 60 * 1000,
 				[buildModel(staleGood)],
 				true,
-				"merge-v5:19.1.1:authoritative:empty",
+				"merge-v6:19.1.1:authoritative:empty",
 				dbPath,
 			);
 			const lateResponse = Promise.withResolvers<void>();

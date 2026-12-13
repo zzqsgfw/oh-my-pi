@@ -1,11 +1,30 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderConfig } from "@oh-my-pi/pi-coding-agent";
 import { BridgeManager } from "../src/bridge/manager";
 import { ModelDiscovery } from "../src/discovery";
-import { RemoteRuntime, type RemoteRuntimeOptions } from "../src/runtime";
+import {
+	ProviderEventStore,
+	providerEventFileName,
+	providerUsageFileName,
+	type ProviderEventStreamHandle,
+	type ProviderEventStreamOptions,
+	type ProviderMetadataEventV1,
+	type ProviderUsageSnapshotV1,
+} from "../src/provider-events";
+import { RemoteRuntime, type RemoteRuntimeOptions, remoteProviderLabel } from "../src/runtime";
 import { formatRuntimeStatus, formatStartupStatus } from "../src/status";
 import { TlsProxyRegistry } from "../src/tls-proxy";
 
@@ -116,6 +135,15 @@ async function waitFor(check: () => boolean, timeoutMs = 20_000): Promise<void> 
 	throw new Error("condition was not met before the timeout");
 }
 
+describe("remoteProviderLabel", () => {
+	test("qualifies the upstream provider with the local remote id once", () => {
+		expect(remoteProviderLabel("host-uk", "antigravity-cli")).toBe("host-uk/antigravity-cli");
+		expect(remoteProviderLabel("host-uk", "google-ai-ultra")).toBe("host-uk/google-ai-ultra");
+		expect(remoteProviderLabel("host-uk", "host-uk/antigravity-cli")).toBe("host-uk/antigravity-cli");
+		expect(remoteProviderLabel("host-uk", "host-uk")).toBe("host-uk");
+	});
+});
+
 describe("RemoteRuntime provider registration", () => {
 	test("registers one pi-native provider per remote", async () => {
 		const home = tempHome();
@@ -184,6 +212,7 @@ describe("RemoteRuntime provider registration", () => {
 		expect(typeof provider.streamSimple).toBe("function");
 		const models = await provider.fetchDynamicModels!("pi-token");
 		expect(models.map(model => model.id)).toEqual(["openai-codex/gpt-6"]);
+		expect(models[0]!.inFlightKey).toBe("pi/openai-codex");
 
 		const model = {
 			id: "openai-codex/gpt-6",
@@ -197,10 +226,14 @@ describe("RemoteRuntime provider registration", () => {
 			contextWindow: 128_000,
 			maxTokens: 8_192,
 		} as any;
-		const stream = provider.streamSimple!(model, { messages: [] } as any, {
-			apiKey: "pi-token",
-			fetch: fetchImpl,
-		} as any);
+		const stream = provider.streamSimple!(
+			model,
+			{ messages: [] } as any,
+			{
+				apiKey: "pi-token",
+				fetch: fetchImpl,
+			} as any,
+		);
 		await stream.result().catch(() => undefined);
 		const streamRequest = requests.find(request => request.url.endsWith("/v1/pi/stream"));
 		expect(streamRequest?.url).toBe("http://127.0.0.1:1/v1/pi/stream");
@@ -250,7 +283,11 @@ describe("RemoteRuntime provider registration", () => {
 				maxTokens: 8_192,
 			}) as never;
 		const streamFor = async (provider: string, config = binding.providers.get(provider)): Promise<void> => {
-			const stream = config!.streamSimple!(modelFor(provider), { messages: [] } as never, { fetch: fetchImpl } as never);
+			const stream = config!.streamSimple!(
+				modelFor(provider),
+				{ messages: [] } as never,
+				{ fetch: fetchImpl } as never,
+			);
 			await stream.result().catch(() => undefined);
 		};
 
@@ -281,7 +318,6 @@ describe("RemoteRuntime provider registration", () => {
 		await expect(streamFor("alpha", alpha)).rejects.toThrow(/provider "alpha" is not configured/);
 		expect(requests.length).toBe(before + 1);
 	});
-
 });
 
 describe("RemoteRuntime apply diff", () => {
@@ -522,8 +558,6 @@ class FakeWebSocket {
 }
 
 describe("RemoteRuntime bridge", () => {
-
-
 	test("auto-starts the default-on bridge on session start and pauses/resumes it", async () => {
 		const home = tempHome();
 		process.env.OMP_RUNTIME_TEST_BRIDGE_TOKEN = "test-bridge-token";
@@ -643,10 +677,7 @@ describe("RemoteRuntime bridge", () => {
 		await runtime.sessionStart();
 
 		expect(FakeWebSocket.instances).toHaveLength(1);
-		const tls = FakeWebSocket.instances[0]!.options.tls as
-			| { checkServerIdentity?: unknown }
-			| boolean
-			| undefined;
+		const tls = FakeWebSocket.instances[0]!.options.tls as { checkServerIdentity?: unknown } | boolean | undefined;
 		expect(tls).toBeDefined();
 		expect(typeof (tls as { checkServerIdentity?: unknown }).checkServerIdentity).toBe("function");
 		expect(runtime.statusView().remotes[0]!.bridge.statusText).toContain("tls.pinFile");
@@ -785,11 +816,7 @@ describe("RemoteRuntime bridge secrets", () => {
 			tokenFile,
 			...extra,
 		});
-		writeRemote(
-			home,
-			"permissive.json",
-			remote("permissive", { bridge: bridge({}) }),
-		);
+		writeRemote(home, "permissive.json", remote("permissive", { bridge: bridge({}) }));
 		writeRemote(
 			home,
 			"restricted.json",
@@ -911,5 +938,240 @@ describe("RemoteRuntime bridge status sanitization", () => {
 		expect(detail).not.toContain("\u001b");
 		expect(detail).not.toContain("\u0007");
 		expect(detail).not.toContain("\u009b");
+	});
+});
+
+describe("RemoteRuntime provider metadata channel", () => {
+	interface FakeProviderEventStream {
+		options: ProviderEventStreamOptions;
+		stopped: boolean;
+	}
+
+	function providerEventSeam(): {
+		streams: FakeProviderEventStream[];
+		start: (options: ProviderEventStreamOptions) => ProviderEventStreamHandle;
+	} {
+		const streams: FakeProviderEventStream[] = [];
+		return {
+			streams,
+			start(options) {
+				const record: FakeProviderEventStream = { options, stopped: false };
+				streams.push(record);
+				return {
+					url: "fake://provider-events",
+					done: Promise.resolve(),
+					stop: () => {
+						record.stopped = true;
+					},
+					status: () => ({ state: record.stopped ? "stopped" : "open", connections: record.stopped ? 0 : 1 }),
+				};
+			},
+		};
+	}
+
+	function writeTlsFiles(home: string): { caFile: string; certFile: string; keyFile: string; pinFile: string } {
+		const dir = join(home, "edge-tls");
+		mkdirSync(dir, { recursive: true, mode: 0o700 });
+		const caFile = join(dir, "ca.pem");
+		const certFile = join(dir, "client.crt");
+		const keyFile = join(dir, "client.key");
+		const pinFile = join(dir, "server.pin");
+		writeFileSync(caFile, "test-ca", { mode: 0o600 });
+		writeFileSync(certFile, "test-client-cert", { mode: 0o600 });
+		writeFileSync(keyFile, "test-client-key", { mode: 0o600 });
+		writeFileSync(pinFile, "a".repeat(64), { mode: 0o600 });
+		return { caFile, certFile, keyFile, pinFile };
+	}
+
+	function usageSnapshot(overrides: Record<string, unknown> = {}): ProviderUsageSnapshotV1 {
+		return {
+			v: 1,
+			event: "usage.snapshot",
+			provider: "edge-upstream",
+			fetchedAt: 1_700_000_100_000,
+			account: { email: "user@example.com", accountId: "acct-1" },
+			limits: [
+				{
+					id: "five-hour",
+					label: "5h",
+					window: { id: "five-hour", label: "5-hour window", resetsAt: 1_700_003_600_000 },
+					usedFraction: 0.42,
+					status: "ok",
+				},
+			],
+			...overrides,
+		} as ProviderUsageSnapshotV1;
+	}
+
+	function edgeRemote(home: string, provider = "host-uk"): Record<string, unknown> {
+		const tokenFile = join(home, "remotes", "edge.token");
+		writeFileSync(tokenFile, "token-one\n", { mode: 0o600 });
+		return remote("edge", { provider, baseUrl: "https://edge.example/gw", tokenFile, tls: writeTlsFiles(home) });
+	}
+
+	test("starts one stream per remote and restarts only when token, TLS or base URL changes", async () => {
+		const home = tempHome();
+		const tokenFile = join(home, "remotes", "edge.token");
+		writeFileSync(tokenFile, "token-one\n", { mode: 0o600 });
+		const tls = writeTlsFiles(home);
+		const entry = {
+			...remote("edge", { baseUrl: "https://edge.example/gw", tokenFile, tls }),
+		};
+		writeRemote(home, "edge.json", entry);
+
+		const seam = providerEventSeam();
+		const store = new ProviderEventStore({ dir: join(home, "provider-events") });
+		const runtime = makeRuntime(home, { providerEvents: { start: seam.start, store } });
+		await runtime.ensureLoaded();
+
+		expect(seam.streams).toHaveLength(1);
+		const first = seam.streams[0]!;
+		expect(first.options.remote).toBe("https://edge.example/gw");
+		expect(first.options.token).toBe("token-one");
+		expect(first.options.tls).toEqual(tls);
+		// The stream uses the external endpoint, never the loopback TLS proxy.
+		expect(first.options.remote).not.toContain("127.0.0.1");
+		expect(runtime.statusView().remotes[0]!.providerEvents).toEqual({ active: true });
+
+		// Re-applying an unchanged entry must reuse the running subscriber.
+		await runtime.apply([runtime.remoteEntry("edge")!], "test");
+		expect(seam.streams).toHaveLength(1);
+		expect(first.stopped).toBe(false);
+
+		// Token rotation restarts the stream.
+		writeFileSync(tokenFile, "token-two\n", { mode: 0o600 });
+		await runtime.apply([runtime.remoteEntry("edge")!], "test");
+		expect(seam.streams).toHaveLength(2);
+		expect(first.stopped).toBe(true);
+		expect(seam.streams[1]!.options.token).toBe("token-two");
+		const statusText = JSON.stringify(runtime.statusView());
+		expect(statusText).not.toContain("token-one");
+		expect(statusText).not.toContain("token-two");
+
+		// TLS contents rotation restarts the stream.
+		writeFileSync(tls.certFile, "rotated-client-cert", { mode: 0o600 });
+		await runtime.apply([runtime.remoteEntry("edge")!], "test");
+		expect(seam.streams).toHaveLength(3);
+		expect(seam.streams[1]!.stopped).toBe(true);
+
+		// Base URL rotation restarts the stream and uses the new external URL.
+		writeRemote(home, "edge.json", { ...entry, baseUrl: "https://edge.example/gw-two" });
+		const outcome = await runtime.reload("test");
+		expect(outcome.ok).toBe(true);
+		expect(seam.streams).toHaveLength(4);
+		expect(seam.streams[3]!.options.remote).toBe("https://edge.example/gw-two");
+		expect(seam.streams[2]!.stopped).toBe(true);
+
+		// Connection failures are advisory and sanitized.
+		seam.streams[3]!.options.onError?.({ message: "HTTP 401", status: 401, retryable: true });
+		const failed = runtime.statusView().remotes[0]!;
+		expect(failed.providerEvents).toEqual({ active: true, error: "HTTP 401" });
+
+		// Removing the remote stops its subscriber.
+		const removed = await runtime.remove("edge");
+		expect(removed.ok).toBe(true);
+		expect(seam.streams[3]!.stopped).toBe(true);
+		expect(runtime.statusView().remotes).toHaveLength(0);
+	});
+
+	test("skips remotes without mTLS or a token and stops/restarts with the session", async () => {
+		const home = tempHome();
+		const tls = writeTlsFiles(home);
+		const tokenFile = join(home, "remotes", "edge.token");
+		writeFileSync(tokenFile, "token-one\n", { mode: 0o600 });
+
+		writeRemote(home, "no-tls.json", remote("no-tls", { baseUrl: "https://no-tls.example", tokenFile }));
+		writeRemote(home, "no-token.json", remote("no-token", { baseUrl: "https://no-token.example", tls }));
+		writeRemote(home, "edge.json", remote("edge", { baseUrl: "https://edge.example", tokenFile, tls }));
+
+		const seam = providerEventSeam();
+		const store = new ProviderEventStore({ dir: join(home, "provider-events") });
+		const runtime = makeRuntime(home, { providerEvents: { start: seam.start, store } });
+		await runtime.ensureLoaded();
+
+		expect(seam.streams).toHaveLength(1);
+		expect(seam.streams[0]!.options.remote).toBe("https://edge.example");
+
+		await runtime.sessionStart();
+		expect(seam.streams).toHaveLength(1);
+
+		await runtime.sessionShutdown();
+		expect(seam.streams[0]!.stopped).toBe(true);
+		const stopped = runtime.statusView().remotes.find(remote => remote.provider === "edge")!;
+		expect(stopped.providerEvents?.active ?? false).toBe(false);
+
+		// A new session reloads and starts a fresh subscriber.
+		await runtime.sessionStart();
+		expect(seam.streams).toHaveLength(2);
+		expect(seam.streams[1]!.stopped).toBe(false);
+		expect(seam.streams[1]!.options.remote).toBe("https://edge.example");
+	});
+
+	test("persists usage snapshots under the remote provider id and keeps request sidecars", async () => {
+		const home = tempHome();
+		writeRemote(home, "edge.json", edgeRemote(home));
+		const seam = providerEventSeam();
+		const store = new ProviderEventStore({ dir: join(home, "provider-events") });
+		const runtime = makeRuntime(home, { providerEvents: { start: seam.start, store } });
+		await runtime.ensureLoaded();
+		expect(seam.streams).toHaveLength(1);
+		expect(runtime.statusView().remotes[0]!.provider).toBe("host-uk");
+
+		const snapshot = usageSnapshot();
+		const options = seam.streams[0]!.options;
+		const rewritten = { ...snapshot, provider: "host-uk/edge-upstream" };
+		const file = join(store.usageDir, providerUsageFileName(rewritten));
+		options.onUsageSnapshot?.(snapshot);
+		options.onUsageSnapshot?.(snapshot);
+		await waitFor(() => readFileSafe(file) !== undefined);
+
+		// Duplicate deliveries from reconnects/processes converge on one file.
+		// Poll until both queued writes have renamed their temp files away.
+		await waitFor(() => readdirSync(store.usageDir).join(",") === providerUsageFileName(rewritten));
+		expect(readdirSync(store.usageDir)).toEqual([providerUsageFileName(rewritten)]);
+		const persisted = JSON.parse(readFileSafe(file)!) as ProviderUsageSnapshotV1;
+		expect(persisted.provider).toBe("host-uk/edge-upstream");
+		expect(persisted.fetchedAt).toBe(snapshot.fetchedAt);
+		expect(persisted.account).toEqual(snapshot.account);
+		expect(persisted.limits).toEqual(snapshot.limits);
+		expect(persisted.limits[0]!.usedFraction).toBe(0.42);
+		expect(statSync(file).mode & 0o777).toBe(0o600);
+		expect(statSync(store.usageDir).mode & 0o777).toBe(0o700);
+
+		// Request metadata still takes the existing sidecar/merge path.
+		const request = {
+			v: 1,
+			event: "request.start",
+			eventId: "event-usage",
+			clientRequestId: "client-usage",
+			relayRequestId: "relay-usage",
+			provider: "edge-upstream",
+			model: "model-1",
+		} as ProviderMetadataEventV1;
+		options.onEvent(request);
+		const sidecar = join(store.dir, providerEventFileName(request.clientRequestId));
+		await waitFor(() => readFileSafe(sidecar) !== undefined);
+		expect(JSON.parse(readFileSafe(sidecar)!)).toEqual({ ...request, provider: "host-uk/edge-upstream" });
+		expect(runtime.statusView().remotes[0]!.providerEvents?.error).toBeUndefined();
+	});
+
+	test("reports a sanitized status when a usage snapshot cannot be written", async () => {
+		const home = tempHome();
+		writeRemote(home, "edge.json", edgeRemote(home));
+		class FailingUsageStore extends ProviderEventStore {
+			override async writeUsage(): Promise<void> {
+				throw new Error("EACCES /secret/path");
+			}
+		}
+		const seam = providerEventSeam();
+		const store = new FailingUsageStore({ dir: join(home, "provider-events") });
+		const runtime = makeRuntime(home, { providerEvents: { start: seam.start, store } });
+		await runtime.ensureLoaded();
+
+		seam.streams[0]!.options.onUsageSnapshot?.(usageSnapshot());
+		await waitFor(() => runtime.statusView().remotes[0]!.providerEvents?.error !== undefined);
+		const view = runtime.statusView().remotes[0]!;
+		expect(view.providerEvents?.error).toBe("usage snapshot write failed");
+		expect(JSON.stringify(view)).not.toContain("/secret/path");
 	});
 });

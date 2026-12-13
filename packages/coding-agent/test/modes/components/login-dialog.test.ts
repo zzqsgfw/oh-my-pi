@@ -266,3 +266,72 @@ describe("login dialog", () => {
 		}
 	});
 });
+
+describe("login dialog local-opening gate", () => {
+	it("keeps a remote login's sheet copy-only: URL text, no local open affordance", () => {
+		const opened: string[] = [];
+		const state = new LoginDialogState(
+			"openrouter",
+			() => {},
+			url => opened.push(url),
+			undefined,
+			false,
+		);
+		const url = "https://auth.example.com/remote-start";
+		state.showAuth(url, undefined, "http://localhost:1455/start");
+		const term = createTestTerminal(() => ({ layer: LoginDialog({ state }) }), {
+			columns: 80,
+			rows: 30,
+			theme: loadThemeSync("dark"),
+			capabilities: { hyperlinks: true },
+		});
+		try {
+			const screen = term.screen().join("\n");
+			expect(screen).toContain(url);
+			expect(screen).toContain("Copy this link into the browser on the sign-in host.");
+			expect(screen).not.toContain("Open sign-in page");
+			expect(screen).not.toContain("Ctrl+click");
+			// The relay's launch shortcut is a URL on another machine; never shown here.
+			expect(screen).not.toContain("localhost:1455");
+			// Not merely hidden: no cell carries a local open target.
+			expect(
+				cellGrid(term.rows())
+					.flat()
+					.filter(cell => cell.link),
+			).toEqual([]);
+			expect(opened).toEqual([]);
+			expect(state.auth()?.label).toBeUndefined();
+			expect(state.auth()?.launchUrl).toBeUndefined();
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("still offers the local open affordances when opening is allowed", () => {
+		const opened: string[] = [];
+		const state = new LoginDialogState(
+			"openrouter",
+			() => {},
+			url => opened.push(url),
+		);
+		const url = "https://auth.example.com/local-start";
+		state.showAuth(url);
+		const term = createTestTerminal(() => ({ layer: LoginDialog({ state }) }), {
+			columns: 80,
+			rows: 30,
+			theme: loadThemeSync("dark"),
+			capabilities: { hyperlinks: true },
+		});
+		try {
+			expect(term.screen().join("\n")).toContain("Ctrl+click to open sign-in page");
+			expect(
+				cellGrid(term.rows())
+					.flat()
+					.some(cell => cell.link === url),
+			).toBe(true);
+			expect(opened).toEqual([url]);
+		} finally {
+			term.dispose();
+		}
+	});
+});

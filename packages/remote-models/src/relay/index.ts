@@ -30,13 +30,14 @@ import type { ServerConfig, UpstreamAdapter } from "../shared/types";
 import { type RelayService, type RelayServiceHealth, runServiceUntilSignal } from "../service";
 import { resolveAuthClients } from "./auth";
 import { consoleLogSink, createLogger, type LogFn, type LogSink } from "./log";
-import { createRequestHandler } from "./routes";
 import {
-	assertDistinctToolTokens,
-	assertLoopbackUpstream,
-	ToolsBridge,
-	type ToolsBridgeWsData,
-} from "./tools-bridge";
+	ProviderEventHub,
+	type ProviderEventIngestServer,
+	resolveProviderEventIngestEnv,
+	startProviderEventIngestServer,
+} from "./provider-events";
+import { createRequestHandler } from "./routes";
+import { assertDistinctToolTokens, assertLoopbackUpstream, ToolsBridge, type ToolsBridgeWsData } from "./tools-bridge";
 
 /** Package version, reported by `/healthz`. */
 export const VERSION: string = typeof pkg.version === "string" ? pkg.version : "0.0.0";
@@ -58,6 +59,13 @@ export interface RemoteServerOptions {
 	 * Tests inject a deterministic resolver; production uses `dns.lookup`.
 	 */
 	resolveToolsUpstreamHost?: ListenHostResolver;
+	/**
+	 * Shared provider-metadata hub. When omitted, `createRemoteServer`
+	 * creates one so tests can ingest events and read the public SSE stream.
+	 */
+	providerEvents?: ProviderEventHub;
+	/** SSE keepalive interval override (tests use a short value). */
+	providerEventKeepaliveMs?: number;
 }
 
 /** Resolve every address for a listen hostname (tests inject a fake). */
@@ -104,6 +112,10 @@ export interface RemoteServer {
 	readonly hostname: string;
 	readonly port: number;
 	readonly adapters: readonly UpstreamAdapter[];
+	/** In-memory provider-metadata fan-out (no persistence, no replay). */
+	readonly providerEvents: ProviderEventHub;
+	/** Loopback ingest listener; undefined when `OMP_PROVIDER_EVENTS_TOKEN` is unset. */
+	readonly providerEventsIngest: ProviderEventIngestServer | undefined;
 	/** Stop accepting requests, wait for in-flight ones, then stop adapters. */
 	stop(): Promise<void>;
 }
@@ -145,9 +157,26 @@ export async function createRemoteServer(
 	options: RemoteServerOptions = {},
 ): Promise<RemoteServer> {
 	const log = options.log ?? createLogger(options.logSink ?? consoleLogSink);
+	const env = options.env ?? process.env;
 
 	// Fail fast on unset token env vars (fail closed).
-	const modelClients = resolveAuthClients(config.server.auth, options.env);
+	const modelClients = resolveAuthClients(config.server.auth, env);
+	// Invalid OMP_PROVIDER_EVENTS_PORT configuration also fails before any
+	// listener or adapter starts.
+	const providerEventsIngestConfig = resolveProviderEventIngestEnv(env);
+	const providerEvents =
+		options.providerEvents ??
+		new ProviderEventHub({
+			onDrop: info => {
+				// Metadata only: the dropped payload is never logged.
+				const fields = { event: "provider.events.dropped", reason: "queue_overflow" };
+				log(info.clientId === undefined ? fields : { ...fields, client: info.clientId });
+			},
+		});
+
+	// Long-lived provider-event SSE responses must be aborted before
+	// `server.stop()`, which otherwise waits for them indefinitely.
+	const providerEventShutdown = new AbortController();
 
 	// The tool bridge is optional, but when enabled its credentials and
 	// loopback upstream are resolved before binding: a missing/short tools
@@ -218,8 +247,11 @@ export async function createRemoteServer(
 		adapters: resolvedAdapters,
 		version: VERSION,
 		log,
-		env: options.env,
+		env,
 		now: options.now,
+		providerEvents,
+		providerEventKeepaliveMs: options.providerEventKeepaliveMs,
+		providerEventShutdown: providerEventShutdown.signal,
 	});
 
 	// Bun flushes response headers with the first body byte; a slow first
@@ -277,12 +309,47 @@ export async function createRemoteServer(
 		throw error;
 	}
 
+	let providerEventsIngest: ProviderEventIngestServer | undefined;
+	if (providerEventsIngestConfig !== undefined) {
+		try {
+			providerEventsIngest = startProviderEventIngestServer({
+				hub: providerEvents,
+				token: providerEventsIngestConfig.token,
+				port: providerEventsIngestConfig.port,
+				log,
+			});
+		} catch (error) {
+			// The metadata ingest channel is part of the configured edge; do
+			// not leave the public listener half-open when it cannot bind.
+			toolsBridge.stop();
+			try {
+				await server.stop();
+			} catch {
+				// Already stopped.
+			}
+			await Promise.all(resolvedAdapters.map(adapter => Promise.resolve(adapter.stop()).catch(() => undefined)));
+			throw error;
+		}
+	}
+
 	log({ event: "server.start" });
 
 	let stopped = false;
 	async function stop(): Promise<void> {
 		if (stopped) return;
 		stopped = true;
+		// Close metadata SSE responses first; removing hub subscribers alone
+		// leaves their HTTP responses open, and Bun's stop() waits for them.
+		providerEventShutdown.abort();
+		if (providerEventsIngest !== undefined) {
+			try {
+				await providerEventsIngest.stop();
+			} catch {
+				// Already stopped.
+			}
+		}
+		// Drop subscribers; the public SSE responses are closed by server.stop().
+		providerEvents.close();
 		toolsBridge.stop();
 		try {
 			await server.stop();
@@ -293,7 +360,7 @@ export async function createRemoteServer(
 		log({ event: "server.stop" });
 	}
 
-	return { server, hostname, port, adapters: resolvedAdapters, stop };
+	return { server, hostname, port, adapters: resolvedAdapters, providerEvents, providerEventsIngest, stop };
 }
 
 /**

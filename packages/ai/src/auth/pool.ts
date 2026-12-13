@@ -419,6 +419,32 @@ export class CredentialPool implements CredentialsApi {
 		return resolveCredentialIdentityKey(provider, credential);
 	}
 
+	/**
+	 * Identity aliases used only for duplicate pruning: the persisted key plus
+	 * the raw email/accountId fields. The same account can be stored under an
+	 * `account:<id>` row and an `email:<addr>` row after one login gains a field
+	 * the other lacked; the primary key alone would keep both forever.
+	 */
+	#dedupeAliases(provider: string, credential: OAuthCredential): string[] {
+		const primary = this.#resolveOAuthDedupeIdentityKey(provider, credential);
+		if (primary === null) return [];
+		// Org/workspace-scoped providers legitimately hold several subscriptions
+		// for one email; only their full identity key may merge rows.
+		if (authPolicyFor(provider)?.orgScopedIdentity === true) return [primary];
+		const aliases = new Set<string>([primary]);
+		const email = credential.email?.trim().toLowerCase();
+		if (email) aliases.add(`email:${email}`);
+		const accountId = credential.accountId?.trim();
+		if (accountId) aliases.add(`account:${accountId}`);
+		return [...aliases];
+	}
+
+	#isDuplicateAliasSet(seen: Set<string>, aliases: readonly string[]): boolean {
+		for (const alias of aliases) if (seen.has(alias)) return true;
+		for (const alias of aliases) seen.add(alias);
+		return false;
+	}
+
 	dedupe(provider: string, credentials: AuthCredential[]): AuthCredential[] {
 		const seen = new Set<string>();
 		const deduped: AuthCredential[] = [];
@@ -428,15 +454,12 @@ export class CredentialPool implements CredentialsApi {
 				deduped.push(credential);
 				continue;
 			}
-			const identityKey = this.#resolveOAuthDedupeIdentityKey(provider, credential);
-			if (!identityKey) {
+			const aliases = this.#dedupeAliases(provider, credential);
+			if (aliases.length === 0) {
 				deduped.push(credential);
 				continue;
 			}
-			if (seen.has(identityKey)) {
-				continue;
-			}
-			seen.add(identityKey);
+			if (this.#isDuplicateAliasSet(seen, aliases)) continue;
 			deduped.push(credential);
 		}
 		return deduped.reverse();
@@ -454,16 +477,15 @@ export class CredentialPool implements CredentialsApi {
 				kept.push(entry);
 				continue;
 			}
-			const identityKey = this.#resolveOAuthDedupeIdentityKey(provider, credential);
-			if (!identityKey) {
+			const aliases = this.#dedupeAliases(provider, credential);
+			if (aliases.length === 0) {
 				kept.push(entry);
 				continue;
 			}
-			if (seen.has(identityKey)) {
+			if (this.#isDuplicateAliasSet(seen, aliases)) {
 				removed.push(entry);
 				continue;
 			}
-			seen.add(identityKey);
 			kept.push(entry);
 		}
 		if (removed.length > 0) {

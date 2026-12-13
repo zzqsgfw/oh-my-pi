@@ -25,6 +25,12 @@ interface Capture {
 	terminalInputs: Array<(data: string) => unknown>;
 	selects: Array<{ title: string; options: Array<{ label: string; description?: string }> }>;
 	inputs: Array<{ title: string; placeholder?: string }>;
+	oauthLogins: Array<{
+		provider: { id: string; name: string };
+		options?: { openBrowser?: boolean };
+	}>;
+	oauthAuths: Array<{ url: string; launchUrl?: string; instructions?: string }>;
+	oauthProgress: string[];
 	registryRefreshes: string[];
 	commands: Map<string, CommandHandler>;
 	events: Map<string, (...args: unknown[]) => unknown>;
@@ -42,6 +48,9 @@ function makeCapture(): Capture {
 		terminalInputs: [],
 		selects: [],
 		inputs: [],
+		oauthLogins: [],
+		oauthAuths: [],
+		oauthProgress: [],
 		registryRefreshes: [],
 		commands: new Map(),
 		events: new Map(),
@@ -74,7 +83,7 @@ function fakePi(capture: Capture): ExtensionAPI {
 	} as unknown as ExtensionAPI;
 }
 
-function fakeContext(capture: Capture, hasUI: boolean): ExtensionCommandContext {
+function fakeContext(capture: Capture, hasUI: boolean, withLoginSheet = true): ExtensionCommandContext {
 	return {
 		hasUI,
 		modelRegistry: {
@@ -110,6 +119,50 @@ function fakeContext(capture: Capture, hasUI: boolean): ExtensionCommandContext 
 							capture.inputs.push({ title, placeholder });
 							return "test-key";
 						},
+						...(withLoginSheet
+							? {
+									oauthLogin: async (
+										provider: { id: string; name: string },
+										run: (
+											presentation: {
+												auth: (info: { url: string; launchUrl?: string; instructions?: string }) => void;
+												progress: (message: string) => void;
+												prompt: (prompt: {
+													message: string;
+													placeholder?: string;
+													secret?: boolean;
+												}) => Promise<string>;
+												manualCode: (signal?: AbortSignal) => Promise<string>;
+											},
+											signal: AbortSignal,
+										) => Promise<void>,
+										options?: { openBrowser?: boolean },
+									): Promise<boolean> => {
+										capture.oauthLogins.push({ provider, options });
+										const controller = new AbortController();
+										try {
+											await run(
+												{
+													auth: info => capture.oauthAuths.push(info),
+													progress: message => capture.oauthProgress.push(message),
+													prompt: async prompt => {
+														capture.inputs.push({
+															title: prompt.message,
+															placeholder: prompt.placeholder,
+														});
+														return "test-key";
+													},
+													manualCode: async () => "manual-code",
+												},
+												controller.signal,
+											);
+											return true;
+										} catch {
+											return false;
+										}
+									},
+								}
+							: {}),
 					},
 				}
 			: {}),
@@ -466,20 +519,26 @@ describe("/remote-models connect", () => {
 // ---------------------------------------------------------------------------
 
 describe("/remote-models login", () => {
-	test("runs the relay login, streams output, refreshes models and never prints the token", async () => {
+	test("runs the relay login through the shared sign-in sheet, refreshes models and never prints the token", async () => {
 		process.env.OMP_TEST_LOGIN_TOKEN = "secret-token-value";
-		await writeRemote(remote("uk", { ssh: { host: "relay.example", user: "deploy" }, tokenEnv: "OMP_TEST_LOGIN_TOKEN" }));
+		await writeRemote(
+			remote("uk", { ssh: { host: "relay.example", user: "deploy" }, tokenEnv: "OMP_TEST_LOGIN_TOKEN" }),
+		);
 		mockModels(["fresh-model"]);
 		const calls: LoginRemoteOptions[] = [];
 		const fakeLogin: LoginRemoteFn = async (options, callbacks) => {
 			calls.push(options);
-			callbacks?.onStdout?.("Open https://login.example/device\nenter code ABCD-1234\n");
-			callbacks?.onStderr?.("waiting for approval\n");
+			callbacks?.presentation?.progress?.("waiting for approval");
+			callbacks?.presentation?.auth?.({
+				url: "https://login.example/device",
+				instructions: "enter code ABCD-1234",
+			});
 			const result: LoginResult = {
 				remoteId: options.remote.id,
 				provider: options.provider,
 				invocation: buildLoginInvocation(options),
 				exitCode: 0,
+				identity: { email: "a@example.com", accountId: "acct-1" },
 			};
 			await callbacks?.onSuccess?.(result);
 			return result;
@@ -491,11 +550,21 @@ describe("/remote-models login", () => {
 		expect(calls).toHaveLength(1);
 		expect(calls[0]!.remote.id).toBe("uk");
 		expect(calls[0]!.provider).toBe("openai-codex");
+		expect(calls[0]!.stdin).toBe("pipe");
+		// The shared sheet gets the provider, keeps the browser on the relay
+		// (openBrowser false) and renders auth/progress itself.
+		expect(capture.oauthLogins).toHaveLength(1);
+		expect(capture.oauthLogins[0]!.provider.id).toBe("openai-codex");
+		expect(capture.oauthLogins[0]!.provider.name.length).toBeGreaterThan(0);
+		expect(capture.oauthLogins[0]!.options).toEqual({ openBrowser: false });
+		expect(capture.oauthAuths).toEqual([
+			{ url: "https://login.example/device", instructions: "enter code ABCD-1234" },
+		]);
+		expect(capture.oauthProgress).toContain("waiting for approval");
+
 		const text = transcript(capture);
 		expect(text).toContain('remote-models login: OK (remote "uk", provider "openai-codex")');
-		expect(text).toContain("https://login.example/device");
-		expect(text).toContain("ABCD-1234");
-		expect(text).toContain("stderr: waiting for approval");
+		expect(text).toContain("identity: a@example.com / acct-1");
 		// The command refreshes this remote's provider in OMP's registry.
 		expect(text).toContain("models: 1 available");
 		expect(capture.registryRefreshes).toContain("online:uk");
@@ -535,15 +604,20 @@ describe("/remote-models login", () => {
 		const chosenProviderId = select.options[0]!.description;
 		expect(chosenProviderId).toBeDefined();
 		expect(calls[0]!.provider).toBe(chosenProviderId!);
+		expect(capture.oauthLogins[0]!.provider.id).toBe(chosenProviderId!);
 	});
 
-	test("bridges API-key prompts to a local input dialog", async () => {
+	test("forwards control prompts to the shared sign-in sheet", async () => {
 		await writeRemote(remote("uk", { ssh: { host: "relay.example" } }));
-		const writes: string[] = [];
+		const answers: Array<string | undefined> = [];
 		const fakeLogin: LoginRemoteFn = async (options, callbacks) => {
-			options.onStdinReady?.({ write: chunk => writes.push(chunk) });
-			callbacks?.onStdout?.("Paste your Google API key: ");
-			await new Promise(resolve => setTimeout(resolve, 20));
+			answers.push(
+				await callbacks?.presentation?.prompt?.({
+					message: "Paste your Google API key",
+					placeholder: "AIza...",
+					secret: true,
+				}),
+			);
 			return {
 				remoteId: options.remote.id,
 				provider: options.provider,
@@ -556,12 +630,37 @@ describe("/remote-models login", () => {
 
 		await handler("login uk google", fakeContext(capture, true));
 
+		expect(answers).toEqual(["test-key"]);
 		expect(capture.inputs).toHaveLength(1);
-		expect(capture.inputs[0]!.title).toContain("API key");
-		expect(writes).toEqual(["test-key\n"]);
+		expect(capture.inputs[0]!.title).toBe("Paste your Google API key");
+		expect(capture.inputs[0]!.placeholder).toBe("AIza...");
 	});
 
-	test("requires a provider when no UI is available", async () => {
+	test("falls back to plain local dialogs when the host has no shared sheet", async () => {
+		await writeRemote(remote("uk", { ssh: { host: "relay.example" } }));
+		const answers: Array<string | undefined> = [];
+		const fakeLogin: LoginRemoteFn = async (options, callbacks) => {
+			answers.push(await callbacks?.presentation?.prompt?.({ message: "Paste your Google API key" }));
+			return {
+				remoteId: options.remote.id,
+				provider: options.provider,
+				invocation: buildLoginInvocation(options),
+				exitCode: 0,
+			};
+		};
+		mockModels([]);
+		const handler = await install({ login: fakeLogin });
+
+		await handler("login uk google", fakeContext(capture, true, false));
+
+		expect(capture.oauthLogins).toHaveLength(0);
+		expect(capture.inputs).toHaveLength(1);
+		expect(capture.inputs[0]!.title).toBe("Paste your Google API key");
+		expect(answers).toEqual(["test-key"]);
+		expect(transcript(capture)).toContain("shared login sheet unavailable");
+	});
+
+	test("requires the interactive TUI sign-in sheet when no UI is available", async () => {
 		await writeRemote(remote("uk", { ssh: { host: "relay.example" } }));
 		let called = false;
 		const fakeLogin: LoginRemoteFn = async options => {
@@ -575,10 +674,10 @@ describe("/remote-models login", () => {
 		};
 		const handler = await install({ login: fakeLogin });
 
-		await handler("login", fakeContext(capture, false));
+		await handler("login uk openai-codex", fakeContext(capture, false));
 
 		expect(called).toBe(false);
-		expect(transcript(capture)).toContain("provider is required");
+		expect(transcript(capture)).toContain("needs the interactive TUI sign-in sheet");
 	});
 
 	test("--remote-login overrides the installed login command", async () => {
@@ -607,12 +706,14 @@ describe("/remote-models login", () => {
 
 		expect(calls).toHaveLength(1);
 		expect(calls[0]!.remoteLoginCommand).toEqual(["/opt/omp-relay", "login"]);
-		expect(buildLoginInvocation(calls[0]!).remoteCommand).toBe("/opt/omp-relay login openai-codex");
+		expect(buildLoginInvocation(calls[0]!).remoteCommand).toBe("/opt/omp-relay login openai-codex --control");
 		// Without the flag the inventory manifest command is used.
 		calls.length = 0;
 		await handler("login uk openai-codex", fakeContext(capture, true));
 		expect(calls[0]!.remoteLoginCommand).toBeUndefined();
-		expect(buildLoginInvocation(calls[0]!).remoteCommand).toBe("/usr/local/bin/omp-relay login openai-codex");
+		expect(buildLoginInvocation(calls[0]!).remoteCommand).toBe(
+			"/usr/local/bin/omp-relay login openai-codex --control",
+		);
 	});
 
 	test("a failed relay login is reported and does not abort the handler", async () => {
@@ -622,7 +723,7 @@ describe("/remote-models login", () => {
 		};
 		const handler = await install({ login: fakeLogin });
 
-		await handler("login uk openai-codex", fakeContext(capture, false));
+		await handler("login uk openai-codex", fakeContext(capture, true));
 
 		const text = transcript(capture);
 		expect(text).toContain('remote-models login: FAILED (remote "uk")');

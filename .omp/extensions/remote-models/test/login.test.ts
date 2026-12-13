@@ -5,11 +5,16 @@ import {
 	loginRemote,
 	LoginCancelledError,
 	LoginError,
+	type LoginAuthInfo,
 	type LoginChildProcess,
+	type LoginIdentity,
 	type LoginKillSignal,
+	type LoginPresentation,
+	type LoginPromptInfo,
 	type LoginResult,
 	type LoginSpawn,
 	type LoginSpawnSpec,
+	type LoginStdin,
 } from "../src/login";
 
 const encoder = new TextEncoder();
@@ -46,12 +51,19 @@ function streamOf(chunks: readonly (string | Uint8Array)[]): ReadableStream<Uint
 	});
 }
 
+/** One control-protocol stdout line. */
+function frame(event: Record<string, unknown>): string {
+	return `${JSON.stringify({ v: 1, ...event })}\n`;
+}
+
 interface FakePlan {
 	stdout?: readonly (string | Uint8Array)[];
 	stderr?: readonly (string | Uint8Array)[];
 	exitCode?: number;
 	/** Resolve `exited` only after kill() is called. */
 	exitOnKill?: boolean;
+	/** Resolve `exited` after this many stdin writes (keeps prompts deterministic). */
+	exitAfterWrites?: number;
 	spawnError?: Error;
 }
 
@@ -59,31 +71,50 @@ interface FakePlan {
 function fakeSpawn(plan: FakePlan = {}) {
 	const calls: LoginSpawnSpec[] = [];
 	const kills: Array<LoginKillSignal | undefined> = [];
+	const writes: string[] = [];
+	let settled = false;
 	let resolveExit!: (code: number) => void;
 	const exited = new Promise<number>(resolve => {
 		resolveExit = resolve;
 	});
+	const finish = (code: number): void => {
+		if (settled) return;
+		settled = true;
+		resolveExit(code);
+	};
 
 	const spawn: LoginSpawn = spec => {
 		calls.push(spec);
 		if (plan.spawnError !== undefined) throw plan.spawnError;
+		const stdin: LoginStdin | null =
+			spec.stdin === "pipe"
+				? {
+						write(chunk: string) {
+							writes.push(chunk);
+							if (plan.exitAfterWrites !== undefined && writes.length >= plan.exitAfterWrites) {
+								finish(plan.exitCode ?? 0);
+							}
+						},
+					}
+				: null;
 		const child: LoginChildProcess = {
 			stdout: streamOf(plan.stdout ?? []),
 			stderr: streamOf(plan.stderr ?? []),
 			exited,
 			kill(signal) {
 				kills.push(signal);
-				if (plan.exitOnKill === true) resolveExit(143);
+				if (plan.exitOnKill === true) finish(143);
 			},
+			stdin,
 		};
 		return child;
 	};
 
-	if (plan.spawnError === undefined && plan.exitOnKill !== true) {
+	if (plan.spawnError === undefined && plan.exitOnKill !== true && plan.exitAfterWrites === undefined) {
 		// Exit after the caller had a chance to register everything.
-		queueMicrotask(() => resolveExit(plan.exitCode ?? 0));
+		queueMicrotask(() => finish(plan.exitCode ?? 0));
 	}
-	return { spawn, calls, kills };
+	return { spawn, calls, kills, writes };
 }
 
 describe("buildLoginInvocation", () => {
@@ -102,11 +133,11 @@ describe("buildLoginInvocation", () => {
 			"-p",
 			"2200",
 			"deploy@relay-uk",
-			"omp auth-broker login openai-codex",
+			"omp auth-broker login openai-codex --control",
 		]);
-		expect(invocation.remoteCommand).toBe("omp auth-broker login openai-codex");
+		expect(invocation.remoteCommand).toBe("omp auth-broker login openai-codex --control");
 		expect(invocation.displayCommand).toBe(
-			"ssh -o BatchMode=yes -o ConnectTimeout=15 -p 2200 deploy@relay-uk 'omp auth-broker login openai-codex'",
+			"ssh -o BatchMode=yes -o ConnectTimeout=15 -p 2200 deploy@relay-uk 'omp auth-broker login openai-codex --control'",
 		);
 	});
 
@@ -123,10 +154,10 @@ describe("buildLoginInvocation", () => {
 			"-o",
 			"ConnectTimeout=15",
 			"relay.example",
-			"/opt/omp/bin/omp auth-broker login openai-codex",
+			"/opt/omp/bin/omp auth-broker login openai-codex --control",
 		]);
 		expect(invocation.displayCommand).toBe(
-			"/usr/bin/ssh -o BatchMode=yes -o ConnectTimeout=15 relay.example '/opt/omp/bin/omp auth-broker login openai-codex'",
+			"/usr/bin/ssh -o BatchMode=yes -o ConnectTimeout=15 relay.example '/opt/omp/bin/omp auth-broker login openai-codex --control'",
 		);
 	});
 
@@ -136,11 +167,11 @@ describe("buildLoginInvocation", () => {
 			provider: "openai-codex",
 			remoteOmpPath: "/opt/omp nightly/omp",
 		});
-		expect(invocation.remoteCommand).toBe("'/opt/omp nightly/omp' auth-broker login openai-codex");
-		expect(invocation.args.at(-1)).toBe("'/opt/omp nightly/omp' auth-broker login openai-codex");
+		expect(invocation.remoteCommand).toBe("'/opt/omp nightly/omp' auth-broker login openai-codex --control");
+		expect(invocation.args.at(-1)).toBe("'/opt/omp nightly/omp' auth-broker login openai-codex --control");
 	});
 
-	test("uses install.login.command from the inventory cache and appends the provider", () => {
+	test("uses install.login.command from the inventory cache and ends with --control", () => {
 		const invocation = buildLoginInvocation({
 			remote: remoteWithInstall({
 				schema: 1,
@@ -149,10 +180,10 @@ describe("buildLoginInvocation", () => {
 			}),
 			provider: "openai-codex",
 		});
-		expect(invocation.remoteCommand).toBe("/usr/local/bin/omp-relay login openai-codex");
-		expect(invocation.args.at(-1)).toBe("/usr/local/bin/omp-relay login openai-codex");
+		expect(invocation.remoteCommand).toBe("/usr/local/bin/omp-relay login openai-codex --control");
+		expect(invocation.args.at(-1)).toBe("/usr/local/bin/omp-relay login openai-codex --control");
 		expect(invocation.displayCommand).toBe(
-			"ssh -o BatchMode=yes -o ConnectTimeout=15 relay.example '/usr/local/bin/omp-relay login openai-codex'",
+			"ssh -o BatchMode=yes -o ConnectTimeout=15 relay.example '/usr/local/bin/omp-relay login openai-codex --control'",
 		);
 	});
 
@@ -168,7 +199,7 @@ describe("buildLoginInvocation", () => {
 			remote: remoteWithInstall({ login: { command: ["/usr/local/bin/omp-relay", "login"] } }),
 			provider: "openai-codex",
 		});
-		expect(custom.remoteCommand).toBe("/usr/local/bin/omp-relay login openai-codex");
+		expect(custom.remoteCommand).toBe("/usr/local/bin/omp-relay login openai-codex --control");
 		expect(custom.remoteCommand).toBe(defaults.remoteCommand);
 	});
 
@@ -177,7 +208,7 @@ describe("buildLoginInvocation", () => {
 			remote: remoteWithInstall({ login: { command: ["/opt/omp nightly/omp-relay", "login"] } }),
 			provider: "openai-codex",
 		});
-		expect(invocation.remoteCommand).toBe("'/opt/omp nightly/omp-relay' login openai-codex");
+		expect(invocation.remoteCommand).toBe("'/opt/omp nightly/omp-relay' login openai-codex --control");
 	});
 
 	test("an explicit remoteLoginCommand wins over the inventory install command", () => {
@@ -186,12 +217,12 @@ describe("buildLoginInvocation", () => {
 			provider: "openai-codex",
 			remoteLoginCommand: ["/opt/omp nightly/omp-relay", "login"],
 		});
-		expect(invocation.remoteCommand).toBe("'/opt/omp nightly/omp-relay' login openai-codex");
+		expect(invocation.remoteCommand).toBe("'/opt/omp nightly/omp-relay' login openai-codex --control");
 	});
 
 	test("keeps the legacy auth-broker fallback when no install block exists", () => {
 		const invocation = buildLoginInvocation({ remote: remote({ host: "relay.example" }), provider: "openai-codex" });
-		expect(invocation.remoteCommand).toBe("omp auth-broker login openai-codex");
+		expect(invocation.remoteCommand).toBe("omp auth-broker login openai-codex --control");
 	});
 
 	test("rejects an invalid install.login.command even if inventory validation was bypassed", () => {
@@ -231,29 +262,37 @@ describe("buildLoginInvocation", () => {
 	});
 });
 
-describe("loginRemote", () => {
-	test("runs the system ssh command and streams stdout/stderr to the callbacks", async () => {
+describe("loginRemote control protocol", () => {
+	test("runs ssh with --control and renders progress/auth/result identity", async () => {
+		const identity: LoginIdentity = { email: "a@example.com", accountId: "acct-1", orgName: "Org", orgId: "org-1" };
 		const fake = fakeSpawn({
-			stdout: ["Open https://login.example/device\n", "enter code ABCD-1234\n"],
-			stderr: ["waiting for approval\n"],
+			stdout: [
+				frame({ type: "progress", message: "Preparing login" }),
+				frame({
+					type: "auth",
+					url: "https://login.example/device",
+					launchUrl: "http://127.0.0.1:1455/auth",
+					instructions: "Approve the sign-in",
+				}),
+				// No trailing newline: EOF flush must still process it.
+				JSON.stringify({ v: 1, type: "result", identity }),
+			],
 			exitCode: 0,
 		});
-		const stdout: string[] = [];
-		const stderr: string[] = [];
+		const progress: string[] = [];
+		const auth: LoginAuthInfo[] = [];
 		const successes: LoginResult[] = [];
 		let refreshed = false;
+		const presentation: LoginPresentation = {
+			progress: message => progress.push(message),
+			auth: info => auth.push(info),
+		};
 
 		const result = await loginRemote(
+			{ remote: remote({ host: "relay.example" }), provider: "openai-codex", spawn: fake.spawn },
 			{
-				remote: remote({ host: "relay.example" }),
-				provider: "openai-codex",
-				spawn: fake.spawn,
-			},
-			{
-				onStdout: chunk => stdout.push(chunk),
-				onStderr: chunk => stderr.push(chunk),
+				presentation,
 				onSuccess: async value => {
-					// Awaited by loginRemote: the flag must be set before it resolves.
 					await Promise.resolve();
 					refreshed = true;
 					successes.push(value);
@@ -270,93 +309,272 @@ describe("loginRemote", () => {
 				"-o",
 				"ConnectTimeout=15",
 				"relay.example",
-				"omp auth-broker login openai-codex",
+				"omp auth-broker login openai-codex --control",
 			],
-			stdin: "ignore",
+			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
 		});
-		// No env, token or local OAuth material rides along in the spawn spec.
-		expect(Object.keys(fake.calls[0]).sort()).toEqual(["cmd", "stderr", "stdin", "stdout"]);
-		expect(stdout.join("")).toBe("Open https://login.example/device\nenter code ABCD-1234\n");
-		expect(stderr.join("")).toBe("waiting for approval\n");
+		expect(progress).toEqual(["Preparing login"]);
+		expect(auth).toEqual([
+			{
+				url: "https://login.example/device",
+				launchUrl: "http://127.0.0.1:1455/auth",
+				instructions: "Approve the sign-in",
+			},
+		]);
+		expect(result).toMatchObject({ remoteId: "uk", provider: "openai-codex", exitCode: 0, identity });
 		expect(refreshed).toBe(true);
 		expect(successes).toEqual([result]);
-		expect(result).toMatchObject({ remoteId: "uk", provider: "openai-codex", exitCode: 0 });
 	});
 
-	test("forwards output while ssh is still running", async () => {
-		let resolveExit!: (code: number) => void;
-		const exited = new Promise<number>(resolve => {
-			resolveExit = resolve;
+	test("answers a prompt by id with one JSON line and maps secret/risk/placeholder", async () => {
+		const fake = fakeSpawn({
+			stdout: [
+				frame({
+					type: "prompt",
+					id: "p1",
+					message: "Sign in with this account?",
+					placeholder: "yes",
+					risk: true,
+					secret: true,
+				}),
+				frame({
+					type: "prompt",
+					id: "p2",
+					message: "API key",
+					manualCode: false,
+				}),
+				frame({ type: "result", identity: {} }),
+			],
+			exitAfterWrites: 2,
 		});
-		const spawn: LoginSpawn = () => ({
-			stdout: streamOf(["device code: LIVE-1\n"]),
-			stderr: null,
-			exited,
-			kill: () => {},
-		});
-		const chunks: string[] = [];
-		const promise = loginRemote(
-			{ remote: remote({ host: "relay.example" }), provider: "openai-codex", spawn },
-			{ onStdout: chunk => chunks.push(chunk) },
-		);
-
-		await new Promise(resolve => setTimeout(resolve, 0));
-		// The process has not exited yet, but the user already has the code.
-		expect(chunks.join("")).toBe("device code: LIVE-1\n");
-
-		resolveExit(0);
-		await expect(promise).resolves.toMatchObject({ exitCode: 0 });
-	});
-
-	test("decodes multi-byte output split across chunks", async () => {
-		const bytes = encoder.encode("设备码");
-		const fake = fakeSpawn({ stdout: [bytes.slice(0, 2), bytes.slice(2)], exitCode: 0 });
-		const chunks: string[] = [];
-		await loginRemote(
-			{ remote: remote({ host: "relay.example" }), provider: "openai-codex", spawn: fake.spawn },
-			{ onStdout: chunk => chunks.push(chunk) },
-		);
-		expect(chunks.join("")).toBe("设备码");
-	});
-
-	test("exposes a writable stdin for relay prompts", async () => {
-		const writes: string[] = [];
-		const exited = new Promise<number>(resolve => queueMicrotask(() => resolve(0)));
-		const spawn: LoginSpawn = spec => {
-			expect(spec.stdin).toBe("pipe");
-			return {
-				stdout: streamOf([]),
-				stderr: streamOf([]),
-				exited,
-				kill: () => {},
-				stdin: { write: chunk => writes.push(chunk) },
-			};
-		};
-		let writer: { write(chunk: string): void } | undefined;
-		await loginRemote({
-			remote: remote({ host: "relay.example" }),
-			provider: "openai-codex",
-			spawn,
-			stdin: "pipe",
-			onStdinReady: stdin => {
-				writer = stdin;
+		const prompts: LoginPromptInfo[] = [];
+		const answers = ["yes", "sk-test"];
+		const presentation: LoginPresentation = {
+			prompt: async prompt => {
+				prompts.push(prompt);
+				return answers.shift();
 			},
-		});
-		writer!.write("secret\n");
-		expect(writes).toEqual(["secret\n"]);
+		};
+
+		const result = await loginRemote(
+			{ remote: remote({ host: "relay.example" }), provider: "google", spawn: fake.spawn },
+			{ presentation },
+		);
+
+		expect(prompts).toEqual([
+			{ message: "Sign in with this account?", placeholder: "yes", riskAcknowledgement: true, secret: true },
+			{ message: "API key" },
+		]);
+		expect(fake.writes).toEqual([
+			'{"v":1,"type":"answer","id":"p1","value":"yes"}\n',
+			'{"v":1,"type":"answer","id":"p2","value":"sk-test"}\n',
+		]);
+		expect(result.identity).toEqual({});
 	});
 
-	test("honours the stdin option without inheriting anything else", async () => {
-		const fake = fakeSpawn({ exitCode: 0 });
-		await loginRemote({
+	test("routes manualCode prompts to the sheet's paste-code input", async () => {
+		const fake = fakeSpawn({
+			stdout: [
+				frame({ type: "prompt", id: "code", message: "Paste code", manualCode: true }),
+				frame({ type: "result", identity: {} }),
+			],
+			exitAfterWrites: 1,
+		});
+		const calls: string[] = [];
+		const presentation: LoginPresentation = {
+			prompt: async () => {
+				calls.push("prompt");
+				return "wrong";
+			},
+			manualCode: async signal => {
+				calls.push(signal === undefined ? "manualCode(no-signal)" : "manualCode(signal)");
+				return "http://localhost:1455/auth/callback?code=1";
+			},
+		};
+		const controller = new AbortController();
+		await loginRemote(
+			{
+				remote: remote({ host: "relay.example" }),
+				provider: "google",
+				spawn: fake.spawn,
+				signal: controller.signal,
+			},
+			{ presentation },
+		);
+		expect(calls).toEqual(["manualCode(signal)"]);
+		expect(fake.writes).toEqual([
+			'{"v":1,"type":"answer","id":"code","value":"http://localhost:1455/auth/callback?code=1"}\n',
+		]);
+	});
+
+	test("forwards stderr as diagnostics, never as a prompt", async () => {
+		const fake = fakeSpawn({
+			stdout: [frame({ type: "result", identity: { email: "a@example.com" } })],
+			stderr: ["Warning: Permanently added 'relay.example'\n", "Paste your Gemini API key:\n"],
+			exitCode: 0,
+		});
+		const progress: string[] = [];
+		let prompted = false;
+		const presentation: LoginPresentation = {
+			progress: message => progress.push(message),
+			prompt: async () => {
+				prompted = true;
+				return "leak";
+			},
+		};
+		await loginRemote(
+			{ remote: remote({ host: "relay.example" }), provider: "google", spawn: fake.spawn },
+			{ presentation },
+		);
+		expect(prompted).toBe(false);
+		expect(progress).toEqual([
+			"stderr: Warning: Permanently added 'relay.example'",
+			"stderr: Paste your Gemini API key:",
+		]);
+		expect(fake.writes).toEqual([]);
+	});
+
+	test("ignores human text on stdout instead of parsing it as a prompt", async () => {
+		const fake = fakeSpawn({
+			stdout: [
+				"Paste your Gemini API key (AIza...):\n",
+				"https://login.example/device\n",
+				frame({ type: "result", identity: {} }),
+			],
+			exitCode: 0,
+		});
+		let prompted = false;
+		const result = await loginRemote(
+			{ remote: remote({ host: "relay.example" }), provider: "google", spawn: fake.spawn },
+			{
+				presentation: {
+					prompt: async () => {
+						prompted = true;
+						return "human-text";
+					},
+				},
+			},
+		);
+		expect(prompted).toBe(false);
+		expect(fake.writes).toEqual([]);
+		expect(result.identity).toEqual({});
+	});
+
+	test("rejects with the remote error event message", async () => {
+		const fake = fakeSpawn({ stdout: [frame({ type: "error", message: "unsupported provider" })], exitCode: 0 });
+		const promise = loginRemote({
+			remote: remote({ host: "relay.example" }),
+			provider: "bogus",
+			spawn: fake.spawn,
+		});
+		await expect(promise).rejects.toBeInstanceOf(LoginError);
+		await expect(promise).rejects.toThrow("unsupported provider");
+	});
+
+	test("rejects a non-zero exit without a result and names the code", async () => {
+		const fake = fakeSpawn({ stderr: ["omp-relay: no such provider\n"], exitCode: 3 });
+		const promise = loginRemote({
 			remote: remote({ host: "relay.example" }),
 			provider: "openai-codex",
 			spawn: fake.spawn,
-			stdin: "inherit",
 		});
-		expect(fake.calls[0]?.stdin).toBe("inherit");
+		await expect(promise).rejects.toThrow(/ssh exited with code 3 for remote "uk"/);
+	});
+
+	test("rejects a clean exit that never sent a result (EOF)", async () => {
+		const fake = fakeSpawn({ stdout: ["not json at all\n"], exitCode: 0 });
+		const promise = loginRemote({
+			remote: remote({ host: "relay.example" }),
+			provider: "openai-codex",
+			spawn: fake.spawn,
+		});
+		await expect(promise).rejects.toThrow(/ended without a control result/);
+		await expect(promise).rejects.toThrow(/not json at all/);
+	});
+
+	test("rejects duplicate prompt ids without writing a second answer", async () => {
+		const fake = fakeSpawn({
+			stdout: [
+				frame({ type: "prompt", id: "p1", message: "first" }),
+				frame({ type: "prompt", id: "p1", message: "again" }),
+			],
+			exitOnKill: true,
+		});
+		const promise = loginRemote(
+			{ remote: remote({ host: "relay.example" }), provider: "google", spawn: fake.spawn },
+			{ presentation: { prompt: async () => "once" } },
+		);
+		await expect(promise).rejects.toThrow(/duplicate prompt id/);
+		expect(fake.writes).toEqual(['{"v":1,"type":"answer","id":"p1","value":"once"}\n']);
+	});
+
+	test("fails clearly when a prompt arrives without a presentation", async () => {
+		const fake = fakeSpawn({ stdout: [frame({ type: "prompt", id: "p1", message: "API key" })], exitOnKill: true });
+		const promise = loginRemote({
+			remote: remote({ host: "relay.example" }),
+			provider: "google",
+			spawn: fake.spawn,
+		});
+		await expect(promise).rejects.toThrow(/no local login presentation/);
+	});
+
+	test("cancels the login when the local prompt is dismissed", async () => {
+		const fake = fakeSpawn({
+			stdout: [frame({ type: "prompt", id: "p1", message: "API key" })],
+			exitOnKill: true,
+		});
+		const promise = loginRemote(
+			{ remote: remote({ host: "relay.example" }), provider: "google", spawn: fake.spawn },
+			{ presentation: { prompt: async () => undefined } },
+		);
+		await expect(promise).rejects.toBeInstanceOf(LoginCancelledError);
+		expect(fake.kills).toEqual(["SIGTERM"]);
+		expect(fake.writes).toEqual([]);
+	});
+
+	test("aborting while a prompt is open kills ssh and rejects as cancelled", async () => {
+		const fake = fakeSpawn({
+			stdout: [frame({ type: "prompt", id: "p1", message: "API key" })],
+			exitOnKill: true,
+		});
+		const controller = new AbortController();
+		let promptStarted!: () => void;
+		const started = new Promise<void>(resolve => {
+			promptStarted = resolve;
+		});
+		const promise = loginRemote(
+			{
+				remote: remote({ host: "relay.example" }),
+				provider: "google",
+				spawn: fake.spawn,
+				signal: controller.signal,
+			},
+			{
+				presentation: {
+					prompt: () => {
+						promptStarted();
+						return new Promise<string>(() => {});
+					},
+				},
+			},
+		);
+		await started;
+		controller.abort();
+		await expect(promise).rejects.toBeInstanceOf(LoginCancelledError);
+		expect(fake.kills).toEqual(["SIGTERM"]);
+		expect(fake.writes).toEqual([]);
+	});
+
+	test("stops waiting when ssh exits while a prompt is open", async () => {
+		const fake = fakeSpawn({ stdout: [frame({ type: "prompt", id: "p1", message: "API key" })], exitCode: 9 });
+		const promise = loginRemote(
+			{ remote: remote({ host: "relay.example" }), provider: "google", spawn: fake.spawn },
+			{ presentation: { prompt: () => new Promise<string>(() => {}) } },
+		);
+		await expect(promise).rejects.toThrow(/ssh exited while waiting for the answer/);
+		expect(fake.writes).toEqual([]);
 	});
 
 	test("rejects without spawning when the signal is already aborted", async () => {
@@ -377,30 +595,8 @@ describe("loginRemote", () => {
 		expect(fake.calls).toHaveLength(0);
 	});
 
-	test("kills ssh, rejects with a cancellation and skips the refresh callback", async () => {
-		const fake = fakeSpawn({ stdout: ["waiting...\n"], exitOnKill: true });
-		const controller = new AbortController();
-		const successes: LoginResult[] = [];
-		const promise = loginRemote(
-			{
-				remote: remote({ host: "relay.example" }),
-				provider: "openai-codex",
-				spawn: fake.spawn,
-				signal: controller.signal,
-			},
-			{ onSuccess: value => void successes.push(value) },
-		);
-
-		controller.abort();
-
-		await expect(promise).rejects.toBeInstanceOf(LoginCancelledError);
-		await expect(promise).rejects.toThrow(/cancelled/);
-		expect(fake.kills).toEqual(["SIGTERM"]);
-		expect(successes).toHaveLength(0);
-	});
-
 	test("times out, kills the ssh child and skips the refresh callback", async () => {
-		const fake = fakeSpawn({ stdout: ["waiting...\n"], exitOnKill: true });
+		const fake = fakeSpawn({ stdout: [frame({ type: "progress", message: "waiting..." })], exitOnKill: true });
 		const successes: LoginResult[] = [];
 		const promise = loginRemote(
 			{
@@ -416,6 +612,45 @@ describe("loginRemote", () => {
 		await expect(promise).rejects.toThrow(/timed out after 20 ms/);
 		expect(fake.kills).toEqual(["SIGTERM"]);
 		expect(successes).toHaveLength(0);
+	});
+
+	test("decodes multi-byte progress split across chunks", async () => {
+		const bytes = encoder.encode(frame({ type: "progress", message: "设备码" }));
+		const fake = fakeSpawn({
+			stdout: [bytes.slice(0, 5), bytes.slice(5), frame({ type: "result", identity: {} })],
+			exitCode: 0,
+		});
+		const progress: string[] = [];
+		await loginRemote(
+			{ remote: remote({ host: "relay.example" }), provider: "openai-codex", spawn: fake.spawn },
+			{ presentation: { progress: message => progress.push(message) } },
+		);
+		expect(progress).toEqual(["设备码"]);
+	});
+
+	test("exposes a writable stdin for diagnostics via onStdinReady", async () => {
+		const fake = fakeSpawn({ stdout: [frame({ type: "result", identity: {} })], exitCode: 0 });
+		let writer: LoginStdin | undefined;
+		await loginRemote({
+			remote: remote({ host: "relay.example" }),
+			provider: "openai-codex",
+			spawn: fake.spawn,
+			onStdinReady: stdin => {
+				writer = stdin;
+			},
+		});
+		expect(fake.calls[0]?.stdin).toBe("pipe");
+		writer!.write("ignored\n");
+		expect(fake.writes).toEqual(["ignored\n"]);
+	});
+
+	test("honours an explicit stdin mode without inheriting anything else", async () => {
+		const fake = fakeSpawn({ stdout: [frame({ type: "result", identity: {} })], exitCode: 0 });
+		await loginRemote(
+			{ remote: remote({ host: "relay.example" }), provider: "openai-codex", spawn: fake.spawn, stdin: "inherit" },
+			{ presentation: {} },
+		);
+		expect(fake.calls[0]?.stdin).toBe("inherit");
 	});
 
 	test("rejects a remote without ssh data before spawning", async () => {
@@ -439,20 +674,6 @@ describe("loginRemote", () => {
 			/must not start with "-"/,
 		);
 		expect(fake.calls).toHaveLength(0);
-	});
-
-	test("forwards stderr and fails on a non-zero exit without refreshing", async () => {
-		const fake = fakeSpawn({ stderr: ["auth-broker: unknown provider\n"], exitCode: 3 });
-		const stderr: string[] = [];
-		let success = false;
-		const promise = loginRemote(
-			{ remote: remote({ host: "relay.example" }), provider: "openai-codex", spawn: fake.spawn },
-			{ onStderr: chunk => stderr.push(chunk), onSuccess: () => void (success = true) },
-		);
-		await expect(promise).rejects.toBeInstanceOf(LoginError);
-		await expect(promise).rejects.toThrow(/ssh exited with code 3 for remote "uk"/);
-		expect(stderr.join("")).toBe("auth-broker: unknown provider\n");
-		expect(success).toBe(false);
 	});
 
 	test("wraps spawn failures in a LoginError naming the remote", async () => {

@@ -934,3 +934,73 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 		expect(await answer).toBeUndefined();
 	});
 });
+
+describe("ExtensionUiController oauth login", () => {
+	it("shows the sign-in sheet for a remote provider and answers its prompt", async () => {
+		const h = makeHarness();
+		let answered: string | undefined;
+		const login = h.controller.showOAuthLogin(
+			{ id: "remote-box-login", name: "Build box" },
+			async presentation => {
+				presentation.auth({ url: "https://auth.example.com/start", instructions: "Approve on the build box" });
+				answered = await presentation.prompt({ message: "One-time code" });
+			},
+			{ openBrowser: false },
+		);
+		const screen = h.screen();
+		// The unknown provider's display name titles the dialog instead of its id.
+		expect(screen).toContain("Build box");
+		expect(screen).not.toContain("remote-box-login");
+		expect(screen).toContain("auth.example.com");
+		// Remote login: the URL stays copyable but is never a local open affordance.
+		expect(screen).not.toContain("Ctrl+click");
+		expect(screen).toContain("Copy this link into the browser");
+		expect(h.composerFocused()).toBe(false);
+		h.term.type("123456");
+		h.press("enter");
+		expect(await login).toBe(true);
+		expect(answered).toBe("123456");
+		expect(h.composerFocused()).toBe(true);
+	});
+
+	it("aborts the flow on Esc and reports the cancel on the status line", async () => {
+		const h = makeHarness();
+		let aborted = false;
+		const login = h.controller.showOAuthLogin(
+			{ id: "remote-box-login", name: "Build box" },
+			async (_presentation, signal) => {
+				await new Promise<void>((_resolve, reject) => {
+					signal.addEventListener(
+						"abort",
+						() => {
+							aborted = true;
+							reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+						},
+						{ once: true },
+					);
+				});
+			},
+			{ openBrowser: false },
+		);
+		h.press("escape");
+		expect(await login).toBe(false);
+		expect(aborted).toBe(true);
+		expect(h.ctx.showStatus).toHaveBeenCalledWith("Login cancelled");
+		expect(h.composerFocused()).toBe(true);
+	});
+
+	it("reports a failed flow on the normal status line, never as a notification", async () => {
+		const h = makeHarness();
+		const login = h.controller.showOAuthLogin(
+			{ id: "remote-box-login", name: "Build box" },
+			async () => {
+				throw new Error("ssh refused");
+			},
+			{ openBrowser: false },
+		);
+		expect(await login).toBe(false);
+		expect(h.ctx.showError).toHaveBeenCalledWith("Login failed: ssh refused");
+		expect(h.ctx.showStatus).not.toHaveBeenCalledWith("Login cancelled");
+		expect(h.composerFocused()).toBe(true);
+	});
+});

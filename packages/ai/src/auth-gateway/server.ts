@@ -72,6 +72,14 @@ import {
 	withCors,
 } from "./http";
 import { loggedErrorMessage } from "./logging";
+import {
+	buildProviderMetadataAccount,
+	createProviderMetadataSinkFromEnv,
+	type ProviderMetadataEventV1,
+	type ProviderMetadataSink,
+	resolveProviderMetadataAccount,
+	startProviderUsageSnapshotPublisher,
+} from "./provider-metadata";
 import { handleEmbeddings } from "./routes/embeddings";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
 import { handleRerank } from "./routes/rerank";
@@ -368,9 +376,92 @@ interface GatewayTurn {
 	lease: AuthGatewaySessionStateLease;
 	controller: AbortController;
 	requestId: string;
+	/** Client-generated correlation id of the model call. */
+	clientRequestId: string;
 	startedAt: number;
+	/** Epoch milliseconds at request start, for provider-metadata events. */
+	startedAtEpoch: number;
 	peer: string;
 	wire: GatewayTurnWire;
+}
+
+/** Optional fields a provider-metadata `request.end` event can carry. */
+type ProviderMetadataEndFields = Pick<
+	ProviderMetadataEventV1,
+	"status" | "stopReason" | "errorClass" | "errorCode" | "providerRequestId" | "usage" | "ttftMs" | "durationMs"
+>;
+
+/** The metadata-channel usage projection; never includes content or credentials. */
+function providerMetadataUsage(usage: AssistantMessage["usage"]): NonNullable<ProviderMetadataEventV1["usage"]> {
+	return {
+		input: usage.input,
+		output: usage.output,
+		cacheRead: usage.cacheRead,
+		cacheWrite: usage.cacheWrite,
+		totalTokens: usage.totalTokens,
+		costUsd: usage.cost.total,
+	};
+}
+
+/** End fields for a settled message: status, classification, timing and usage only. */
+function providerMetadataFromMessage(message: AssistantMessage): ProviderMetadataEndFields {
+	const fields: ProviderMetadataEndFields = {
+		stopReason: message.stopReason,
+		usage: providerMetadataUsage(message.usage),
+	};
+	if (message.requestId) fields.providerRequestId = message.requestId;
+	if (message.ttft !== undefined) fields.ttftMs = message.ttft;
+	if (message.duration !== undefined) fields.durationMs = message.duration;
+	if (message.stopReason === "aborted") {
+		fields.status = 499;
+		fields.errorClass = "request_aborted";
+	} else if (message.stopReason === "error") {
+		// Classification only: the provider's raw error body is never emitted.
+		const classified = classifyGatewayError(
+			message.errorClassificationMessage ?? message.errorMessage ?? "upstream request failed",
+		);
+		fields.status = classified.status;
+		fields.errorClass = classified.type;
+		if (message.errorId) fields.errorCode = AIError.stringify(message.errorId);
+	} else {
+		fields.status = 200;
+	}
+	return fields;
+}
+
+/** End fields for a turn that threw before producing a terminal AssistantMessage. */
+function providerMetadataFromError(error: unknown): ProviderMetadataEndFields {
+	const classified = classifyGatewayError(error);
+	const fields: ProviderMetadataEndFields = {
+		status: classified.status,
+		errorClass: classified.type,
+		stopReason: classified.type === "request_aborted" ? "aborted" : "error",
+	};
+	const errorId = AIError.classify(error);
+	if (errorId) fields.errorCode = AIError.stringify(errorId);
+	return fields;
+}
+
+/** Emit without ever letting a sink failure reach the request path. */
+function emitProviderMetadata(sink: ProviderMetadataSink | undefined, event: ProviderMetadataEventV1): void {
+	if (!sink) return;
+	try {
+		const result = sink.emit(event) as unknown;
+		if (typeof (result as PromiseLike<unknown> | undefined)?.then === "function") {
+			// A misbehaving async sink must not surface as an unhandled rejection.
+			void Promise.resolve(result).catch(() => {});
+		}
+	} catch (error) {
+		logger.debug("auth-gateway provider metadata sink threw", { error: loggedErrorMessage(error) });
+	}
+}
+
+/** The non-secret account identity attached to this turn's metadata events. */
+function providerMetadataAccount(turn: GatewayTurn): ProviderMetadataEventV1["account"] {
+	return buildProviderMetadataAccount(
+		turn.apiKey,
+		resolveProviderMetadataAccount(turn.bootOpts.storage, turn.model.provider, turn.apiKey.credentialId),
+	);
 }
 
 /**
@@ -379,7 +470,21 @@ interface GatewayTurn {
  * hold) until the turn settles. Records observed usage either way.
  */
 async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
-	const { bootOpts, model, client, context, streamOpts, lease, controller, requestId, startedAt, peer, wire } = turn;
+	const {
+		bootOpts,
+		model,
+		client,
+		context,
+		streamOpts,
+		lease,
+		controller,
+		requestId,
+		clientRequestId,
+		startedAt,
+		startedAtEpoch,
+		peer,
+		wire,
+	} = turn;
 	const aborted = (): Response => wire.errorResponse(499, "request_aborted", "client closed request");
 
 	logger.info("auth-gateway request", {
@@ -393,10 +498,54 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 		...gatewayRequestLogFields(bootOpts, turn.apiKey),
 	});
 
+	// Provider metadata: payload-free start/end events for the edge's /trace
+	// annotations. The sink is optional; emission can never fail the request.
+	const metadataSink = bootOpts.providerMetadata;
+	// Disabled means disabled: no account lookup or event allocation either.
+	const metadataAccount = metadataSink ? providerMetadataAccount(turn) : undefined;
+	const metadataBase = metadataSink
+		? {
+				clientRequestId,
+				relayRequestId: requestId,
+				provider: model.provider,
+				model: model.id,
+				...(bootOpts.client ? { clientId: bootOpts.client.name } : {}),
+				...(metadataAccount !== undefined ? { account: metadataAccount } : {}),
+				startedAt: startedAtEpoch,
+			}
+		: undefined;
+	let metadataEnded = false;
+	const emitEnd = (fields: ProviderMetadataEndFields): void => {
+		if (metadataEnded || metadataSink === undefined || metadataBase === undefined) return;
+		metadataEnded = true;
+		emitProviderMetadata(metadataSink, {
+			v: 1,
+			event: "request.end",
+			eventId: crypto.randomUUID(),
+			...metadataBase,
+			...fields,
+			endedAt: Date.now(),
+		});
+	};
+	if (metadataSink !== undefined && metadataBase !== undefined) {
+		emitProviderMetadata(metadataSink, {
+			v: 1,
+			event: "request.start",
+			eventId: crypto.randomUUID(),
+			...metadataBase,
+		});
+	}
+
 	if (!turn.stream) {
 		try {
-			if (controller.signal.aborted) return aborted();
+			if (controller.signal.aborted) {
+				emitEnd({ status: 499, stopReason: "aborted", errorClass: "request_aborted" });
+				return aborted();
+			}
 			const message = await completeSimple(model, context, streamOpts);
+			// The upstream turn has settled; metadata reflects it even if usage
+			// bookkeeping below throws.
+			emitEnd(providerMetadataFromMessage(message));
 			recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined);
 			if (message.stopReason === "aborted" || message.stopReason === "error") {
 				const errorMessage =
@@ -420,8 +569,12 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 				gatewayResponseHeaders(model, { requestId, costUsd: message.usage.cost.total, startedAt }),
 			);
 		} catch (error) {
-			if (controller.signal.aborted) return aborted();
+			if (controller.signal.aborted) {
+				emitEnd({ status: 499, stopReason: "aborted", errorClass: "request_aborted" });
+				return aborted();
+			}
 			const classified = classifyGatewayError(error);
+			emitEnd(providerMetadataFromError(error));
 			logger.warn("auth-gateway non-streaming aborted", {
 				format: wire.label,
 				error: loggedErrorMessage(classified.message),
@@ -448,10 +601,14 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 	try {
 		let events: AssistantMessageEventStream;
 		try {
-			if (controller.signal.aborted) return aborted();
+			if (controller.signal.aborted) {
+				emitEnd({ status: 499, stopReason: "aborted", errorClass: "request_aborted" });
+				return aborted();
+			}
 			events = streamSimple(model, context, streamOpts);
 		} catch (error) {
 			const classified = classifyGatewayError(error);
+			emitEnd(providerMetadataFromError(error));
 			logger.warn("auth-gateway streamSimple threw", {
 				format: wire.label,
 				error: loggedErrorMessage(classified.message),
@@ -459,13 +616,19 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 			});
 			return wire.errorResponse(classified.status, classified.type, classified.message);
 		}
-		if (controller.signal.aborted) return aborted();
+		if (controller.signal.aborted) {
+			emitEnd({ status: 499, stopReason: "aborted", errorClass: "request_aborted" });
+			return aborted();
+		}
 		void events
 			.result()
-			.then(message =>
-				recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined),
-			)
-			.catch(() => {})
+			.then(message => {
+				emitEnd(providerMetadataFromMessage(message));
+				recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined);
+			})
+			.catch(error => {
+				emitEnd(providerMetadataFromError(error));
+			})
 			.finally(settle);
 		streamOwnsLease = true;
 
@@ -504,7 +667,7 @@ async function handleFormatEndpoint(
 ): Promise<Response> {
 	const begun = await beginGatewayJsonRequest(req, route.module.formatError);
 	if (begun instanceof Response) return begun;
-	const { startedAt, requestId, controller, body } = begun;
+	const { startedAt, startedAtEpoch, requestId, clientRequestId, controller, body } = begun;
 
 	// All three supported wire formats put the model id on a top-level `model`
 	// field. Read it without running the full strict schema so the route can
@@ -634,7 +797,9 @@ async function handleFormatEndpoint(
 		lease,
 		controller,
 		requestId,
+		clientRequestId,
 		startedAt,
+		startedAtEpoch,
 		peer,
 		wire: {
 			label: route.label,
@@ -667,7 +832,7 @@ async function handlePiNative(
 ): Promise<Response> {
 	const begun = await beginGatewayJsonRequest(req, noStoreErrorResponse);
 	if (begun instanceof Response) return begun;
-	const { startedAt, requestId, controller, aborted } = begun;
+	const { startedAt, startedAtEpoch, requestId, clientRequestId, controller, aborted } = begun;
 
 	let parsed: piNative.PiNativeParsedRequest;
 	try {
@@ -765,7 +930,9 @@ async function handlePiNative(
 		lease,
 		controller,
 		requestId,
+		clientRequestId,
 		startedAt,
+		startedAtEpoch,
 		peer,
 		wire: {
 			label: "pi-native",
@@ -1063,7 +1230,21 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 	// A client table, even an empty one, keeps bearer auth on without a gateway token.
 	let requireBearer = tokens.size > 0 || opts.clients !== undefined;
 	const version = opts.version;
-	const router = createAuthGatewayRouter(opts);
+	// No new CLI flag: the metadata channel is enabled only when both env vars
+	// are set (or a caller injects its own sink).
+	const providerMetadata = opts.providerMetadata ?? createProviderMetadataSinkFromEnv();
+	const router = createAuthGatewayRouter(providerMetadata === undefined ? opts : { ...opts, providerMetadata });
+	// Low-frequency account quota snapshots ride the same metadata channel.
+	// Started only when a sink exists; every fetch failure is advisory and can
+	// neither delay startup nor affect request handling.
+	const usageSnapshotPublisher =
+		providerMetadata === undefined
+			? undefined
+			: startProviderUsageSnapshotPublisher({
+					sink: providerMetadata,
+					accountSource: opts.storage,
+					reports: ({ signal }) => opts.storage.usage.reports?.({ signal }) ?? Promise.resolve(null),
+				});
 
 	const server = Bun.serve({
 		hostname: bind.hostname,
@@ -1122,6 +1303,9 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 		port: boundPort,
 		hostname: boundHost,
 		close: async () => {
+			// Stop the quota publisher first: clear its timer and abort any
+			// in-flight usage fetch before the listener and storage go away.
+			usageSnapshotPublisher?.stop();
 			server.stop(true);
 			// Drain after the listener is down: the retained provider states own
 			// sockets and timers (Codex WebSockets, GitLab Duo workflows), so the

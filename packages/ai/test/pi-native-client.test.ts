@@ -272,7 +272,11 @@ describe("streamPiNative request shape", () => {
 });
 
 describe("streamPiNative event flow", () => {
-	it("pushes parsed events verbatim and resolves `.result()` on terminal `done`", async () => {
+	const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+	const eventMessage = (event: AssistantMessageEvent): AssistantMessage =>
+		event.type === "done" ? event.message : event.type === "error" ? event.error : event.partial;
+
+	it("pushes parsed events and resolves `.result()` on terminal `done`", async () => {
 		const final = baseAssistant({
 			content: [{ type: "text", text: "hi" }],
 			usage: {
@@ -294,8 +298,53 @@ describe("streamPiNative event flow", () => {
 		const seen = await collectEvents(stream);
 		const result = await stream.result();
 
-		expect(seen).toEqual(events);
-		expect(result).toEqual(final);
+		// The wire events arrive intact apart from the client's correlation id.
+		expect(seen).toMatchObject(events);
+		expect(result).toMatchObject(final);
+	});
+
+	it("sends one clientRequestId per call and stamps every partial, terminal event, and result", async () => {
+		const final = baseAssistant({ content: [{ type: "text", text: "hi" }] });
+		const events: AssistantMessageEvent[] = [
+			{ type: "start", partial: baseAssistant() },
+			{
+				type: "text_delta",
+				contentIndex: 0,
+				delta: "hi",
+				partial: baseAssistant({ content: [{ type: "text", text: "hi" }] }),
+			},
+			{ type: "done", reason: "stop", message: final },
+		];
+		const requests: Array<{ init?: RequestInit }> = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			requests.push({ init });
+			return fakeResponse(events);
+		};
+		const stream = native(fetch);
+		const seen = await collectEvents(stream);
+		const result = await stream.result();
+
+		const sent = new Headers(requests[0].init?.headers).get("x-omp-client-request-id") ?? "";
+		expect(sent).toMatch(UUID_PATTERN);
+		expect(result.clientRequestId).toBe(sent);
+		for (const event of seen) expect(eventMessage(event).clientRequestId).toBe(sent);
+		// A second model call gets its own id.
+		await native(fetch).result();
+		const second = new Headers(requests[1].init?.headers).get("x-omp-client-request-id") ?? "";
+		expect(second).toMatch(UUID_PATTERN);
+		expect(second).not.toBe(sent);
+	});
+
+	it("stamps the clientRequestId on a terminal error message", async () => {
+		const error = baseAssistant({ stopReason: "error", errorMessage: "upstream refused" });
+		const stream = native(async () => fakeResponse([{ type: "error", reason: "error", error }]));
+		const seen = await collectEvents(stream);
+		const result = await stream.result();
+
+		expect(result.stopReason).toBe("error");
+		expect(result.clientRequestId).toMatch(UUID_PATTERN);
+		expect(seen).toHaveLength(1);
+		expect(eventMessage(seen[0])).toBe(result);
 	});
 
 	it.each([

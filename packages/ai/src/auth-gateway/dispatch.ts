@@ -30,6 +30,7 @@ import {
 import type { ClientUsageIdentity } from "../usage";
 import type { AuthGatewayClientScope } from "./clients";
 import { loggedErrorMessage } from "./logging";
+import type { ProviderMetadataSink } from "./provider-metadata";
 import type { AuthGatewayServerOptions } from "./types";
 
 /** What a route knows about a request beyond the model id it names. */
@@ -73,6 +74,12 @@ export interface AuthGatewayRouteOptions {
 	 * lookup below resolves under its {@link AuthGatewayClientScope.credentialSessionId}.
 	 */
 	client?: AuthGatewayClientScope;
+	/**
+	 * Producer for payload-free provider-metadata events. Absent by default;
+	 * `startAuthGateway` installs an HTTP sink only when
+	 * `OMP_PROVIDER_EVENTS_URL` and `OMP_PROVIDER_EVENTS_TOKEN` are both set.
+	 */
+	providerMetadata?: ProviderMetadataSink;
 }
 
 /** The route options a request's credential lookups read. */

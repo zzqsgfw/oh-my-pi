@@ -45,11 +45,28 @@ import {
 	type RemoteInventory,
 	type RemoteLoadIssue,
 } from "./inventory";
+import {
+	ProviderEventStore,
+	startProviderEventStream,
+	type ProviderEventStreamHandle,
+	type ProviderEventStreamOptions,
+} from "./provider-events";
 import { tlsProxies, type TlsProxyHandle, type TlsProxyRegistry } from "./tls-proxy";
 import { DEFAULT_WATCH_DEBOUNCE_MS, RemoteWatcher } from "./watcher";
 
 /** Local custom API id; built-in API names cannot be registered by extensions. */
 export const PI_NATIVE_API = "remote-models-pi-native";
+
+/**
+ * Provider label for relay metadata: `<remote provider>/<upstream provider>`
+ * (`host-uk/antigravity-cli`). The edge already prefixes an event when a
+ * future relay does so; never double-qualify.
+ */
+export function remoteProviderLabel(remoteProvider: string, upstreamProvider: string): string {
+	const prefix = `${remoteProvider}/`;
+	if (upstreamProvider === remoteProvider || upstreamProvider.startsWith(prefix)) return upstreamProvider;
+	return `${prefix}${upstreamProvider}`;
+}
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -100,6 +117,13 @@ export interface RuntimeBridgeView {
 	tokenSet?: boolean;
 }
 
+export interface RuntimeProviderEventsView {
+	/** True while a local subscriber loop is running for this remote. */
+	active: boolean;
+	/** Coarse, sanitized failure (HTTP status or reason); never a body/token. */
+	error?: string;
+}
+
 export interface RemoteStatusView {
 	id: string;
 	provider: string;
@@ -120,6 +144,8 @@ export interface RemoteStatusView {
 	reselect: boolean;
 	/** A reload for this remote failed; the previous configuration still serves. */
 	staleError?: string;
+	/** Local provider-metadata subscriber state (advisory; never blocks a remote). */
+	providerEvents?: RuntimeProviderEventsView;
 }
 
 export interface RuntimeStatusView {
@@ -154,6 +180,14 @@ export interface RuntimeBindingHandle {
 	dispose(): void;
 }
 
+/** Test/embedder seams for the local provider-metadata subscriber. */
+export interface ProviderEventSeams {
+	/** Defaults to {@link startProviderEventStream}; tests inject a fake. */
+	start?: (options: ProviderEventStreamOptions) => ProviderEventStreamHandle;
+	/** Defaults to one store for this runtime's agent directory. */
+	store?: ProviderEventStore;
+}
+
 export interface RemoteRuntimeOptions {
 	env?: Record<string, string | undefined>;
 	/** Explicit remote home (tests/embedders); defaults to `remoteHome()`. */
@@ -168,6 +202,8 @@ export interface RemoteRuntimeOptions {
 	bridgeManager?: BridgeManager;
 	logger?: RuntimeLogger;
 	readTokenFile?: (filePath: string) => Promise<string>;
+	/** Provider metadata channel seams (runtime tests/embedders). */
+	providerEvents?: ProviderEventSeams;
 }
 
 // ---------------------------------------------------------------------------
@@ -208,6 +244,14 @@ interface BridgeState {
 	shared?: SharedBridge;
 }
 
+interface ProviderEventsState {
+	/** Identity of the remote base URL + token value + TLS contents. */
+	key: string;
+	handle?: ProviderEventStreamHandle;
+	/** Sanitized, status-only failure recorded by the subscriber/store. */
+	error?: string;
+}
+
 interface RemoteState {
 	id: string;
 	entry: RemoteEntry;
@@ -222,6 +266,7 @@ interface RemoteState {
 	permissionWarnings?: string[];
 	staleError?: string;
 	reselect: boolean;
+	providerEvents?: ProviderEventsState;
 }
 
 interface SpecOwner {
@@ -334,6 +379,8 @@ export class RemoteRuntime {
 	readonly #readToken: (filePath: string) => Promise<string>;
 	readonly #watchEnabled: boolean;
 	readonly #debounceMs: number;
+	readonly #startEventStream: (options: ProviderEventStreamOptions) => ProviderEventStreamHandle;
+	#eventStore: ProviderEventStore | undefined;
 	/**
 	 * One custom-API stream handler shared by every remote. The api id is
 	 * process-global, so per-remote closures would make the last registration
@@ -383,6 +430,8 @@ export class RemoteRuntime {
 		this.#readToken = options.readTokenFile ?? (filePath => readTokenFile(filePath));
 		this.#watchEnabled = options.watch !== false;
 		this.#debounceMs = options.debounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS;
+		this.#startEventStream = options.providerEvents?.start ?? startProviderEventStream;
+		this.#eventStore = options.providerEvents?.store;
 	}
 
 	// -----------------------------------------------------------------------
@@ -397,7 +446,10 @@ export class RemoteRuntime {
 		return this.#enqueue(async () => {
 			this.#refs++;
 			if (this.#refs === 1) {
+				// Sidecar retention runs at startup, off the critical path.
+				this.#startProviderEventStore();
 				await this.#reloadNow("session-start");
+				void this.#qualifyLegacyProviderSidecars().catch(() => undefined);
 				this.#startWatcher();
 			}
 			this.#startBridges();
@@ -415,6 +467,7 @@ export class RemoteRuntime {
 			if (this.#refs > 0) return;
 			this.#stopWatcher();
 			this.#stopBridges();
+			this.#stopProviderEvents();
 			this.#releaseProxies();
 		});
 	}
@@ -428,6 +481,7 @@ export class RemoteRuntime {
 			for (const state of this.#states.values()) {
 				if (state.bridge !== undefined) this.#bridgeManager.clearPause(state.bridge.key);
 			}
+			this.#stopProviderEvents();
 			this.#releaseProxies();
 			this.#bindings.clear();
 		});
@@ -761,6 +815,7 @@ export class RemoteRuntime {
 		}
 
 		this.#reconcileBridges(previous, next);
+		this.#reconcileProviderEvents(previous, next);
 		this.#applyToBindings(added, removed, changed, newSpecs);
 		// apply() may be driven by a future connect/login module (not the file
 		// watcher); keep the watcher targets in step with the new state.
@@ -853,6 +908,9 @@ export class RemoteRuntime {
 			tlsSignature,
 			...(proxy === undefined ? {} : { proxy }),
 			...(permissionWarnings.length === 0 ? {} : { permissionWarnings }),
+			// Keep the running metadata subscriber across apply batches; the
+			// reconcile step below restarts it only when its key changes.
+			...(old?.providerEvents === undefined ? {} : { providerEvents: old.providerEvents }),
 			reselect: false,
 		};
 
@@ -905,7 +963,12 @@ export class RemoteRuntime {
 				try {
 					const key = this.#resolveModelKey(token, apiKey);
 					const result = await this.#discovery.fetch({ baseUrl, apiKey: key, cacheKey });
-					return result.models;
+					return result.models.map(model => {
+						// Remote ids are `<upstream>/<model>`: give each upstream its
+						// own seat pool/label (`host-uk/antigravity-cli`).
+						const slash = model.id.indexOf("/");
+						return slash > 0 ? { ...model, inFlightKey: `${entry.provider}/${model.id.slice(0, slash)}` } : model;
+					});
 				} catch {
 					return [];
 				}
@@ -955,6 +1018,155 @@ export class RemoteRuntime {
 		return this.#discovery
 			.fetch({ baseUrl: spec.baseUrl, apiKey: tokenValue, cacheKey: spec.cacheKey, force })
 			.catch(() => undefined);
+	}
+
+	// -----------------------------------------------------------------------
+	// Internals: provider metadata channel
+	// -----------------------------------------------------------------------
+
+	/**
+	 * One subscriber per applied remote. The channel is mTLS-only, so a remote
+	 * without a client certificate pair is skipped; the token value comes from
+	 * the resolved TokenState and is only used in the Authorization header.
+	 */
+	#providerEventPlan(state: RemoteState): { key: string; token: string } | undefined {
+		const tls = state.entry.tls;
+		if (tls?.certFile === undefined || tls.keyFile === undefined) return undefined;
+		const token = this.#providerEventToken(state.token);
+		if (token === undefined) return undefined;
+		return {
+			key: fingerprintParts({
+				remote: state.entry.baseUrl,
+				token: hashSecret(token),
+				tls: state.tlsSignature,
+			}),
+			token,
+		};
+	}
+
+	#providerEventToken(token: TokenState): string | undefined {
+		if (token.error !== undefined) return undefined;
+		if (token.source === "env" && token.envName !== undefined) {
+			const value = this.#env[token.envName]?.trim();
+			return value !== undefined && value.length > 0 ? value : undefined;
+		}
+		if (token.source === "file") {
+			const value = token.value?.trim();
+			return value !== undefined && value.length > 0 ? value : undefined;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Keep the local subscriber in step with the applied state. A stream key
+	 * covers the external base URL, the token value and the TLS file contents,
+	 * so any rotation restarts the stream; unchanged remotes reuse the running
+	 * handle (no duplicate stream per remote). Network work stays in the
+	 * background: a failure is recorded in status and never fails the remote.
+	 */
+	#reconcileProviderEvents(previous: Map<string, RemoteState>, next: Map<string, RemoteState>): void {
+		const keep = new Set<ProviderEventsState>();
+		for (const state of next.values()) {
+			const existing = state.providerEvents;
+			if (existing === undefined) continue;
+			const plan = this.#providerEventPlan(state);
+			if (plan !== undefined && plan.key === existing.key && existing.handle !== undefined) {
+				keep.add(existing);
+			} else {
+				state.providerEvents = undefined;
+			}
+		}
+		for (const state of previous.values()) {
+			const events = state.providerEvents;
+			if (events !== undefined && !keep.has(events)) this.#stopProviderEvent(events);
+		}
+		for (const state of next.values()) {
+			const plan = this.#providerEventPlan(state);
+			if (plan === undefined) continue;
+			const existing = state.providerEvents;
+			if (existing !== undefined && existing.key === plan.key && existing.handle !== undefined) continue;
+			const holder: ProviderEventsState = { key: plan.key };
+			state.providerEvents = holder;
+			try {
+				holder.handle = this.#startEventStream({
+					remote: state.entry.baseUrl,
+					token: plan.token,
+					tls: state.entry.tls,
+					onEvent: event => {
+						void this.#providerEventStore()
+							.write({ ...event, provider: remoteProviderLabel(state.entry.provider, event.provider) })
+							.catch(() => {
+								holder.error = "sidecar write failed";
+							});
+					},
+					onUsageSnapshot: event => {
+						// Keep the upstream identity visible in stats: one account
+						// card per `host-uk/<provider>`, not one merged `host-uk`.
+						void this.#providerEventStore()
+							.writeUsage({ ...event, provider: remoteProviderLabel(state.entry.provider, event.provider) })
+							.catch(() => {
+								holder.error = "usage snapshot write failed";
+							});
+					},
+					onError: error => {
+						holder.error = sanitizeRelayText(error.message, 200);
+					},
+				});
+			} catch (error) {
+				holder.error = sanitizeRelayText(errorMessage(error), 200);
+			}
+		}
+	}
+
+	#stopProviderEvent(events: ProviderEventsState): void {
+		try {
+			events.handle?.stop();
+		} catch {
+			// Already stopped.
+		}
+	}
+
+	#stopProviderEvents(): void {
+		for (const state of this.#states.values()) {
+			const events = state.providerEvents;
+			if (events === undefined) continue;
+			this.#stopProviderEvent(events);
+			state.providerEvents = undefined;
+		}
+	}
+
+	#providerEventStore(): ProviderEventStore {
+		if (this.#eventStore === undefined) this.#eventStore = new ProviderEventStore({ env: this.#env });
+		return this.#eventStore;
+	}
+
+	/** Kick off directory creation and 7-day retention without blocking startup. */
+	/**
+	 * One-time repair of request sidecars written before provider labels became
+	 * `<remote>/<upstream>`. Only a single remote is unambiguous; with several
+	 * configured remotes the bare upstream id cannot be attributed safely.
+	 */
+	async #qualifyLegacyProviderSidecars(): Promise<void> {
+		// Explicit homes are tests/embedders: their fake remotes must never
+		// rewrite the real agent sidecar directory.
+		if (this.#home !== undefined) return;
+		const providers = new Set([...this.#states.values()].map(state => state.entry.provider));
+		if (providers.size !== 1) return;
+		const [remoteProvider] = providers;
+		if (remoteProvider === undefined) return;
+		await this.#providerEventStore().qualifyBareProviders(remoteProvider);
+	}
+
+	#startProviderEventStore(): void {
+		try {
+			void this.#providerEventStore()
+				.start()
+				.catch(() => {
+					// Advisory only: an unusable sidecar never affects remotes.
+				});
+		} catch {
+			// Path resolution failure is surfaced if an event is actually written.
+		}
 	}
 
 	// -----------------------------------------------------------------------
@@ -1289,6 +1501,14 @@ export class RemoteRuntime {
 		if (state.staleError !== undefined) view.staleError = sanitizeRelayText(state.staleError, 500);
 		if (state.permissionWarnings !== undefined && state.permissionWarnings.length > 0) {
 			view.permissionWarnings = state.permissionWarnings;
+		}
+		if (state.providerEvents !== undefined) {
+			view.providerEvents = {
+				active: state.providerEvents.handle !== undefined,
+				...(state.providerEvents.error === undefined
+					? {}
+					: { error: sanitizeRelayText(state.providerEvents.error, 200) }),
+			};
 		}
 		return view;
 	}

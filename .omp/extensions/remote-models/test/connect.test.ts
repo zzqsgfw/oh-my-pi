@@ -1057,8 +1057,13 @@ describe("connectRemote install", () => {
 		expect(config).toContain("enabled: true");
 		const authEnv = stdinOf(harness.calls, "OMP_AUTH_BROKER_URL=");
 		expect(authEnv).toContain("http://127.0.0.1:8788");
+		expect(authEnv).toContain("OMP_PROVIDER_EVENTS_URL=http://127.0.0.1:8790/internal/provider-events");
+		const eventsToken = /^OMP_PROVIDER_EVENTS_TOKEN=(.+)$/m.exec(authEnv ?? "")?.[1];
+		expect(eventsToken).toBeTruthy();
 		const edgeEnv = stdinOf(harness.calls, "OMP_REMOTE_CLIENT_TOKEN_RELAY=");
 		expect(edgeEnv).toContain("OMP_GATEWAY_TOKEN=");
+		expect(edgeEnv).toContain("OMP_PROVIDER_EVENTS_PORT=8790");
+		expect(edgeEnv).toContain(`OMP_PROVIDER_EVENTS_TOKEN=${eventsToken ?? ""}`);
 		expect(edgeEnv).toContain("OMP_REMOTE_TOOLS_BRIDGE_TOKEN=");
 		expect(stdinOf(harness.calls, "OMP_REMOTE_TOOLS_BRIDGE_TOKEN=")).toBeDefined();
 
@@ -1190,8 +1195,16 @@ describe("connectRemote install", () => {
 				configExists: true,
 				configText: "# managed by /remote-models connect\nserver:\n  listen: 0.0.0.0:443\n",
 				envs: {
-					auth: { OMP_AUTH_BROKER_URL: "http://127.0.0.1:8788", OMP_AUTH_BROKER_TOKEN: "broker-kept-0123456789" },
-					edge: { OMP_GATEWAY_TOKEN: "gateway-kept-0123456789", OMP_REMOTE_TOOLS_BRIDGE_TOKEN: "tools-kept-0123456789" },
+					auth: {
+						OMP_AUTH_BROKER_URL: "http://127.0.0.1:8788",
+						OMP_AUTH_BROKER_TOKEN: "broker-kept-0123456789",
+						OMP_PROVIDER_EVENTS_TOKEN: "events-kept-0123456789",
+					},
+					edge: {
+						OMP_GATEWAY_TOKEN: "gateway-kept-0123456789",
+						OMP_PROVIDER_EVENTS_TOKEN: "events-kept-0123456789",
+						OMP_REMOTE_TOOLS_BRIDGE_TOKEN: "tools-kept-0123456789",
+					},
 					tools: { OMP_REMOTE_TOOLS_BRIDGE_TOKEN: "tools-kept-0123456789" },
 				},
 			},
@@ -1211,8 +1224,10 @@ describe("connectRemote install", () => {
 		expect(readFileSync(join(fixture.home, "relay", "tools.token"), "utf8").trim()).toBe(toolsTokenBefore);
 		const authEnv = stdinOf(second.calls, "OMP_AUTH_BROKER_URL=");
 		expect(authEnv).toContain("OMP_AUTH_BROKER_TOKEN=broker-kept-0123456789");
+		expect(authEnv).toContain("OMP_PROVIDER_EVENTS_TOKEN=events-kept-0123456789");
 		const edgeEnv = stdinOf(second.calls, "OMP_GATEWAY_TOKEN=");
 		expect(edgeEnv).toContain("gateway-kept-0123456789");
+		expect(edgeEnv).toContain("OMP_PROVIDER_EVENTS_TOKEN=events-kept-0123456789");
 		expect(edgeEnv).not.toContain("broker-kept-0123456789");
 		expect(edgeEnv).toContain(toolsTokenBefore);
 		const brokerTokenWrite = stdinOf(second.calls, "broker-kept-0123456789");

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
 import {
@@ -7,9 +8,11 @@ import {
 	getTraceEntry,
 	listSessionSummaries,
 	TracePathError,
+	traceEtagForFingerprint,
+	traceFingerprintForEtag,
 } from "@oh-my-pi/omp-stats/trace";
 import type { SessionEntry, SessionHeader } from "@oh-my-pi/omp-stats/types";
-import { getSessionsDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getSessionsDir } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
 installStatsTestIsolation("pi-stats-trace-");
@@ -200,6 +203,28 @@ async function writeSession(name: string, entries: unknown[]): Promise<string> {
 	const file = path.join(getSessionsDir(), PROJECT, name);
 	await Bun.write(file, jsonl(entries));
 	return file;
+}
+
+const providerEventsDir = () => path.join(getAgentDir(), "provider-events");
+
+/** Write one relay metadata sidecar; `body` may be raw text to model corrupt files. */
+async function writeSidecar(id: string, body: unknown): Promise<string> {
+	const dir = providerEventsDir();
+	const file = path.join(dir, `${id}.json`);
+	await fs.mkdir(dir, { recursive: true });
+	await Bun.write(file, typeof body === "string" ? body : JSON.stringify(body));
+	return file;
+}
+
+/** One assistant request carrying `clientRequestId`, plus its user turn. */
+function providerSession(id: string): unknown[] {
+	return [
+		header("provider"),
+		user("u1", null, T + 1000, "hi"),
+		assistant("a1", "u1", [T + 2000, T + 6000], "m-provider", [100, 0.01], [{ type: "text", text: "done" }], {
+			clientRequestId: id,
+		}),
+	];
 }
 
 async function writeFixture(): Promise<string> {
@@ -397,6 +422,209 @@ describe("buildSessionTrace", () => {
 		await expect(buildSessionTrace(path.join(getSessionsDir(), "..", "escape.jsonl"))).rejects.toThrow(
 			TracePathError,
 		);
+	});
+});
+
+describe("provider metadata sidecars", () => {
+	const modelSpan = (trace: Awaited<ReturnType<typeof buildSessionTrace>>) =>
+		trace.tracks[0].spans.find(span => span.kind === "model");
+
+	it("leaves model spans unchanged when no sidecar exists", async () => {
+		const file = await writeSession("1700000000004_nosidecar.jsonl", providerSession("req-nosidecar"));
+		const span = modelSpan(await buildSessionTrace(file));
+		expect(span?.clientRequestId).toBe("req-nosidecar");
+		expect(span).not.toHaveProperty("relayRequestId");
+		expect(span).not.toHaveProperty("providerRequestId");
+		expect(span).not.toHaveProperty("account");
+		expect(span).not.toHaveProperty("server");
+		expect(span).not.toHaveProperty("serverUsage");
+
+		// A transcript without the field gains no new span keys at all.
+		const bare = (
+			await buildSessionTrace(
+				await writeSession("1700000000005_bare.jsonl", [
+					header("bare"),
+					user("u1", null, T + 1000, "hi"),
+					assistant("a1", "u1", [T + 2000, T + 6000], "m-bare", [10, 0.001], [{ type: "text", text: "ok" }]),
+				]),
+			)
+		).tracks[0].spans.find(span => span.kind === "model");
+		expect(bare).toBeDefined();
+		expect(bare).not.toHaveProperty("clientRequestId");
+	});
+
+	it("annotates model spans from sidecar metadata without copying bodies", async () => {
+		const id = "req-annotate";
+		const file = await writeSession("1700000000006_sidecar.jsonl", providerSession(id));
+		await writeSidecar(id, {
+			v: 1,
+			event: "request.end",
+			clientRequestId: id,
+			relayRequestId: "relay-9",
+			provider: "host-uk/antigravity-cli",
+			model: "m-provider",
+			account: { email: "dev@example.com", accountId: "acct-1", orgId: "org-1", credentialId: 42 },
+			ttftMs: 700,
+			durationMs: 2900,
+			status: 200,
+			stopReason: "stop",
+			providerRequestId: "prov-7",
+			usage: { input: 10, output: 20, cacheRead: 3, cacheWrite: 4, totalTokens: 37, costUsd: 0.02 },
+			requestBytes: 123,
+			responseBytes: 456,
+		});
+
+		const span = modelSpan(await buildSessionTrace(file));
+		expect(span).toMatchObject({
+			clientRequestId: id,
+			provider: "host-uk/antigravity-cli",
+			relayRequestId: "relay-9",
+			providerRequestId: "prov-7",
+			account: { email: "dev@example.com", accountId: "acct-1", orgId: "org-1", credentialId: 42 },
+			server: { ttft: 700, duration: 2900, status: 200, stopReason: "stop" },
+			serverUsage: { input: 10, output: 20, cacheRead: 3, cacheWrite: 4, totalTokens: 37, cost: 0.02 },
+		});
+		// Only metadata is merged; event fields the span already has are untouched.
+		expect(span?.tokens).toBe(100);
+		expect(span?.cost).toBe(0.01);
+	});
+
+	it("resolves percent-encoded ids like the local sidecar writer", async () => {
+		const id = "req/enc:1";
+		const file = await writeSession("1700000000011_encoded.jsonl", providerSession(id));
+		const dir = providerEventsDir();
+		await fs.mkdir(dir, { recursive: true });
+		await Bun.write(
+			path.join(dir, "req%2Fenc%3A1.json"),
+			JSON.stringify({
+				v: 1,
+				event: "request.end",
+				clientRequestId: id,
+				relayRequestId: "relay-encoded",
+			}),
+		);
+		expect(modelSpan(await buildSessionTrace(file))).toMatchObject({
+			clientRequestId: id,
+			relayRequestId: "relay-encoded",
+		});
+	});
+
+	it("survives ids that cannot name a file (lone surrogate)", async () => {
+		const id = "\ud800req";
+		const file = await writeSession("1700000000012_surrogate.jsonl", providerSession(id));
+		const trace = await buildSessionTrace(file);
+		const span = modelSpan(trace);
+		expect(span?.clientRequestId).toBe(id);
+		expect(span).not.toHaveProperty("relayRequestId");
+		expect(() => JSON.stringify(trace)).not.toThrow();
+	});
+
+	it("accepts request.start events with short ttft/duration field names", async () => {
+		const id = "req-start";
+		const file = await writeSession("1700000000007_start.jsonl", providerSession(id));
+		await writeSidecar(id, {
+			v: 1,
+			event: "request.start",
+			clientRequestId: id,
+			relayRequestId: "relay-start",
+			account: { email: "start@example.com" },
+			ttft: 250,
+			duration: 1000,
+		});
+		expect(modelSpan(await buildSessionTrace(file))).toMatchObject({
+			clientRequestId: id,
+			relayRequestId: "relay-start",
+			account: { email: "start@example.com" },
+			server: { ttft: 250, duration: 1000 },
+		});
+	});
+
+	it("ignores missing, corrupt, mismatched, and forbidden sidecars", async () => {
+		const cases: Array<{ name: string; id: string; body?: unknown }> = [
+			{ name: "corrupt", id: "req-corrupt", body: "{not json" },
+			{
+				name: "mismatch",
+				id: "req-mismatch",
+				body: { v: 1, event: "request.end", clientRequestId: "other", relayRequestId: "nope" },
+			},
+			{ name: "version", id: "req-version", body: { v: 2, event: "request.end", relayRequestId: "nope" } },
+			{ name: "event", id: "req-event", body: { v: 1, event: "usage.snapshot", relayRequestId: "nope" } },
+			{ name: "array", id: "req-array", body: [] },
+			{ name: "empty", id: "req-empty", body: { v: 1, event: "request.end" } },
+		];
+		for (const testCase of cases) {
+			const file = await writeSession(`1700000000008_${testCase.name}.jsonl`, providerSession(testCase.id));
+			if (testCase.body !== undefined) await writeSidecar(testCase.id, testCase.body);
+			const span = modelSpan(await buildSessionTrace(file));
+			expect(span?.clientRequestId).toBe(testCase.id);
+			expect(span).not.toHaveProperty("relayRequestId");
+			expect(span).not.toHaveProperty("account");
+			expect(span).not.toHaveProperty("server");
+			expect(span).not.toHaveProperty("serverUsage");
+		}
+
+		// A sidecar carrying body/secret fields is ignored wholesale: none of
+		// its metadata reaches the span and the secret never enters the trace.
+		const forbiddenId = "req-forbidden";
+		const forbiddenFile = await writeSession("1700000000009_forbidden.jsonl", providerSession(forbiddenId));
+		await writeSidecar(forbiddenId, {
+			v: 1,
+			event: "request.end",
+			clientRequestId: forbiddenId,
+			relayRequestId: "should-not-appear",
+			account: { email: "leak@example.com" },
+			content: "SIDECAR_BODY_SECRET",
+			prompt: "SIDECAR_PROMPT_SECRET",
+		});
+		const forbiddenTrace = await buildSessionTrace(forbiddenFile);
+		const forbiddenSpan = modelSpan(forbiddenTrace);
+		expect(forbiddenSpan?.clientRequestId).toBe(forbiddenId);
+		expect(forbiddenSpan).not.toHaveProperty("relayRequestId");
+		expect(forbiddenSpan).not.toHaveProperty("account");
+		const serialized = JSON.stringify(forbiddenTrace);
+		expect(serialized).not.toContain("SIDECAR_BODY_SECRET");
+		expect(serialized).not.toContain("SIDECAR_PROMPT_SECRET");
+		expect(serialized).not.toContain("should-not-appear");
+	});
+
+	it("invalidates the memo and ETag when a late sidecar appears", async () => {
+		const id = "req-late";
+		const file = await writeSession("1700000000010_late.jsonl", providerSession(id));
+		const before = await buildSessionTrace(file);
+		expect(modelSpan(before)?.relayRequestId).toBeUndefined();
+
+		const beforeFingerprint = await traceFingerprintForEtag(file);
+		expect(beforeFingerprint).toBeDefined();
+		const beforeEtag = traceEtagForFingerprint(beforeFingerprint!);
+
+		await writeSidecar(id, {
+			v: 1,
+			event: "request.end",
+			clientRequestId: id,
+			relayRequestId: "relay-late",
+			account: { email: "late@example.com" },
+			ttftMs: 250,
+			status: 200,
+			usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3 },
+		});
+
+		const afterFingerprint = await traceFingerprintForEtag(file);
+		expect(afterFingerprint).toBeDefined();
+		expect(traceEtagForFingerprint(afterFingerprint!)).not.toBe(beforeEtag);
+
+		// The memo must miss even though the transcript is untouched, and the
+		// rebuilt trace carries the annotation.
+		const after = await buildSessionTrace(file);
+		expect(after.etag).not.toBe(before.etag);
+		expect(modelSpan(after)).toMatchObject({
+			relayRequestId: "relay-late",
+			account: { email: "late@example.com" },
+			server: { ttft: 250, status: 200 },
+			serverUsage: { input: 1, output: 2, totalTokens: 3 },
+		});
+
+		// Stable once the sidecar is present: the next poll reuses the memo.
+		expect((await buildSessionTrace(file)).etag).toBe(after.etag);
 	});
 });
 

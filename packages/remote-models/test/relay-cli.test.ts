@@ -2,12 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import {
-	parseRelayArgs,
-	RelayUsageError,
-	resolveRelayHome,
-	runRelayCli,
-} from "../src/relay/cli";
+import { parseRelayArgs, RelayUsageError, resolveRelayHome, runRelayCli } from "../src/relay/cli";
 
 const relayEntry = path.resolve(import.meta.dir, "../src/relay/cli.ts");
 const packageDir = path.resolve(import.meta.dir, "..");
@@ -23,8 +18,8 @@ writeFileSync(
 		"{",
 		"  printf 'ARG %s\\n' \"$@\"",
 		"  printf 'HOME %s\\n' \"$HOME\"",
-		"} > \"$RELAY_TEST_CAPTURE\"",
-		"exit \"${RELAY_TEST_EXIT_CODE:-0}\"",
+		'} > "$RELAY_TEST_CAPTURE"',
+		'exit "${RELAY_TEST_EXIT_CODE:-0}"',
 		"",
 	].join("\n"),
 	"utf8",
@@ -113,6 +108,25 @@ describe("parseRelayArgs", () => {
 		});
 	});
 
+	test("forwards login --control in either position", () => {
+		expect(parseRelayArgs(["login", "--control", "anthropic"])).toEqual({
+			kind: "exec-auth",
+			argv: ["login", "--control", "anthropic"],
+		});
+		expect(parseRelayArgs(["login", "anthropic", "--control"])).toEqual({
+			kind: "exec-auth",
+			argv: ["login", "anthropic", "--control"],
+		});
+		expect(parseRelayArgs(["auth", "login", "--control", "anthropic"])).toEqual({
+			kind: "exec-auth",
+			argv: ["login", "--control", "anthropic"],
+		});
+		expect(parseRelayArgs(["auth", "login", "anthropic", "--control"])).toEqual({
+			kind: "exec-auth",
+			argv: ["login", "anthropic", "--control"],
+		});
+	});
+
 	test("allows only broker/gateway/login under auth and strips the auth prefix", () => {
 		expect(parseRelayArgs(["auth", "broker", "--bind=127.0.0.1:8788"])).toEqual({
 			kind: "exec-auth",
@@ -144,9 +158,9 @@ describe("resolveRelayHome", () => {
 	const manifest = writeManifest("manifest.json", JSON.stringify({ service: { home: "/var/lib/omp-relay" } }));
 
 	test("prefers OMP_RELAY_HOME", () => {
-		expect(
-			resolveRelayHome({ OMP_RELAY_HOME: " /srv/relay-home ", HOME: "/home/user" }, manifest),
-		).toBe("/srv/relay-home");
+		expect(resolveRelayHome({ OMP_RELAY_HOME: " /srv/relay-home ", HOME: "/home/user" }, manifest)).toBe(
+			"/srv/relay-home",
+		);
 	});
 
 	test("uses service.home from the install manifest", () => {

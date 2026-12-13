@@ -7,7 +7,7 @@
  *
  *   omp-auth broker  [--bind=host:port] [--trust-proxy-headers]
  *   omp-auth gateway [--bind=host:port] [--trust-proxy-headers] [--no-auth]
- *   omp-auth login   <provider>
+ *   omp-auth login   <provider> [--control]
  *
  * The imports are relative source imports so the bundle is built from the
  * business source in this workspace without adding a package.json dependency
@@ -15,18 +15,22 @@
  */
 
 import * as readline from "node:readline";
-import { AuthStorage, getOAuthProviders } from "@oh-my-pi/pi-ai";
+import { AuthStorage, getOAuthProviders, type SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { runAuthBrokerCommand } from "../../../coding-agent/src/cli/auth-broker-cli";
 import { runAuthGatewayCommand } from "../../../coding-agent/src/cli/auth-gateway-cli";
-import { runTerminalOAuthLogin } from "../../../coding-agent/src/cli/oauth-terminal";
+import {
+	ControlPresentation,
+	runOAuthLoginWithPresentation,
+	runTerminalOAuthLogin,
+} from "../../../coding-agent/src/cli/oauth-terminal";
 
 export const AUTH_LITE_USAGE = `omp-auth — minimal auth-only build (auth broker, auth gateway, provider login)
 
 Usage:
   omp-auth broker  [--bind=host:port] [--trust-proxy-headers]
   omp-auth gateway [--bind=host:port] [--trust-proxy-headers] [--no-auth]
-  omp-auth login   <provider>
+  omp-auth login   <provider> [--control]
   omp-auth help
 
 Commands:
@@ -38,6 +42,7 @@ Options:
   -b, --bind=host:port    Listen address for broker / gateway.
   --trust-proxy-headers   Trust forwarded peer-IP headers from a reverse proxy.
   --no-auth               Gateway only: disable inbound bearer-token auth.
+  --control               Login only: JSON events on stdout, JSON answers on stdin.
   -h, --help              Show this help.`;
 
 /** Raised for unknown subcommands, unknown flags, and missing arguments. */
@@ -60,12 +65,19 @@ export interface AuthLiteGatewayFlags extends AuthLiteBrokerFlags {
 	noAuth?: boolean;
 }
 
+/** Flags for `omp-auth login`; `--control` may sit before or after the provider. */
+export interface AuthLiteLoginFlags {
+	provider: string;
+	/** Drive the login with JSON frames on stdout / JSON answers on stdin. */
+	control?: boolean;
+}
+
 /** Pure parse result — one variant per `omp-auth` subcommand. */
 export type AuthLiteCommand =
 	| { kind: "help" }
 	| { kind: "broker"; flags: AuthLiteBrokerFlags }
 	| { kind: "gateway"; flags: AuthLiteGatewayFlags }
-	| { kind: "login"; flags: { provider: string } };
+	| { kind: "login"; flags: AuthLiteLoginFlags };
 
 const HELP_FLAGS: ReadonlySet<string> = new Set(["-h", "--help"]);
 
@@ -112,9 +124,14 @@ function parseServeFlags(tokens: readonly string[], allowNoAuth: boolean): AuthL
 	return flags;
 }
 
-function parseLogin(tokens: readonly string[]): { provider: string } {
+function parseLogin(tokens: readonly string[]): AuthLiteLoginFlags {
 	let provider: string | undefined;
+	let control = false;
 	for (const token of tokens) {
+		if (token === "--control") {
+			control = true;
+			continue;
+		}
 		if (token.startsWith("-")) usage(`unknown option '${token}' for login`);
 		if (provider !== undefined) {
 			usage(`unexpected argument '${token}' (login takes exactly one provider)`);
@@ -122,7 +139,7 @@ function parseLogin(tokens: readonly string[]): { provider: string } {
 		provider = token;
 	}
 	if (provider === undefined) usage("login requires a provider id (e.g. omp-auth login anthropic)");
-	return { provider };
+	return control ? { provider, control: true } : { provider };
 }
 
 /**
@@ -152,30 +169,82 @@ export function parseAuthLiteArgs(argv: readonly string[]): AuthLiteCommand {
 	}
 }
 
+/** Options for {@link runAuthLiteLogin}; storage/streams are injection seams for tests. */
+export interface AuthLiteLoginOptions {
+	/** Use the JSON control protocol instead of the terminal (no readline/TTY). */
+	control?: boolean;
+	/** Pre-opened credential store; the CLI closes only a store it opened itself. */
+	storage?: AuthStorage;
+	/** Login input stream. Defaults to stdin in both modes. */
+	input?: NodeJS.ReadableStream;
+	/** Login output stream. Defaults to stdout in both modes. */
+	output?: NodeJS.WritableStream;
+}
+
 /**
- * Login reuses coding-agent's terminal OAuth flow but always asks it to open
- * the URL: the relay may expose a VNC desktop (see server/browser.ts). The
- * broker's own `auth-broker login` intentionally leaves browser opening off;
- * omp-auth knows it is the relay-side login.
+ * Log in `provider` against the local credential store, reusing coding-agent's
+ * OAuth flow. The URL is always opened: the relay may expose a VNC desktop
+ * (see server/browser.ts). The broker's own `auth-broker login` intentionally
+ * leaves browser opening off; omp-auth knows it is the relay-side login.
+ *
+ * Non-control mode keeps the historical terminal behavior. Control mode
+ * installs {@link ControlPresentation}: every interaction is a JSON line on
+ * `output`, success ends with a `result` frame, and any failure ends with an
+ * `error` frame plus a non-zero exit code.
  */
-async function runLogin(provider: string): Promise<void> {
-	const providers = getOAuthProviders();
-	const info = providers.find(candidate => candidate.id === provider);
-	if (info === undefined) {
-		const known = providers.map(candidate => candidate.id).sort().join(", ");
-		console.error(`Unknown OAuth provider '${provider}'. Known: ${known}`);
-		process.exitCode = 1;
-		return;
-	}
-	const store = await openLocalAuthCredentialStore();
-	const storage = new AuthStorage(store);
-	await storage.credentials.reload();
-	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+export async function runAuthLiteLogin(provider: string, options: AuthLiteLoginOptions = {}): Promise<void> {
+	const presentation = options.control
+		? new ControlPresentation({ input: options.input, output: options.output })
+		: undefined;
+	let openedStore: SqliteAuthCredentialStore | undefined;
+	let storage = options.storage;
 	try {
-		await runTerminalOAuthLogin(rl, storage, info.id, { openBrowser: true });
+		const providers = getOAuthProviders();
+		const info = providers.find(candidate => candidate.id === provider);
+		if (info === undefined) {
+			const known = providers
+				.map(candidate => candidate.id)
+				.sort()
+				.join(", ");
+			const message = `Unknown OAuth provider '${provider}'. Known: ${known}`;
+			// Control clients get the failure as JSON; humans keep the plain line.
+			if (presentation) throw new Error(message);
+			console.error(message);
+			process.exitCode = 1;
+			return;
+		}
+		if (!storage) {
+			openedStore = await openLocalAuthCredentialStore();
+			storage = new AuthStorage(openedStore);
+			await storage.credentials.reload();
+		}
+		if (presentation) {
+			const identity = await runOAuthLoginWithPresentation(storage, info.id, presentation, {
+				openBrowser: true,
+				signal: presentation.signal,
+			});
+			presentation.result(identity);
+			return;
+		}
+		const rl = readline.createInterface({
+			input: options.input ?? process.stdin,
+			output: options.output ?? process.stdout,
+		});
+		try {
+			await runTerminalOAuthLogin(rl, storage, info.id, { openBrowser: true });
+		} finally {
+			rl.close();
+		}
+	} catch (error) {
+		if (presentation) {
+			presentation.error(error);
+			process.exitCode = 1;
+			return;
+		}
+		throw error;
 	} finally {
-		rl.close();
-		store.close();
+		presentation?.dispose();
+		openedStore?.close();
 	}
 }
 
@@ -216,7 +285,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 			});
 			return;
 		case "login":
-			await runLogin(command.flags.provider);
+			await runAuthLiteLogin(command.flags.provider, { control: command.flags.control });
 			return;
 	}
 }

@@ -161,7 +161,7 @@ export function createSettingsAwareStreamFn(
 		// after a concurrent response may have warmed the session, so it is
 		// fitted as replaying.
 		const nativeHistoryReplay =
-			providerHasInFlightLimit(model.provider, maxInFlightRequests) ||
+			providerHasInFlightLimit(model.provider, maxInFlightRequests, model.inFlightKey ?? model.provider) ||
 			openAIResponsesReplaysNativeHistory(model, streamOptions?.providerSessionState);
 		const tokenizerKey = `${model.provider}\0${model.api}\0${model.id}\0${nativeHistoryReplay}`;
 		let tokenizer = tokenizers.get(tokenizerKey);

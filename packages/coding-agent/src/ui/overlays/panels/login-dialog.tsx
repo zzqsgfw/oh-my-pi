@@ -22,6 +22,7 @@ import "../../styles/panels/login-dialog";
 import { editLine } from "../settings/line-edit";
 import { ActionButton, applyEdit, applyMaskedEdit } from "./common";
 import { matchesSelectCancel } from "../../../config/keybindings/matchers";
+import { copyToClipboard, isClipboardTerminalLocal } from "../../../utils/clipboard";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { actionKbd, actionKeyId, formatKeyHint, kbdOf } from "../../keys/hints";
@@ -115,9 +116,17 @@ export class LoginDialogState {
 		providerId: string,
 		readonly onComplete: (success: boolean, message?: string) => void,
 		readonly openUrl: (url: string) => void,
+		/** Name for a provider the OAuth catalog does not know (a remote provider); the id when omitted. */
+		displayName?: string,
+		/**
+		 * Whether sign-in URLs may be opened on this machine (default true). Remote logins pass
+		 * false: the browser must run where the flow's callback lands, so the sheet keeps the URL
+		 * for copying but offers no local open affordance.
+		 */
+		readonly allowOpen = true,
 	) {
 		const provider = getOAuthProviders().find(p => p.id === providerId);
-		const name = provider?.name || providerId;
+		const name = provider?.name || displayName || providerId;
 		this.#namedMethod = provider?.loginGroup !== undefined;
 		this.terminalTitle = this.#namedMethod ? name : `Login to ${name}`;
 		this.sheetTitle = this.#namedMethod ? name : `Sign in to ${name}`;
@@ -143,41 +152,51 @@ export class LoginDialogState {
 	}
 
 	showAuth(url: string, instructions?: string, launchUrl?: string): void {
-		const pieces: LoginPiece[] = [
-			{ kind: "spacer" },
-			{ kind: "url", url },
-			{
+		const pieces: LoginPiece[] = [{ kind: "spacer" }, { kind: "url", url }];
+		if (this.allowOpen) {
+			pieces.push({
 				kind: "text",
 				text: `${formatKeyHint(keyHintPlatform() === "darwin" ? "super" : "ctrl")}+click to open sign-in page`,
 				style: "dim",
 				href: url,
-			},
-		];
-		if (launchUrl && launchUrl !== url) {
-			pieces.push({
-				kind: "text",
-				text: this.#namedMethod
-					? `Sign-in link on this machine: ${launchUrl}`
-					: `Local shortcut (this machine only): ${launchUrl}`,
-				style: "dim",
-				...(this.#namedMethod ? { href: launchUrl } : {}),
 			});
+			// The launch shortcut is a loopback URL on this machine, meaningless (and
+			// unopenable) where the browser runs elsewhere.
+			if (launchUrl && launchUrl !== url) {
+				pieces.push({
+					kind: "text",
+					text: this.#namedMethod
+						? `Sign-in link on this machine: ${launchUrl}`
+						: `Local shortcut (this machine only): ${launchUrl}`,
+					style: "dim",
+					...(this.#namedMethod ? { href: launchUrl } : {}),
+				});
+			}
+		} else {
+			pieces.push({ kind: "text", text: "Copy this link into the browser on the sign-in host.", style: "dim" });
 		}
-		if (instructions) pieces.push({ kind: "spacer" }, { kind: "text", text: instructions, style: "warning" });
+		if (instructions)
+			pieces.push(
+				{ kind: "spacer" },
+				// Remote instructions are stripped of terminal escapes when local opening is off:
+				// an embedded OSC 8 hyperlink would be another way to open the URL here.
+				{ kind: "text", text: this.allowOpen ? instructions : stripEscapes(instructions), style: "warning" },
+			);
 		this.pieces.set(pieces);
 		const plain = instructions ? stripEscapes(instructions) : undefined;
 		const device = plain ? DEVICE_CODE_INSTRUCTIONS.exec(plain) : null;
 		this.auth.set({
 			url,
 			// The native sheet shows a browser-handoff label for grouped methods; the
-			// terminal transcript always prints the URL itself.
-			...(this.#namedMethod ? { label: "Open sign-in page" } : {}),
-			...(launchUrl && launchUrl !== url ? { launchUrl } : {}),
+			// terminal transcript always prints the URL itself. Without local opening no
+			// label is set, so the URL itself shows and can be copied to the sign-in host.
+			...(this.allowOpen && this.#namedMethod ? { label: "Open sign-in page" } : {}),
+			...(this.allowOpen && launchUrl && launchUrl !== url ? { launchUrl } : {}),
 			...(plain ? { instructions: plain } : {}),
 			...(device ? { device: device[2]! } : {}),
 		});
 		this.steps.set([]);
-		this.openUrl(url);
+		if (this.allowOpen) this.openUrl(url);
 	}
 
 	showManualInput(prompt: string, signal?: AbortSignal): Promise<string> {
@@ -372,6 +391,7 @@ export function LoginDialog(props: { readonly state: LoginDialogState }): JSXNod
 				title: state.terminalTitle,
 				pieces: state.pieces(),
 				caret: state.focused() && !state.terminalCursor(),
+				allowOpen: state.allowOpen,
 			})}
 			// The terminal's dialog box; Tern draws the sheet alone and gets a bare column where it is mounted.
 			role={() => (nativeRendering() ? undefined : "omp.login")}
@@ -394,6 +414,13 @@ export function LoginDialog(props: { readonly state: LoginDialogState }): JSXNod
 			onAction={act => {
 				if (act === "cancel") state.cancel();
 				else if (act === "submit" && untrack(() => state.activeField())) state.submit();
+				else if (act === "copy-url") {
+					// Local opening is off (a remote login): the Copy button carries no href,
+					// which is what would otherwise make the URL openable here.
+					const auth = untrack(state.auth);
+					if (auth)
+						void copyToClipboard(auth.url, { terminalOnly: !isClipboardTerminalLocal(), passthrough: true });
+				}
 			}}
 		>
 			<overlay key="sheet" role="omp.overlay.login" head={state.sheetTitle} anchor="center" size="md" modal>
@@ -409,7 +436,9 @@ export function LoginDialog(props: { readonly state: LoginDialogState }): JSXNod
 									? "Enter this code on the sign-in page to connect your account."
 									: auth.instructions
 										? sheetText(auth.instructions)
-										: "Continue in your browser. If it didn't open, open or copy the link below.";
+										: state.allowOpen
+											? "Continue in your browser. If it didn't open, open or copy the link below."
+											: "Copy the link below into the browser on the machine that runs this login.";
 								body.push(<text key="lead" role="omp.login.lead" wrap="word" text={lead} />);
 								if (auth.device) {
 									body.push(
@@ -435,13 +464,19 @@ export function LoginDialog(props: { readonly state: LoginDialogState }): JSXNod
 											truncate="middle"
 											lines={1}
 											title={auth.label ?? auth.url}
-											spans={[{ s: "mono", t: auth.label ?? auth.url, href: auth.url } as TspSpan]}
+											spans={[
+												{
+													s: "mono",
+													t: auth.label ?? auth.url,
+													...(state.allowOpen ? { href: auth.url } : {}),
+												} as TspSpan,
+											]}
 										/>
 										<ActionButton
-											id="copy"
+											id={state.allowOpen ? "copy" : "copy-url"}
 											nodeKey="copyLink"
 											label="Copy"
-											href={auth.url}
+											{...(state.allowOpen ? { href: auth.url } : {})}
 											title="Copy the sign-in link"
 										/>
 									</row>,
@@ -511,7 +546,7 @@ export function LoginDialog(props: { readonly state: LoginDialogState }): JSXNod
 					{() => {
 						const auth = state.auth();
 						const field = state.activeField();
-						const open = auth && (
+						const open = state.allowOpen && auth && (
 							<ActionButton
 								id="open"
 								nodeKey="openLink"

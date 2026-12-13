@@ -63,10 +63,31 @@ export async function readGatewayJsonBody(
 	return { body };
 }
 
+/** Header carrying the client's per-model-call correlation id. */
+export const CLIENT_REQUEST_ID_HEADER = "x-omp-client-request-id";
+
+/**
+ * Charset/length accepted for a client request id: UUID-safe letters, digits,
+ * and the separators UUIDs and common trace ids use. Anything else falls back
+ * to a generated UUID, so a hostile header cannot smuggle arbitrary content
+ * into logs or the provider-metadata channel.
+ */
+const CLIENT_REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/** The validated inbound client request id, or a fresh UUID when absent/invalid. */
+export function resolveClientRequestId(headers: Headers): string {
+	const value = headers.get(CLIENT_REQUEST_ID_HEADER)?.trim();
+	return value !== undefined && CLIENT_REQUEST_ID_PATTERN.test(value) ? value : crypto.randomUUID();
+}
+
 /** Per-request state every JSON gateway route starts from. */
 export interface GatewayJsonRequest {
 	startedAt: number;
+	/** Epoch milliseconds at request start, for provider-metadata events. */
+	startedAtEpoch: number;
 	requestId: string;
+	/** Client-generated id of the model call, validated or freshly generated. */
+	clientRequestId: string;
 	/** Mirrors the client's abort; routes hand its signal upstream. */
 	controller: AbortController;
 	/** The route's 499 answer for a client that went away. */
@@ -98,13 +119,17 @@ export async function beginGatewayJsonRequest(
 	errorResponse: (status: number, type: string, message: string) => Response,
 ): Promise<GatewayJsonRequest | Response> {
 	const startedAt = performance.now();
+	const startedAtEpoch = Date.now();
 	const requestId = crypto.randomUUID();
+	const clientRequestId = resolveClientRequestId(req.headers);
 	const controller = mirrorRequestAbort(req);
 	const read = await readGatewayJsonBody(req, controller.signal, errorResponse);
 	if (read instanceof Response) return read;
 	return {
 		startedAt,
+		startedAtEpoch,
 		requestId,
+		clientRequestId,
 		controller,
 		aborted: () => errorResponse(499, "request_aborted", "client closed request"),
 		body: read.body,

@@ -182,7 +182,7 @@ v5 迁移：旧 remote 文件中的 `gemini` section 和 `gemini.token` 不再�
 }
 ```
 
-`service.user`/`service.home` 供 `omp-relay login` 决定是否需要 `sudo -u` 与 `HOME`；默认是 SSH 登录用户 + `/var/lib/omp-relay`。
+`service.user`/`service.home` 只做记录：现在服务、login、agy 统一用 SSH 登录用户（通常 root），HOME 固定 `/var/lib/omp-relay`；不再创建专用服务用户。
 
 login 解析顺序，严格三级 + 报错，不猜：
 
@@ -200,7 +200,7 @@ login 解析顺序，严格三级 + 报错，不猜：
 /remote-models connect <ssh-alias | user@host | https://host>
   [--provider <name>] [--force-provider]
   [--public-host <host-or-ip>]
-  [--service-user <user>]     # 默认 SSH 登录用户；服务以该身份运行
+  [--service-user <user>]     # 逃生口；默认就是 SSH 登录用户（root），不建专用用户
   [--bridge on|off]
   [--egress pin|monitor]     # 默认 monitor；pin 生成 enforce + failClosed
   [--keep-legacy-omp]        # 跳过 /opt 旧 OMP 删除
@@ -226,11 +226,12 @@ login 解析顺序，严格三级 + 报错，不猜：
   - 省略 provider：在 OMP TUI 用原生 selector 列出 `<remote>/<Provider Name>`（如 `host-uk/OpenAI (ChatGPT Plus/Pro subscription)`、`host-uk/Anthropic (Claude Pro/Max)`；多 remote 时同时列出 volc/Qwen 等）。选中后把 provider **id**（如 `openai-codex`/`anthropic`/`google`）交给 `<install.login.command> <id>`。
   - `remote.provider` 是本地模型命名空间（如 `host-uk`），**不是** OAuth provider id；login 不再把它当 provider。单 remote 仍支持 provider-first（`/remote-models login openai-codex`）；无 UI 时必须显式给 provider。
   - 选择器由本机 OMP 的 OAuth provider registry 生成；omp-auth 同版本时一致。relay 侧“logged in”徽标尚未查询，后续可由 `omp-auth status` 提供。
-  - 本机只发起 SSH 管理命令：`<install.login.command> <provider>`，默认 `/usr/local/bin/omp-relay login <provider>`。
-  - `omp-relay` 把 argv 交给 `/usr/local/bin/omp-auth login <provider>`，并设置与 broker/gateway unit 相同的 `HOME`（默认 `/var/lib/omp-relay`）。
-  - 浏览器/VNC/device code 在 relay 完成。交互式 TUI 下 SSH child 的 stdin 用 pipe：远端 readline 的无换行 prompt（如 `Paste your Gemini API key (AIza...):`）由 extension 识别，本地用 `ctx.ui.input` 弹框，输入经 pipe 写回 relay；密钥不落本地。浏览器 OAuth 的 callback 由 relay/VNC 完成。
-  - 登录期间监听 raw terminal input：Ctrl+C / Esc abort SSH login；本地输入框取消也 abort，不会卡 10 分钟。
-  - `omp-auth login` 复用 `runTerminalOAuthLogin` 并传 `openBrowser: true`；`omp-relay login` 检测 relay 的 VNC X display/桌面用户，注入临时 `xdg-open` shim，以桌面用户打开授权 URL。无 VNC 时打印 URL，等待粘贴回调地址/代码。
+  - 本机只发起 SSH 管理命令：`<install.login.command> <provider> --control`，默认 `/usr/local/bin/omp-relay login <provider> --control`。
+  - `omp-relay` 把 argv 透传给 `/usr/local/bin/omp-auth login <provider> --control`，并设置与 broker/gateway unit 相同的 `HOME`（默认 `/var/lib/omp-relay`）。
+  - 两端用同一套登录 sheet：`omp-auth login --control` 把风险确认、授权 URL、进度、所有 prompt（含 `Type "yes"`、授权码/回调地址）作为 JSON 事件写 stdout；本地 extension 用 `ctx.ui.oauthLogin` 挂载与 `/login` 相同的 `LoginDialog`，答案按 prompt id 以 JSON 行写回 SSH stdin。不做任何 stdout 文本猜测，也不经 `remote-models-status` 代理。
+  - 浏览器/VNC 只在 relay：本机 sheet 以 `openBrowser:false` 打开，不自动打开、也不展示本机打开入口；URL 只作文本供复制。relay 侧 `omp-relay login` 检测 VNC X display/桌面用户，注入临时 `xdg-open` shim，以桌面用户打开授权 URL。OAuth callback 全在 relay 完成。
+  - login、broker、gateway 全部以同一个 SSH 用户（root）运行，共享 `HOME=/var/lib/omp-relay`；agy 安装/写入/推理都是同一身份，不需要跨用户 staging。connect 安装阶段会把 `/var/lib/omp-relay/.omp` 整棵状态树 chown 给当前 SSH 用户，顺带迁移旧的 `omp-relay` 专用用户状态。
+  - 登录期间 Ctrl+C / Esc abort SSH 子进程；sheet 的取消会终止远端 login，不会卡 10 分钟。
   - 凭证只留 relay 的 broker store；成功后刷新该 remote 模型目录。
   - 不是本地 `/login`；Gemini 使用 `login google`，API key 存入 broker。
   - 不需要、也不允许探测远端 OMP 路径；manifest 缺失就报错。`--remote-login <path>` 只作为显式逃生口。
@@ -406,7 +407,7 @@ managed by /remote-models connect
    - 默认删除 `/opt/omp-uk` 与相关 unit；`--keep-legacy-omp` 只保留 `/opt` 树和 unit 文件（服务仍保持停止/禁用），不阻止端口释放；
    - 不删除任何凭据 store（`/root/.omp` 或其他用户的 `~/.omp`）。
 6. **安装新二进制**：`omp-relay`、`omp-auth` → `/usr/local/bin/`（0755 root:root）。
-7. **创建服务状态**：`/var/lib/omp-relay`（0700，属服务用户）；四个 unit 设置 `Environment=HOME=/var/lib/omp-relay`、`StateDirectory=omp-relay`、`StateDirectoryMode=0700`，token 与 `agent.db` 落在 `/var/lib/omp-relay/.omp`。服务用户默认是 SSH 登录用户；`--service-user` 可覆盖。
+7. **创建服务状态**：`/var/lib/omp-relay`（0700，属当前 SSH 用户）；四个 unit 设置 `Environment=HOME=/var/lib/omp-relay`、`StateDirectory=omp-relay`、`StateDirectoryMode=0700`，token 与 `agent.db` 落在 `/var/lib/omp-relay/.omp`。服务用户就是 SSH 登录用户（默认 root）；升级时不继承旧 manifest 的专用用户，`--service-user` 仅作显式覆盖。安装阶段对整个 `.omp` 递归 chown，迁移旧用户的遗留文件。
 8. **生成 systemd unit**（显式 `User=`/`Group=`；非 root 服务用户绑定 443 时加 `AmbientCapabilities=CAP_NET_BIND_SERVICE` 与 `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`）：
 
 ```text
@@ -511,7 +512,7 @@ connect 不登录。
 本机 SSH → <install.login.command> <provider>
         → /usr/local/bin/omp-relay login <provider>
         → exec /usr/local/bin/omp-auth login <provider>，HOME=/var/lib/omp-relay
-        → 若 service user ≠ SSH 用户，经 sudo -n -u <service-user> 执行同一命令
+        → 与 SSH 用户同一身份执行（默认 root），不再 sudo 切用户
         → 凭据存 broker store
         → gateway 刷新 catalog
         → edge 的 /v1/pi/models 更新
@@ -572,12 +573,12 @@ connect 不登录。
 ```text
 omp-relay edge --config /etc/omp-relay/config.yaml
 omp-relay tools --config /etc/omp-relay/tools.json
-omp-relay login <provider>            # exec /usr/local/bin/omp-auth login <provider>
+omp-relay login <provider> [--control]  # exec /usr/local/bin/omp-auth login <provider> [--control]
 omp-relay auth broker|gateway|login [args...]   # 只透传这三个子命令
 
 omp-auth broker [--bind=127.0.0.1:8788]
 omp-auth gateway [--bind=127.0.0.1:8787]
-omp-auth login <provider>
+omp-auth login <provider> [--control]
 ```
 
 argv 透传规则：
@@ -586,7 +587,18 @@ argv 透传规则：
 - 不经过 shell；直接 `execve`（不可用时 spawn + 继承 stdio），透传退出码与信号；
 - 透传前设置与 broker/gateway unit 相同的 `HOME`（默认 `/var/lib/omp-relay`），保证 login 写入的凭据 store 就是 broker 读取的 store；
 - 只透传 `broker`/`gateway`/`login`；其他 omp-auth 子命令（import/migrate/status 等）拒绝执行；`edge`/`tools` 由 `omp-relay` 自己实现。
-- 若服务用户与 SSH 用户不同，先从 install manifest 读取 `service.user`/`service.home`，再 `sudo -n -u <user> env HOME=<home>` 执行 omp-auth。
+- `login --control`：JSON-lines 控制通道。`--control` 可在 provider 前或后；不带它时保持原终端登录。
+- 服务用户固定为 SSH 登录用户（默认 root）；不读取旧 manifest 的专用用户，不再 `sudo -u`。`HOME` 仍从 manifest 取，默认 `/var/lib/omp-relay`。
+
+### 6.2.1 登录控制协议（`--control`）
+
+- 传输：现有 SSH stdin/stdout；stdout 每行一个 JSON 对象，绝不混入人类文本；stderr 仅诊断。
+- 版本：`v: 1`。
+- 事件（relay → local）：`progress {message}`、`auth {url, launchUrl?, instructions?}`、`prompt {id, message, placeholder?, secret?, risk?, manualCode?}`、`result {identity}`、`error {message}`。
+- 答案（local → relay）：`answer {id, value}`；未知/重复 id 忽略并只写 stderr 诊断。
+- `risk: true` 对应 provider 的登录风险门，只有 `value` 为 `"yes"` 才继续；`secret` 由本地输入框掩码。
+- stdin 关闭 = 取消：挂起 prompt 立即 reject，provider 流程收到 abort。
+- 旧端不识别 `--control` 时会在 stdout 输出人类文本并以非零退出；本地报错提示 relay 需要升级，不做文本猜测。
 
 ### 6.3 omp-auth 的构建：构建期 cherry-pick
 
@@ -665,7 +677,7 @@ action 级拆分/DI 化（`runBrokerServe` 等）已推迟：它需要修改 cod
 - 不记录 body/header/证书/token；不建 session DB；不装 agy。
 - egress：connect 生成的 config 默认 `monitor`；`--egress pin` 才生成 `enforce + failClosed`，复用 gate/shared 的 `ip-watch`/probe 逻辑，`allowed` 从预检的出口 IP/AS 生成。手写 config 未显式声明 egress 时，schema 的安全默认是 `enforce + failClosed`。探测失败时以 `monitor` 安装并明确报告未 pin，不假装 enforce。
 - 入站防火墙、云安全组、DNS 不由 gate/shared 管理；connect 只探测，不修改。
-- `omp-relay` 的 443 进程只包含 edge/tools 逻辑与 argv 胶水，不包含 provider 凭据逻辑。服务用户是 root 时无需 capability；非 root 时 edge unit 使用 `User=` + `AmbientCapabilities=CAP_NET_BIND_SERVICE` + `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`。
+- `omp-relay` 的 443 进程只包含 edge/tools 逻辑与 argv 胶水，不包含 provider 凭据逻辑。默认 root 服务无需 capability；只有显式 `--service-user` 非 root 时 edge unit 才加 `AmbientCapabilities=CAP_NET_BIND_SERVICE`。
 
 ### 7.1 模型请求的运行时状态流（实测）
 
@@ -699,6 +711,112 @@ action 级拆分/DI 化（`runBrokerServe` 等）已推迟：它需要修改 cod
 - 本机 TLS proxy 的 upstream fetch 必须 `proxy: ""`；否则 OMP 的 `PI_PROXY`/gate 会劫走 relay 的 mTLS 流量，表现为 `upstream request failed`。
 - 模型链路与 tools bridge 独立；多个本地 OMP 进程会争唯一 bridge，非持有者收到 `tools.bridge.busy 409`（见 §8.2）。
 - provider key 只在 relay broker；本机只有 edge token/mTLS；会话 context 不写 relay（见 §10）。
+
+### 7.2 Provider metadata 回传与 /trace
+
+目标：relay 把 **provider 身份、权威 usage、服务端 timing/status** 回传给本地 `/trace`；完整 prompt/response/context 仍然只存在于本机主机，relay 不落盘、不默认记录。
+
+#### 边界
+
+- **channel / 公共 API**：`packages/remote-models/src/relay`。edge 提供 `GET /v1/provider-events`（mTLS + edge model token），只发 metadata SSE。
+- **gateway**：`packages/ai/src/auth-gateway` 只增加很窄的 `ProviderMetadataSink`；不新增公共 SSE/HTTP 通道，不存 body。
+- **gateway → edge**：loopback-only `POST /internal/provider-events`（固定 127.0.0.1:8790），bearer 使用单独的 `OMP_PROVIDER_EVENTS_TOKEN`；gateway 读 `OMP_PROVIDER_EVENTS_URL`，edge 读 `OMP_PROVIDER_EVENTS_PORT`。connect 生成/保留该 token，写入 `auth.env` 与 `edge.env`。
+- **本地**：`.omp/extensions/remote-models` 订阅事件，按 `clientRequestId` 写本地 sidecar；**不写 session JSONL、不写 relay**。
+- **/trace**：`packages/stats` 读取本地 sidecar，把 provider 注解合并到 model span / drawer。
+
+#### 事件关联
+
+本地 `streamPiNative` 每次模型调用生成 `x-omp-client-request-id`，写入 `AssistantMessage.clientRequestId`。edge 透传，gateway 在 metadata 事件中原样带回。请求正文不进入事件。
+
+#### 事件 v1（只允许 metadata）
+
+```ts
+interface ProviderMetadataEventV1 {
+  v: 1;
+  event: "request.start" | "request.end";
+  eventId: string;
+  clientRequestId: string;
+  relayRequestId: string;
+  provider: string;
+  model: string;
+  clientId?: string;
+  account?: {
+    email?: string;
+    accountId?: string;
+    orgId?: string;
+    credentialId?: number;
+  };
+  startedAt?: number;
+  endedAt?: number;
+  ttftMs?: number;
+  durationMs?: number;
+  status?: number;
+  stopReason?: string;
+  errorClass?: string;
+  errorCode?: string;
+  providerRequestId?: string;
+  usage?: {
+    input: number; output: number; cacheRead: number; cacheWrite: number;
+    totalTokens: number; costUsd?: number;
+  };
+  requestBytes?: number;
+  responseBytes?: number;
+}
+```
+
+禁止字段：`prompt`、`response`、`content`、`messages`、`toolArgs`、`toolResult`、Authorization、refresh token、DPoP key。schema 校验拒绝这些字段。
+
+低频账号快照走同一通道：gateway 每 5 分钟用 `storage.usage.reports({ background: true })` 生成，本地 extension 收到后把 `provider` 覆盖为 remote id（如 `host-uk`），写入本地 `provider-events/usage/*.json`；stats 的 **Window utilization** 读取并合并这些行。snapshot 只含账号身份、窗口、usedFraction/status，不含 raw/notes/body。
+
+```ts
+interface ProviderUsageSnapshotV1 {
+  v: 1;
+  event: "usage.snapshot";
+  provider: string;
+  fetchedAt: number;
+  account: { email?: string; accountId?: string; orgId?: string };
+  limits: Array<{
+    id: string; label: string; window?: { id: string; label: string; resetsAt?: number };
+    usedFraction?: number; status?: "ok" | "warning" | "exhausted" | "unknown";
+  }>;
+}
+```
+
+#### 失败/背压
+
+- edge 事件总线只在内存；每 subscriber 有界队列，满则丢最旧并记 `provider.events.dropped`。
+- 本地断线不重放历史；metadata 是 advisory，不是业务数据。
+- v1 是单租户假设：事件不带 `clientId` 时向所有已认证订阅者广播，多设备/多 token 会共享账号与用量元数据；暂不做按客户端隔离。
+- edge 停止时先 abort SSE 连接再 `server.stop()`，避免长连接阻塞重启。
+- gateway sink 失败只丢弃事件，不影响请求。
+- 不新增 relay 持久化文件或数据库表。
+
+#### /trace 字段
+
+model span / drawer 增加：
+
+- `account.email` / `account.accountId` / `credentialId`
+- `clientRequestId` / `relayRequestId` / `providerRequestId`
+- `server.status` / `server.ttft` / `server.duration`
+- `serverUsage`
+- provider usage limits：本地 usage sidecar → stats Window utilization（账号/窗口/usedFraction）
+
+本地 session 内容仍是 `/trace` 的 prompt/response/tool 来源；sidecar 只注解。
+- provider 标签统一按远端复合 id：`host-uk/antigravity-cli`、`host-uk/google-ai-ultra`。request/usage sidecar 由本地 extension 生成该前缀；edge 在 SSE 下发时补 `clientId`。历史 bare sidecar 在新 OMP 启动时迁移。
+- 并发席位同样按复合 provider 配置：`providers.maxInFlightRequests` 的 key 是模型的 `inFlightKey`（远端模型为 `host-uk/<upstream>`），不是裸 `host-uk`；同一本机 config root 的所有 OMP 通过 daemon slot broker 共享。
+
+
+#### 实现顺序
+
+1. `AssistantMessage.clientRequestId` + pi-native header。
+2. auth-gateway `ProviderMetadataSink` + start/end emit；用 fake sink 测 event 无 body。
+3. edge `/v1/provider-events` + `/internal/provider-events` + 内存 hub。
+4. local extension SSE client + sidecar。
+5. stats trace merge + SpanDrawer；ETag 包含 sidecar 版本。
+6. connect 增加 events token/URL；重新 build `omp-relay` / `omp-auth`，部署后重启本地 OMP。
+7. gateway 定期发 `usage.snapshot`；本地写 `provider-events/usage/`；stats Window utilization 合并并按目录指纹失效 60s 缓存。
+
+部署注意：connect 每次会重新签发 server 叶证书并重写本地 `server.pin`。运行中的 OMP 仍持有旧 pin/client cert，在 connect 完成到 OMP 重启之间发起模型请求会报 `certificate does not match tls.pinFile (possible MITM)`。标准顺序是先停 OMP，或部署完成后立即 hot restart，再恢复模型流量。
 
 ## 8. Bridge
 
@@ -898,7 +1016,7 @@ OMP 内置的 `transport: pi-native` 模型发现按 gateway 返回的 `provider
 
 明确接受的风险：
 
-- 服务默认使用 SSH 登录用户（可为 root）；以 root 运行网络服务等于全机权限。`--service-user` 保留给将来收紧权限，专用 HOME 只隔离 store，不降低内核权限。
+- 明确选择单用户：服务、login、agy 全部以 SSH 登录用户（默认 root）运行，不做用户层隔离；被入侵时按全机权限对待。只保留独立 HOME `/var/lib/omp-relay` 做 store/路径分离，`--service-user` 仅作显式逃生口。
 - relay 内存可见 prompt/response 明文（TLS 终止的固有边界）。
 - bridge permissive 默认下，relay 被攻破等于本机远程 shell；v1 仅靠 mTLS/token、资源上限、审计和 pause，classifier 是后续防线。
 - mTLS 证书身份未绑定 bearer client id；吊销靠 token + 证书轮换/CRL（后续）。

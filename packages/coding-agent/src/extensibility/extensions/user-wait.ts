@@ -15,6 +15,7 @@ const DIALOGS: Record<string, true> = {
 	formDialog: true,
 	declinableFormDialog: true,
 	approve: true,
+	oauthLogin: true,
 };
 
 type Method = (...args: unknown[]) => unknown;

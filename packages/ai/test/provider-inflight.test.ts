@@ -115,6 +115,35 @@ async function expectPermitHeldUntilTail(
 }
 
 describe("provider in-flight request limits", () => {
+	test("separates upstream lanes by inFlightKey under one local provider", async () => {
+		registerMockApi();
+		const gated = gatedMock("host-uk");
+		const agyModel = gated.mock.model as unknown as Model & { id: string; inFlightKey?: string };
+		agyModel.id = "antigravity-cli/model-1";
+		agyModel.inFlightKey = "host-uk/antigravity-cli";
+		const ultraModel = createMockModel({
+			provider: "host-uk",
+			id: "google-ai-ultra/model-1",
+			handler: async () => ({ content: ["reply 2"] }),
+		}) as unknown as Model & { inFlightKey?: string };
+		ultraModel.inFlightKey = "host-uk/google-ai-ultra";
+		const limits = { "host-uk/antigravity-cli": 1, "host-uk/google-ai-ultra": 1 };
+
+		const first = streamSimple(agyModel, context(), { maxInFlightRequests: limits }).result();
+		await gated.started;
+		const second = streamSimple(ultraModel, context(), { maxInFlightRequests: limits }).result();
+		let secondDone = false;
+		void second.then(() => {
+			secondDone = true;
+		});
+		await Bun.sleep(100);
+		expect(secondDone).toBe(true);
+		gated.release();
+		const [firstMessage, secondMessage] = await Promise.all([first, second]);
+		expect(firstMessage.content).toEqual([{ type: "text", text: "reply 1" }]);
+		expect(secondMessage.content).toEqual([{ type: "text", text: "reply 2" }]);
+	});
+
 	test("serializes concurrent streamSimple calls for the same provider", async () => {
 		registerMockApi();
 		const gated = gatedMock();

@@ -64,8 +64,9 @@ import {
 	buildLoginInvocation,
 	loginRemote,
 	type LoginCallbacks,
+	type LoginIdentity,
+	type LoginPresentation,
 	type LoginRemoteOptions,
-	type LoginStdin,
 	type LoginResult,
 } from "./src/login";
 import { RemoteRuntime, type RuntimeLogger } from "./src/runtime";
@@ -97,12 +98,56 @@ const LOGIN_USAGE =
 	"  provider defaults to the remote's provider namespace; pass the relay's auth-broker provider id when they differ\n" +
 	"  --remote-login overrides the installed login command with `<path> login` (escape hatch)";
 
-/** How many relay output lines are echoed into the transcript as they arrive. */
-const LOGIN_TRANSCRIPT_LINE_LIMIT = 24;
-/** Captured relay output kept for the final summary. */
-const LOGIN_CAPTURE_CHARS = 4_000;
-
 type ReportType = "info" | "warning" | "error";
+
+/**
+ * Structural view of the shared sign-in sheet (`ctx.ui.oauthLogin`). Kept
+ * local and optional so this extension still loads on a host whose extension
+ * UI predates the sheet: login then falls back to plain input dialogs.
+ */
+interface LoginSheetController {
+	auth(info: { url: string; launchUrl?: string; instructions?: string }): void;
+	progress(message: string): void;
+	prompt(prompt: {
+		message: string;
+		placeholder?: string;
+		secret?: boolean;
+		riskAcknowledgement?: boolean;
+	}): Promise<string>;
+	manualCode?(signal?: AbortSignal): Promise<string>;
+}
+
+interface LoginSheetUi {
+	oauthLogin?(
+		provider: { id: string; name: string },
+		run: (presentation: LoginSheetController, signal: AbortSignal) => Promise<void>,
+		options?: { openBrowser?: boolean },
+	): Promise<boolean>;
+}
+
+/** `ctx.ui.oauthLogin` when this host provides the shared sign-in sheet. */
+function loginSheetFor(ctx: ExtensionCommandContext): LoginSheetUi["oauthLogin"] {
+	if (!ctx.hasUI) return undefined;
+	const ui = ctx.ui as typeof ctx.ui & LoginSheetUi;
+	return typeof ui.oauthLogin === "function" ? ui.oauthLogin.bind(ui) : undefined;
+}
+
+/** One-line account description for the final report; tokens are never here. */
+function formatLoginIdentity(identity: LoginIdentity | undefined): string | undefined {
+	if (identity === undefined) return undefined;
+	const parts = [identity.email, identity.accountId, identity.orgName, identity.orgId].filter(
+		(part): part is string => typeof part === "string" && part.length > 0,
+	);
+	return parts.length === 0 ? undefined : parts.join(" / ");
+}
+
+function loginProviderName(provider: string): string {
+	return getOAuthProviders().find(candidate => candidate.id === provider)?.name ?? provider;
+}
+
+function isLoginCancellation(error: unknown): boolean {
+	return error instanceof LoginError && error.name === "LoginCancelledError";
+}
 
 /**
  * One runtime per remote home. Sessions and subagents inherit the same
@@ -1009,19 +1054,12 @@ export default async function remoteModelsExtension(
 			entry = target.entry;
 			provider = target.provider;
 		}
-		let stdinWriter: LoginStdin | undefined;
-		const controller = new AbortController();
 		const loginOptions = {
 			remote: entry,
 			provider,
-			// A pipe lets the extension answer relay prompts locally. `inherit`
-			// would share a terminal the TUI already owns; `ignore` closes the
-			// readline and aborts browser logins with "stdin closed".
-			stdin: ctx.hasUI ? ("pipe" as const) : ("ignore" as const),
-			onStdinReady: (writer: LoginStdin) => {
-				stdinWriter = writer;
-			},
-			signal: controller.signal,
+			// Control answers are JSON lines on stdin; the TUI sheet owns the
+			// prompts, so the child never shares the terminal with OMP.
+			stdin: "pipe" as const,
 			...(parsed.remoteLoginCommand === undefined ? {} : { remoteLoginCommand: parsed.remoteLoginCommand }),
 		};
 
@@ -1033,118 +1071,114 @@ export default async function remoteModelsExtension(
 			return;
 		}
 
-		const captured: string[] = [];
-		let capturedChars = 0;
-		let reported = 0;
-		const emit = (line: string): void => {
-			const clean = sanitizeRelayText(
-				line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/\x1b\][^\x07]*\x07/g, ""),
-				400,
-			).trimEnd();
-			if (clean.length === 0) return;
-			captured.push(clean);
-			capturedChars += clean.length;
-			while (capturedChars > LOGIN_CAPTURE_CHARS && captured.length > 1) {
-				capturedChars -= captured.shift()!.length;
-			}
-			progress(ctx, "login", clean.length > 160 ? `${clean.slice(0, 157)}...` : clean);
-			// Relay-side prompts (device URL/code) also belong in the local
-			// transcript so the user can scroll back to them.
-			if (reported < LOGIN_TRANSCRIPT_LINE_LIMIT) {
-				reported++;
-				report(ctx, clean);
-			}
-		};
-		const prompted = new Set<string>();
-		/**
-		 * Relay-side readline prompts are written without a trailing newline, so
-		 * the line-splitting forwarder would swallow them. Surface API-key
-		 * prompts (for example Google/OpenRouter API keys) as a local dialog and write the
-		 * answer back to the ssh child's stdin. Browser callback prompts are
-		 * left to the relay VNC browser.
-		 */
-		const surfacePrompt = (text: string): boolean => {
-			const clean = sanitizeRelayText(
-				text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/\x1b\][^\x07]*\x07/g, ""),
-				400,
-			).trim();
-			if (clean.length === 0) return false;
-			if (!/(paste|enter).*(api[\s-]?key|\bkey\b)/i.test(clean)) return false;
-			if (prompted.has(clean)) return true;
-			prompted.add(clean);
-			emit(clean);
-			void (async () => {
-				const answer = await ctx.ui.input(clean, "Paste the value");
-				if (answer === undefined || answer.trim().length === 0) {
-					controller.abort();
-					return;
-				}
-				stdinWriter?.write(`${answer.trim()}\n`);
-			})();
-			return true;
-		};
-		const forward = (stream: "stdout" | "stderr") => {
-			let rest = "";
-			return {
-				push(chunk: string): void {
-					const lines = `${rest}${chunk}`.split(/\r?\n/);
-					rest = lines.pop() ?? "";
-					for (const line of lines) {
-						if (line.trim().length === 0) continue;
-						emit(stream === "stderr" ? `stderr: ${line}` : line);
-					}
-					if (surfacePrompt(rest)) rest = "";
-				},
-				flush(): void {
-					if (surfacePrompt(rest)) {
-						rest = "";
-						return;
-					}
-					if (rest.trim().length > 0) emit(stream === "stderr" ? `stderr: ${rest}` : rest);
-					rest = "";
-				},
-			};
-		};
-		const stdout = forward("stdout");
-		const stderr = forward("stderr");
+		const oauthLogin = loginSheetFor(ctx);
+		if (oauthLogin === undefined && !ctx.hasUI) {
+			report(
+				ctx,
+				"remote-models login needs the interactive TUI sign-in sheet; run it from the TUI (the relay's browser login cannot be driven headless)",
+				"error",
+			);
+			return;
+		}
 
 		report(ctx, `remote-models login: running ${displayCommand}`);
-		const unsubscribeInput =
-			ctx.hasUI && typeof ctx.ui.onTerminalInput === "function"
-				? ctx.ui.onTerminalInput(data => {
-						if (data.includes("\x03") || data === "\x1b") {
-							controller.abort();
-							return { consume: true };
-						}
-						return undefined;
-					})
-				: undefined;
-		let result: LoginResult;
-		try {
-			result = await login(
-				loginOptions,
-				{
-					onStdout: chunk => stdout.push(chunk),
-					onStderr: chunk => stderr.push(chunk),
-				},
-			);
-		} catch (error) {
-			clearProgress(ctx);
-			stdout.flush();
-			stderr.flush();
-			const message = errorMessage(error);
-			const cancelled = error instanceof LoginError && error.name === "LoginCancelledError";
-			pi.logger.error(`[remote-models] login failed for "${entry.id}": ${message}`);
-			const lines = [`remote-models login: ${cancelled ? "CANCELLED" : "FAILED"} (remote "${entry.id}")`, `  ${message}`];
-			if (captured.length > 0) {
-				lines.push("  relay output:");
-				for (const line of captured) lines.push(`    ${line}`);
+		let result: LoginResult | undefined;
+		let failure: unknown;
+		/** Runs inside the shared sheet (or the plain fallback) with its live presentation. */
+		const runLogin = async (presentation: LoginPresentation, signal: AbortSignal): Promise<void> => {
+			try {
+				result = await login({ ...loginOptions, signal }, { presentation });
+			} catch (error) {
+				failure = error;
+				throw error;
 			}
-			report(ctx, lines.join("\n"), cancelled ? "warning" : "error");
-			return;
-		} finally {
-			unsubscribeInput?.();
+		};
+
+		if (oauthLogin !== undefined) {
+			// The sheet renders URL/progress/prompts; the browser stays on the
+			// relay (host-uk), so never open the authorization URL locally.
+			try {
+				const finished = await oauthLogin(
+					{ id: provider, name: loginProviderName(provider) },
+					(presentation, signal) => runLogin(presentation, signal),
+					{ openBrowser: false },
+				);
+				if (!finished && failure === undefined && result === undefined) {
+					report(ctx, `remote-models login: CANCELLED (remote "${entry.id}")`, "warning");
+					return;
+				}
+			} catch (error) {
+				// A host bug; keep the failure for the report below.
+				failure ??= error;
+			}
+		} else {
+			// No shared sheet on this host: plain local dialogs, never a fake
+			// local OAuth login and never a status-bar prompt.
+			report(
+				ctx,
+				"shared login sheet unavailable in this host; using plain local dialogs (sign-in and credentials still stay on the relay)",
+				"warning",
+			);
+			const controller = new AbortController();
+			const presentation: LoginPresentation = {
+				auth: info => {
+					const lines = [`remote-models login: open this URL in the relay host's browser: ${info.url}`];
+					if (info.instructions !== undefined) {
+						lines.push(`  ${sanitizeRelayText(info.instructions, 400)}`);
+					}
+					try {
+						ctx.ui.notify(lines.join("\n"), "info");
+					} catch {
+						// A restricted UI host may reject notifications.
+					}
+				},
+				progress: message => progress(ctx, "login", sanitizeRelayText(message, 160)),
+				prompt: prompt =>
+					ctx.ui.input(
+						sanitizeRelayText(prompt.message, 400),
+						prompt.placeholder === undefined ? undefined : sanitizeRelayText(prompt.placeholder, 200),
+						prompt.secret === true ? { secret: true } : undefined,
+					),
+				manualCode: async () =>
+					ctx.ui.input("Paste the authorization code or redirect URL", "Paste the value", { secret: true }),
+			};
+			const unsubscribeInput =
+				typeof ctx.ui.onTerminalInput === "function"
+					? ctx.ui.onTerminalInput(data => {
+							if (data.includes("\x03") || data === "\x1b") {
+								controller.abort();
+								return { consume: true };
+							}
+							return undefined;
+						})
+					: undefined;
+			try {
+				await runLogin(presentation, controller.signal);
+			} catch (error) {
+				failure ??= error;
+			} finally {
+				unsubscribeInput?.();
+			}
 		}
+
+		if (failure !== undefined) {
+			clearProgress(ctx);
+			const message = errorMessage(failure);
+			const cancelled = isLoginCancellation(failure);
+			pi.logger.error(`[remote-models] login failed for "${entry.id}": ${message}`);
+			report(
+				ctx,
+				`remote-models login: ${cancelled ? "CANCELLED" : "FAILED"} (remote "${entry.id}")\n  ${message}`,
+				cancelled ? "warning" : "error",
+			);
+			return;
+		}
+		if (result === undefined) {
+			clearProgress(ctx);
+			report(ctx, `remote-models login: CANCELLED (remote "${entry.id}")`, "warning");
+			return;
+		}
+
 		// A successful relay login changes the remote's provider roster; refresh
 		// both the extension cache and OMP's registry before reporting success.
 		await runtime.refreshModels(entry.id, { force: true }).catch(error => {
@@ -1152,18 +1186,14 @@ export default async function remoteModelsExtension(
 		});
 		await refreshOmpModelCatalog(ctx, entry.provider);
 		clearProgress(ctx);
-		stdout.flush();
-		stderr.flush();
 
 		const view = runtime.statusView().remotes.find(remote => remote.id === entry.id);
 		const models = view === undefined ? 0 : view.models.cached + view.models.static;
 		const lines = [`remote-models login: OK (remote "${entry.id}", provider "${result.provider}")`];
 		lines.push(`  command: ${result.invocation.displayCommand}`);
+		const identity = formatLoginIdentity(result.identity);
+		if (identity !== undefined) lines.push(`  identity: ${identity}`);
 		lines.push(`  models: ${models} available`);
-		if (captured.length > 0) {
-			lines.push("  relay output:");
-			for (const line of captured) lines.push(`    ${line}`);
-		}
 		report(ctx, lines.join("\n"));
 	};
 

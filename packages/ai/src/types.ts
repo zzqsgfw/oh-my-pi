@@ -1702,6 +1702,13 @@ export interface AssistantMessage {
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one
 	/** Provider request id (Anthropic's `request-id` response header); provider support asks for it when a request is refused or fails. */
 	requestId?: string;
+	/**
+	 * Correlation id the local client generated for this model call
+	 * (`x-omp-client-request-id`). Distinct from {@link requestId}, which the
+	 * provider assigns. Non-secret; lets `/trace` join local spans to the
+	 * gateway's provider-metadata events.
+	 */
+	clientRequestId?: string;
 	/** Payload-free stream observations of this refused response; present only with dumpRefusals. */
 	refusalTimeline?: RefusalTimeline;
 	/**

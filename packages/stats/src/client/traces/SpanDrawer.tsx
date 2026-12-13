@@ -177,10 +177,99 @@ export function SpanDrawer({
 					</span>
 				),
 			});
-		if (msg?.provider)
-			metrics.push({ key: "provider", label: "Provider", value: <span className="mono">{msg.provider}</span> });
+		const providerLabel = span.provider ?? msg?.provider;
+		if (providerLabel)
+			metrics.push({
+				key: "provider",
+				label: "Provider",
+				value: <span className="mono">{providerLabel}</span>,
+			});
 		if (msg?.stopReason)
 			metrics.push({ key: "stop", label: "Stop reason", value: <span className="mono">{msg.stopReason}</span> });
+
+		// Provider metadata merged from the local relay sidecar. Every row is
+		// independent: a request without a sidecar shows only what exists
+		// (typically just the client request id).
+		const account = span.account;
+		const server = span.server;
+		const serverUsage = span.serverUsage;
+		if (span.clientRequestId)
+			metrics.push({
+				key: "request-id",
+				label: "Request id",
+				value: <span className="mono">{span.clientRequestId}</span>,
+			});
+		if (account?.email)
+			metrics.push({ key: "account", label: "Account", value: <span className="mono">{account.email}</span> });
+		if (account?.accountId)
+			metrics.push({
+				key: "account-id",
+				label: "Account id",
+				value: <span className="mono">{account.accountId}</span>,
+			});
+		if (account?.orgId)
+			metrics.push({ key: "org-id", label: "Org id", value: <span className="mono">{account.orgId}</span> });
+		if (account?.credentialId !== undefined)
+			metrics.push({
+				key: "credential-id",
+				label: "Credential id",
+				value: <span className="num">{account.credentialId}</span>,
+			});
+		if (span.relayRequestId)
+			metrics.push({
+				key: "gateway-request-id",
+				label: "Gateway request id",
+				value: <span className="mono">{span.relayRequestId}</span>,
+			});
+		if (span.providerRequestId)
+			metrics.push({
+				key: "provider-request-id",
+				label: "Provider request id",
+				value: <span className="mono">{span.providerRequestId}</span>,
+			});
+		if (server?.status !== undefined)
+			metrics.push({
+				key: "server-status",
+				label: "Server status",
+				value: <span className="num">{server.status}</span>,
+			});
+		if (server?.errorClass)
+			metrics.push({
+				key: "server-error",
+				label: "Server error",
+				value: <span className="mono">{server.errorClass}</span>,
+			});
+		if (server?.ttft !== undefined)
+			metrics.push({
+				key: "server-ttft",
+				label: "Server TTFT",
+				value: <span className="num">{formatDurationMs(server.ttft)}</span>,
+			});
+		if (server?.duration !== undefined)
+			metrics.push({
+				key: "server-duration",
+				label: "Server duration",
+				value: <span className="num">{formatDurationMs(server.duration)}</span>,
+			});
+		if (server?.stopReason)
+			metrics.push({
+				key: "server-stop",
+				label: "Server stop reason",
+				value: <span className="mono">{server.stopReason}</span>,
+			});
+		if (serverUsage)
+			metrics.push({
+				key: "server-usage",
+				label: "Server usage",
+				value: (
+					<span className="num">
+						in {formatInteger(serverUsage.input)} · out {formatInteger(serverUsage.output)} · cache{" "}
+						{formatInteger(serverUsage.cacheRead)}/{formatInteger(serverUsage.cacheWrite)} · total{" "}
+						{formatInteger(serverUsage.totalTokens)}
+						{serverUsage.cost !== undefined && <> · ${serverUsage.cost.toFixed(4)}</>}
+					</span>
+				),
+			});
 	}
 
 	const DetailShell = inline ? InlineSpanDetail : Drawer;

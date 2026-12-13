@@ -78,7 +78,7 @@ import type {
 	UsageProvider,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
-import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
+import type { OAuthAuthInfo, OAuthCredentials, OAuthLoginCallbacks, OAuthPrompt } from "@oh-my-pi/pi-ai/oauth/types";
 import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -410,6 +410,41 @@ export type ExtensionApprovalAnswer =
 	| "deny"
 	| { grant: ExtensionApprovalGrant["scope"]; always: boolean };
 
+/** The provider an {@link ExtensionUIContext.oauthLogin} sheet signs in to. */
+export interface ExtensionOAuthLoginProvider {
+	/** Provider id the credentials are stored under. */
+	id: string;
+	/** Name shown on the sign-in sheet; a provider the OAuth catalog doesn't know falls back to this. */
+	name: string;
+}
+
+/** What an {@link ExtensionUIContext.oauthLogin} flow drives on the sign-in sheet. */
+export interface ExtensionOAuthLoginPresentation {
+	/** Show the sign-in URL and instructions; opens the browser locally unless `openBrowser` is false. */
+	auth(info: OAuthAuthInfo): void;
+	/** Append a progress line to the sheet (the live one spins until the flow asks or finishes). */
+	progress(message: string): void;
+	/** Ask the user a question on the sheet and resolve with their answer. */
+	prompt(prompt: OAuthPrompt): Promise<string>;
+	/** Ask for a pasted code or redirect URL on the sheet. Absent on hosts that cannot ask. */
+	manualCode?(signal?: AbortSignal): Promise<string>;
+}
+
+/** The flow {@link ExtensionUIContext.oauthLogin} runs while its sign-in sheet is up. */
+export type ExtensionOAuthLoginRun = (
+	presentation: ExtensionOAuthLoginPresentation,
+	signal: AbortSignal,
+) => Promise<void>;
+
+/** Options for {@link ExtensionUIContext.oauthLogin}. */
+export interface ExtensionOAuthLoginOptions {
+	/**
+	 * Open the sign-in URL in this machine's browser (default true). Remote logins pass false: the
+	 * browser must run where the flow's callback lands, not here.
+	 */
+	openBrowser?: boolean;
+}
+
 /**
  * UI context for extensions to request interactive UI.
  * Each mode (interactive, RPC, print) provides its own implementation.
@@ -462,6 +497,19 @@ export interface ExtensionUIContext {
 		html: string,
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal>;
+
+	/**
+	 * Show the sign-in sheet of local `/login` (`LoginDialogState`) and run `run` while it is up:
+	 * an OAuth flow whose URL and prompts belong on the sheet rather than in a notification. `run`
+	 * drives the sheet through `presentation`; Esc aborts `signal`. Resolves true when `run` finished
+	 * without being cancelled, false on cancel or rejection. Absent on hosts without a TUI (RPC,
+	 * print, ACP): callers fall back to their own presentation.
+	 */
+	oauthLogin?(
+		provider: ExtensionOAuthLoginProvider,
+		run: ExtensionOAuthLoginRun,
+		options?: ExtensionOAuthLoginOptions,
+	): Promise<boolean>;
 
 	/**
 	 * Show a tool-approval prompt; anything but an explicit approval is `deny`, `session` only when
@@ -2692,6 +2740,8 @@ export interface ProviderModelConfig {
 	input: ("text" | "image" | "audio")[];
 	/** Snapcompact frame shape for this model, replacing the model line's default (see `Model.snapcompactShape`). */
 	snapcompactShape?: Model["snapcompactShape"];
+	/** Optional concurrency/metadata lane; defaults to the registration provider. */
+	inFlightKey?: Model["inFlightKey"];
 	/** Cost per million tokens. */
 	cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
 	/** Premium Copilot requests charged per user-initiated request. */

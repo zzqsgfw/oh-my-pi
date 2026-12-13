@@ -10,7 +10,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { handleApi } from "@oh-my-pi/omp-stats/server";
 import { buildSessionTrace, TRACE_ETAG_VERSION, traceFingerprintForEtag } from "@oh-my-pi/omp-stats/trace";
-import { getSessionsDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getSessionsDir } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
 installStatsTestIsolation("pi-stats-trace-etag-");
@@ -40,6 +40,86 @@ async function writeHeavyFixture(childCount: number): Promise<string> {
 }
 
 describe("trace ETag", () => {
+	it("misses the cached trace when a provider metadata sidecar appears", async () => {
+		const projectDir = path.join(getSessionsDir(), PROJECT);
+		const rootFile = path.join(projectDir, "1700000000099_provider.jsonl");
+		const iso = (ms: number) => new Date(ms).toISOString();
+		const at = T + 1000;
+		const entries = [
+			{ type: "session", version: 3, id: "provider", timestamp: iso(T), cwd: "/tmp/proj" },
+			{
+				type: "message",
+				id: "u1",
+				parentId: null,
+				timestamp: iso(at),
+				message: { role: "user", content: [{ type: "text", text: "hi" }], timestamp: at },
+			},
+			{
+				type: "message",
+				id: "a1",
+				parentId: "u1",
+				timestamp: iso(T + 3000),
+				message: {
+					role: "assistant",
+					model: "m-1",
+					provider: "p",
+					timestamp: T + 2000,
+					completedAt: T + 3000,
+					clientRequestId: "req-etag",
+					content: [{ type: "text", text: "done" }],
+					usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { total: 0.001 } },
+					stopReason: "stop",
+				},
+			},
+		];
+		await fs.mkdir(projectDir, { recursive: true });
+		await Bun.write(rootFile, entries.map(entry => JSON.stringify(entry)).join("\n"));
+
+		const url = `http://127.0.0.1/api/session/trace?file=${encodeURIComponent(rootFile)}`;
+		const first = await handleApi(new Request(url));
+		expect(first.status).toBe(200);
+		const etag = first.headers.get("ETag");
+		expect(etag).not.toBeNull();
+		const firstBody = (await first.json()) as { tracks: Array<{ spans: Array<Record<string, unknown>> }> };
+		const firstSpan = firstBody.tracks[0].spans.find(span => span.kind === "model");
+		expect(firstSpan?.clientRequestId).toBe("req-etag");
+		expect(firstSpan?.relayRequestId).toBeUndefined();
+
+		const unchanged = await handleApi(new Request(url, { headers: { "If-None-Match": etag! } }));
+		expect(unchanged.status).toBe(304);
+		await unchanged.arrayBuffer();
+
+		const sidecarDir = path.join(getAgentDir(), "provider-events");
+		await fs.mkdir(sidecarDir, { recursive: true });
+		await Bun.write(
+			path.join(sidecarDir, "req-etag.json"),
+			JSON.stringify({
+				v: 1,
+				event: "request.end",
+				clientRequestId: "req-etag",
+				relayRequestId: "relay-etag",
+				account: { email: "dev@example.com" },
+				ttftMs: 120,
+				durationMs: 900,
+				status: 200,
+				usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3 },
+			}),
+		);
+
+		const changed = await handleApi(new Request(url, { headers: { "If-None-Match": etag! } }));
+		expect(changed.status).toBe(200);
+		const changedEtag = changed.headers.get("ETag");
+		expect(changedEtag).not.toBe(etag);
+		const changedBody = (await changed.json()) as { tracks: Array<{ spans: Array<Record<string, unknown>> }> };
+		const changedSpan = changedBody.tracks[0].spans.find(span => span.kind === "model");
+		expect(changedSpan).toMatchObject({
+			relayRequestId: "relay-etag",
+			account: { email: "dev@example.com" },
+			server: { ttft: 120, duration: 900, status: 200 },
+			serverUsage: { input: 1, output: 2, totalTokens: 3 },
+		});
+	});
+
 	it("hashes an oversized child fingerprint to a fixed-size header value", async () => {
 		const rootFile = await writeHeavyFixture(400);
 		const fingerprint = await traceFingerprintForEtag(rootFile);

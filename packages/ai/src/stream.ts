@@ -192,14 +192,25 @@ function normalizeInFlightLimit(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.max(1, Math.floor(value)) : undefined;
 }
 
-/** The settings entry for `provider`, capped by its auth rule's plan ceiling when one is declared. */
+/**
+ * Lane key for a model's provider-level in-flight cap. Multiplexed hosts
+ * (remote models) give a model an `inFlightKey` such as
+ * `host-uk/antigravity-cli`, so upstream providers behind one local provider
+ * keep separate seat pools; ordinary models fall back to `provider`.
+ */
+function modelInFlightKey(model: Pick<Model<Api>, "provider" | "inFlightKey">): string {
+	const key = model.inFlightKey?.trim();
+	return key !== undefined && key.length > 0 ? key : model.provider;
+}
+
+/** The settings entry for `key`, capped by its auth rule's plan ceiling when one is declared. */
 function resolveProviderInFlightLimit(
-	provider: string,
+	key: string,
 	plan: number | undefined,
 	options?: Pick<StreamOptions, "maxInFlightRequests">,
 ): number | undefined {
 	const configured = normalizeInFlightLimit(
-		(options?.maxInFlightRequests ?? configuredProviderMaxInFlightRequests)[provider],
+		(options?.maxInFlightRequests ?? configuredProviderMaxInFlightRequests)[key],
 	);
 	if (configured === undefined) return plan;
 	return plan === undefined ? configured : Math.min(configured, plan);
@@ -209,9 +220,13 @@ function resolveProviderInFlightLimit(
  * Whether requests to `provider` wait for an in-flight slot under `limits`
  * (`providers.maxInFlightRequests`) or its auth rule's plan cap.
  */
-export function providerHasInFlightLimit(provider: string, limits: Record<string, number>): boolean {
+export function providerHasInFlightLimit(
+	provider: string,
+	limits: Record<string, number>,
+	key: string = provider,
+): boolean {
 	return (
-		resolveProviderInFlightLimit(provider, authPolicyFor(provider)?.maxInFlight, { maxInFlightRequests: limits }) !==
+		resolveProviderInFlightLimit(key, authPolicyFor(provider)?.maxInFlight, { maxInFlightRequests: limits }) !==
 		undefined
 	);
 }
@@ -394,7 +409,8 @@ function withProviderInFlightLimit<
 	// on the model flag instead would also exempt raw `stream()` calls that
 	// dispatch upstream directly.
 	const policy = planCapExempt ? undefined : authPolicyFor(model.provider);
-	const limit = resolveProviderInFlightLimit(model.provider, policy?.maxInFlight, options);
+	const key = modelInFlightKey(model);
+	const limit = resolveProviderInFlightLimit(key, policy?.maxInFlight, options);
 	if (limit === undefined) {
 		options?.beforeDispatch?.();
 		return healLeakedThinking(model, dispatch(false));
@@ -412,7 +428,7 @@ function withProviderInFlightLimit<
 			release = undefined;
 		};
 		try {
-			release = await acquireProviderSlot(model.provider, limit, options?.signal, sharedScope);
+			release = await acquireProviderSlot(key, limit, options?.signal, sharedScope);
 			if (options?.signal?.aborted) {
 				throw options.signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch");
 			}

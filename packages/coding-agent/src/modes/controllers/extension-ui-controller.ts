@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import {
 	computed,
 	createRoot,
@@ -34,6 +35,9 @@ import type {
 	ExtensionError,
 	ExtensionFormDialogResult,
 	ExtensionFormDismissal,
+	ExtensionOAuthLoginOptions,
+	ExtensionOAuthLoginProvider,
+	ExtensionOAuthLoginRun,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
 	ExtensionUISelectItem,
@@ -90,6 +94,7 @@ import { type ApprovalChoice, ApprovalDialog } from "../../ui/overlays/panels/ap
 import { AskDialog, AskDialogModel } from "../../ui/overlays/panels/ask-dialog";
 import { HookEditor, type HookEditorHandle, HookInput } from "../../ui/overlays/panels/hook-dialogs";
 import { HookSelector } from "../../ui/overlays/pickers/hook-selector";
+import { openLoginSheet } from "../../ui/overlays/panels/login-sheet";
 import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell";
 import { findNode } from "../../ui/node-tree";
 import { registerComposerShape } from "../../ui/styles/composer/shapes";
@@ -267,6 +272,7 @@ export class ExtensionUiController {
 			formDialog: (html, dialogOptions) => this.showFormDialog(html, dialogOptions),
 			declinableFormDialog: (html, dialogOptions) => this.showDeclinableFormDialog(html, dialogOptions),
 			approve: (prompt, dialogOptions) => this.showCollabAwareApproval(prompt, dialogOptions),
+			oauthLogin: (provider, run, options) => this.showOAuthLogin(provider, run, options),
 			notify: (message, type) => this.showHookNotify(message, type),
 			onTerminalInput: handler => this.addExtensionTerminalInputListener(handler),
 			rerenderMessage: timestamp => this.#rerenderAssistantMessage(timestamp),
@@ -1641,6 +1647,40 @@ export class ExtensionUiController {
 		// `notify` is shared by every extension: an info notice gets its own line so it neither
 		// overwrites nor is overwritten by another extension's notice or omp's own status.
 		else this.ctx.showStatus(message, { collapse: false });
+	}
+
+	/**
+	 * `ctx.ui.oauthLogin`: the sign-in sheet local `/login` uses, driven by an extension's OAuth
+	 * flow (a remote provider's SSH-hosted login, say). Esc aborts the flow's signal and closes
+	 * the sheet; failure ends on the normal status line, never in a notification. Resolves true
+	 * when the flow finished without being cancelled.
+	 */
+	async showOAuthLogin(
+		provider: ExtensionOAuthLoginProvider,
+		run: ExtensionOAuthLoginRun,
+		options?: ExtensionOAuthLoginOptions,
+	): Promise<boolean> {
+		const sheet = openLoginSheet(view => this.#showEditorAreaDialog(view), {
+			providerId: provider.id,
+			providerName: provider.name,
+			openBrowser: options?.openBrowser ?? true,
+			manualCode: true,
+			onCancel: message => this.ctx.showStatus(message),
+		});
+		try {
+			await run(sheet.presentation, sheet.signal);
+			return !sheet.signal.aborted;
+		} catch (error) {
+			if (sheet.signal.aborted) return false;
+			if (error instanceof LoginCancelledError) {
+				this.ctx.showStatus(error.message);
+				return false;
+			}
+			this.ctx.showError(`Login failed: ${errorMessage(error)}`);
+			return false;
+		} finally {
+			sheet.close();
+		}
 	}
 
 	/**

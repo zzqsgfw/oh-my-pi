@@ -126,6 +126,12 @@ export type RemoteUnitName = (typeof REMOTE_UNITS)[number];
 
 /** Preferred loopback ports on a first install; reused from the manifest on upgrade. */
 export const DEFAULT_PORTS = { gateway: 8787, broker: 8788, tools: 8789 } as const;
+/**
+ * Fixed loopback port for gateway → edge provider-metadata events. It is
+ * deliberately outside DEFAULT_PORTS: only the gateway and edge talk here,
+ * and the local client never dials it directly.
+ */
+export const PROVIDER_EVENTS_PORT = 8790;
 /** How far past the preferred port connect searches for a free one. */
 const PORT_SEARCH_SPAN = 1000;
 
@@ -978,7 +984,9 @@ async function probePublicIngress(input: {
 		}
 	} finally {
 		await input.conn
-			.exec(`${input.conn.sudo}kill ${quoteShellWord(pid)} >/dev/null 2>&1 || true; ${input.conn.sudo}rm -f ${quoteShellWord(logFile)}`)
+			.exec(
+				`${input.conn.sudo}kill ${quoteShellWord(pid)} >/dev/null 2>&1 || true; ${input.conn.sudo}rm -f ${quoteShellWord(logFile)}`,
+			)
 			.catch(() => undefined);
 	}
 }
@@ -1259,10 +1267,7 @@ async function resolveCertFiles(
 }
 
 /** Advisory permission/symlink warnings for caller-supplied secret files. */
-async function addPermissionWarnings(
-	context: ConnectContext,
-	files: ReadonlyArray<[string, string]>,
-): Promise<void> {
+async function addPermissionWarnings(context: ConnectContext, files: ReadonlyArray<[string, string]>): Promise<void> {
 	for (const [file, label] of files) {
 		const warning = await inspectSecretFile(file, label);
 		if (warning !== undefined) context.warnings.push(warning);
@@ -1740,14 +1745,7 @@ class SshConnection {
 			// Key auth has no explicit ControlMaster socket. Let ssh create one
 			// and reuse it for every probe/exec, so a connect does not pay a
 			// full handshake per stage.
-			args.push(
-				"-o",
-				"ControlMaster=auto",
-				"-o",
-				`ControlPath=${this.#controlPath}`,
-				"-o",
-				"ControlPersist=120",
-			);
+			args.push("-o", "ControlMaster=auto", "-o", `ControlPath=${this.#controlPath}`, "-o", "ControlPersist=120");
 		}
 		args.push(this.#target.destination, remoteScript(script));
 		return args;
@@ -1823,10 +1821,7 @@ class SshConnection {
 			const matches = [...text.matchAll(/([0-9][0-9,]*)\s+[0-9]+%/g)];
 			const latest = matches.at(-1)?.[1];
 			if (latest !== undefined) {
-				const transferred = Math.min(
-					Number.parseInt(latest.replaceAll(",", ""), 10),
-					options.totalBytes,
-				);
+				const transferred = Math.min(Number.parseInt(latest.replaceAll(",", ""), 10), options.totalBytes);
 				if (Number.isFinite(transferred)) {
 					try {
 						options.onProgress?.(transferred);
@@ -1839,15 +1834,7 @@ class SshConnection {
 		};
 		const result = await this.#context.runner.exec(
 			this.#rsyncPath,
-			[
-				"-a",
-				"-z",
-				"--info=progress2",
-				"-e",
-				sshCommand,
-				source,
-				`${this.#target.destination}:${remoteDest}`,
-			],
+			["-a", "-z", "--info=progress2", "-e", sshCommand, source, `${this.#target.destination}:${remoteDest}`],
 			{
 				timeoutMs: options.timeoutMs,
 				onOutput: (_stream, chunk) => parseProgress(chunk),
@@ -1855,10 +1842,7 @@ class SshConnection {
 		);
 		if (result.exitCode !== 0) {
 			const detail = detailOf(this.#context.redactor.redact(combinedOutput(result)));
-			throw new ConnectError(
-				`upload of ${options.label} failed${detail.length > 0 ? `: ${detail}` : ""}`,
-				"upload",
-			);
+			throw new ConnectError(`upload of ${options.label} failed${detail.length > 0 ? `: ${detail}` : ""}`, "upload");
 		}
 	}
 
@@ -2053,10 +2037,12 @@ async function remoteFileExists(conn: SshConnection, file: string): Promise<bool
 }
 
 /** Parse the v7 manifest leniently; only service.user and ports drive decisions. */
-export function parseRemoteManifest(text: string | undefined): {
-	user?: string;
-	ports?: Partial<ConnectPorts>;
-} | undefined {
+export function parseRemoteManifest(text: string | undefined):
+	| {
+			user?: string;
+			ports?: Partial<ConnectPorts>;
+	  }
+	| undefined {
 	if (text === undefined) return undefined;
 	let parsed: unknown;
 	try {
@@ -2108,10 +2094,7 @@ async function readRemoteEnvValues(conn: SshConnection, file: string): Promise<R
 }
 
 /** Read active/enabled state for each unit in one SSH round-trip. */
-async function readServiceStates(
-	conn: SshConnection,
-	units: readonly string[],
-): Promise<Map<string, ServiceState>> {
+async function readServiceStates(conn: SshConnection, units: readonly string[]): Promise<Map<string, ServiceState>> {
 	const states = new Map<string, ServiceState>();
 	for (const unit of units) states.set(unit, { active: false, enabled: false });
 	if (units.length === 0) return states;
@@ -2196,8 +2179,7 @@ export function allocatePorts(input: {
 	};
 	const roles = ["gateway", "broker", "tools"] as const;
 	const chosen = new Set<number>();
-	const usesPreferred = (role: keyof ConnectPorts): boolean =>
-		!(input.upgrade && validPort(input.existing?.[role]));
+	const usesPreferred = (role: keyof ConnectPorts): boolean => !(input.upgrade && validPort(input.existing?.[role]));
 	const reservedFor = (role: keyof ConnectPorts): Set<number> => {
 		const reserved = new Set<number>();
 		for (const other of roles) {
@@ -2396,11 +2378,7 @@ async function backupLegacy(conn: SshConnection, layout: LegacyLayout): Promise<
 async function stopLegacy(conn: SshConnection, layout: LegacyLayout): Promise<void> {
 	const units = layout.units.map(unit => unit.name);
 	if (units.length === 0) return;
-	await conn.sudoExec(
-		`systemctl disable --now ${units.join(" ")}`,
-		"cannot stop the legacy relay units",
-		"install",
-	);
+	await conn.sudoExec(`systemctl disable --now ${units.join(" ")}`, "cannot stop the legacy relay units", "install");
 	await conn.sudoExec("systemctl daemon-reload", "cannot reload systemd after stopping the legacy units", "install");
 	const busy = await conn.exec("ss -ltn 2>/dev/null | grep -Eq '[.:]443[[:space:]]' && echo busy || echo free");
 	if (busy.stdout.trim() === "busy") {
@@ -2574,10 +2552,7 @@ async function stageArtifact(input: {
 	reporter.emit("upload", "start", `${artifact.label}: upload finished in ${seconds}s`);
 	const stagedHash = await conn.remoteHash(stagedPath);
 	if (stagedHash !== localHash) {
-		throw new ConnectError(
-			`${artifact.label} checksum mismatch after transfer; refusing to install it`,
-			"upload",
-		);
+		throw new ConnectError(`${artifact.label} checksum mismatch after transfer; refusing to install it`, "upload");
 	}
 	reporter.emit("upload", "start", `${artifact.label}: verified`);
 	return false;
@@ -2630,7 +2605,9 @@ async function uploadStage(input: {
 	const failures = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
 	if (failures.length > 0) {
 		for (const secondary of failures.slice(1)) {
-			context.warnings.push(`another artifact upload also failed: ${context.redactor.redact(errorText(secondary.reason))}`);
+			context.warnings.push(
+				`another artifact upload also failed: ${context.redactor.redact(errorText(secondary.reason))}`,
+			);
 		}
 		throw failures[0]!.reason;
 	}
@@ -2771,12 +2748,7 @@ async function prepareLocalPki(context: ConnectContext, publicHost: string): Pro
 	}
 
 	const caPresent = await assertCompleteCaPair("local server CA", stateDir, pki.caPem, pki.caKey);
-	const clientCaPresent = await assertCompleteCaPair(
-		"local client CA",
-		stateDir,
-		pki.clientCaPem,
-		pki.clientCaKey,
-	);
+	const clientCaPresent = await assertCompleteCaPair("local client CA", stateDir, pki.clientCaPem, pki.clientCaKey);
 	if (!caPresent) {
 		await runOpenSSL(
 			context,
@@ -3061,10 +3033,12 @@ function renderEnvFile(values: ReadonlyArray<[string, string]>): string {
 	return `${lines.join("\n")}\n`;
 }
 
-function renderAuthEnv(ports: ConnectPorts, token: string): string {
+function renderAuthEnv(ports: ConnectPorts, token: string, providerEventsToken: string): string {
 	return renderEnvFile([
 		["OMP_AUTH_BROKER_URL", `http://127.0.0.1:${ports.broker}`],
 		["OMP_AUTH_BROKER_TOKEN", token],
+		["OMP_PROVIDER_EVENTS_URL", `http://127.0.0.1:${PROVIDER_EVENTS_PORT}/internal/provider-events`],
+		["OMP_PROVIDER_EVENTS_TOKEN", providerEventsToken],
 	]);
 }
 
@@ -3072,6 +3046,7 @@ function renderEdgeEnv(input: {
 	clientTokenEnv: string;
 	clientToken: string;
 	gatewayToken: string;
+	providerEventsToken: string;
 	toolsClientToken?: string;
 	toolsBridgeToken?: string;
 	toolsClientTokenEnv?: string;
@@ -3079,6 +3054,8 @@ function renderEdgeEnv(input: {
 	const values: Array<[string, string]> = [
 		[input.clientTokenEnv, input.clientToken],
 		["OMP_GATEWAY_TOKEN", input.gatewayToken],
+		["OMP_PROVIDER_EVENTS_TOKEN", input.providerEventsToken],
+		["OMP_PROVIDER_EVENTS_PORT", String(PROVIDER_EVENTS_PORT)],
 	];
 	if (input.toolsClientToken !== undefined) {
 		if (input.toolsClientTokenEnv === undefined || input.toolsBridgeToken === undefined) {
@@ -3333,6 +3310,7 @@ interface StageFileInput {
 	toolsClientTokenEnv?: string;
 	brokerToken: string;
 	gatewayToken: string;
+	providerEventsToken: string;
 	toolsToken?: string;
 	ports: ConnectPorts;
 	serverConfig: string;
@@ -3361,7 +3339,7 @@ async function writeInstallStageFiles(input: StageFileInput): Promise<void> {
 	await writeRemoteText(
 		conn,
 		`${stage}/auth.env`,
-		renderAuthEnv(input.ports, input.brokerToken),
+		renderAuthEnv(input.ports, input.brokerToken, input.providerEventsToken),
 		"cannot upload auth.env",
 		"install",
 	);
@@ -3372,6 +3350,7 @@ async function writeInstallStageFiles(input: StageFileInput): Promise<void> {
 			clientTokenEnv: input.clientTokenEnv,
 			clientToken: input.clientToken,
 			gatewayToken: input.gatewayToken,
+			providerEventsToken: input.providerEventsToken,
 			...(input.toolsClientToken === undefined
 				? {}
 				: {
@@ -3504,7 +3483,12 @@ async function installStageFiles(input: InstalledFileInput): Promise<void> {
 			`install -d -m 0700 -o ${q(input.serviceUser)} -g ${q(input.serviceGroup)} ${q(`${input.serviceHome}/.omp`)} && ` +
 			`install -d -m 0700 -o ${q(input.serviceUser)} -g ${q(input.serviceGroup)} ${q(
 				`${input.serviceHome}/.omp/natives/${ADDON_VERSION}`,
-			)}`,
+			)} && ` +
+			// One user per host: services, login and agy share the SSH user's
+			// identity, so unify ownership of the whole state tree on upgrades
+			// as well (e.g. migrating away from a legacy service user).
+			`chown -R ${q(input.serviceUser)}:${q(input.serviceGroup)} ${q(`${input.serviceHome}/.omp`)} && ` +
+			`chown ${q(input.serviceUser)}:${q(input.serviceGroup)} ${q(input.serviceHome)}`,
 		"cannot create the relay state directory",
 		"install",
 	);
@@ -3637,7 +3621,14 @@ async function startServices(input: {
 		if (!byName.has(target.unit)) continue;
 		await conn.sudoExec(`systemctl restart ${target.unit}`, `cannot start ${target.unit}`, "install");
 		if (target.port !== undefined) {
-			await checkLoopbackService(conn, target.port, target.label, input.warnings, target.tokenFile, target.healthPath);
+			await checkLoopbackService(
+				conn,
+				target.port,
+				target.label,
+				input.warnings,
+				target.tokenFile,
+				target.healthPath,
+			);
 		}
 	}
 	await waitForTcp(conn, 443, "omp-relay edge");
@@ -3689,6 +3680,7 @@ interface DryRunPlanInput {
 		modelTokenPresent: boolean;
 		brokerTokenPresent: boolean;
 		gatewayTokenPresent: boolean;
+		providerEventsTokenPresent: boolean;
 		toolsTokenPresent: boolean;
 	};
 }
@@ -3757,6 +3749,7 @@ async function buildInstallDryRunPlan(input: DryRunPlanInput): Promise<string[]>
 		`tokens: ${input.tokenState.modelTokenPresent ? "reuse" : "create"} the model bearer token; ` +
 			`${input.tokenState.brokerTokenPresent ? "reuse" : "create"} the broker token; ` +
 			`${input.tokenState.gatewayTokenPresent ? "reuse" : "create"} the gateway token; ` +
+			`${input.tokenState.providerEventsTokenPresent ? "reuse" : "create"} the provider events token; ` +
 			`${input.bridge ? (input.tokenState.toolsTokenPresent ? "reuse" : "create") + " the tools bridge token" : "bridge stays disabled (--bridge off)"}`,
 		`remote files: would install ${REMOTE_CONFIG_DIR}/{config.yaml${
 			input.bridge ? ",tools.json" : ""
@@ -3863,9 +3856,7 @@ function renderEgressProbeScript(rawUrl: string): string | undefined {
 	// fetch probe; an unverifiable answer degrades to monitor instead of
 	// pinning an unauthenticated IP.
 	const verify =
-		addressFamily === 0
-			? `-verify_hostname ${quoteShellWord(host)}`
-			: `-verify_ip ${quoteShellWord(host)}`;
+		addressFamily === 0 ? `-verify_hostname ${quoteShellWord(host)}` : `-verify_ip ${quoteShellWord(host)}`;
 	const sni = addressFamily === 0 ? ` -servername ${quoteShellWord(host)}` : "";
 	return (
 		`printf %s ${quoteShellWord(request)} | ` +
@@ -3996,9 +3987,7 @@ async function probePublicRejections(input: {
 		if (response.ok) {
 			input.warnings.push("relay accepted an invalid bearer token on /v1/pi/models");
 		} else if (response.status !== 401 && response.status !== 403) {
-			input.warnings.push(
-				`relay rejected an invalid bearer token with ${response.status} instead of 401/403`,
-			);
+			input.warnings.push(`relay rejected an invalid bearer token with ${response.status} instead of 401/403`);
 		}
 	} catch (error) {
 		input.warnings.push(`could not verify bearer-token rejection: ${detailOf(errorText(error))}`);
@@ -4028,7 +4017,9 @@ function artifactPathsFor(options: ConnectOptions, env: Record<string, string | 
 	const packageDir =
 		options.repoRoot === undefined ? REMOTE_MODELS_PACKAGE_DIR : path.join(repoRoot, "packages/remote-models");
 	const buildDir =
-		options.buildDir === undefined ? path.join(packageDir, "build") : resolveLocalPath(options.buildDir, "buildDir", env);
+		options.buildDir === undefined
+			? path.join(packageDir, "build")
+			: resolveLocalPath(options.buildDir, "buildDir", env);
 	return localArtifactPaths({ repoRoot, packageDir, buildDir, addonFile: ADDON_FILENAME });
 }
 
@@ -4194,7 +4185,10 @@ async function restoreServiceStates(conn: SshConnection, states: Map<string, Ser
 /** Restore the backed-up legacy tree/units and their previous active/enabled state. */
 async function restoreLegacy(conn: SshConnection, backup: LegacyBackup): Promise<boolean> {
 	const tar = `${backup.dir}/legacy-files.tar.gz`;
-	const lines = ["ok=1", `if [ -f ${quoteShellWord(tar)} ]; then ${conn.sudo}tar -C / -xzf ${quoteShellWord(tar)} || ok=0; fi`];
+	const lines = [
+		"ok=1",
+		`if [ -f ${quoteShellWord(tar)} ]; then ${conn.sudo}tar -C / -xzf ${quoteShellWord(tar)} || ok=0; fi`,
+	];
 	lines.push(`${conn.sudo}systemctl daemon-reload || true`);
 	for (const unit of backup.layout.units) {
 		if (unit.state.enabled) lines.push(`${conn.sudo}systemctl enable ${unit.name} >/dev/null 2>&1 || true`);
@@ -4242,7 +4236,12 @@ async function installRemote(input: {
 		const resolvedHost = await conn.resolveHost();
 		reporter.emit("ssh", "start", `host resolved to ${resolvedHost}; authenticating`, "resolve host");
 		await conn.ensureAuth(callbacks);
-		reporter.emit("ssh", "start", "authentication ready; inspecting the host and existing relay layout", "authenticate");
+		reporter.emit(
+			"ssh",
+			"start",
+			"authentication ready; inspecting the host and existing relay layout",
+			"authenticate",
+		);
 		throwIfAborted(options.signal);
 
 		const publicHost = normalizePublicHost(options.publicHost ?? resolvedHost);
@@ -4269,29 +4268,47 @@ async function installRemote(input: {
 		// Read-only discovery of the authoritative manifest and managed envs.
 		// These calls are independent, so overlap the SSH round-trips instead
 		// of paying the high-RTT link once per file/state.
-		const [manifestText, configText, toolsConfigText, authEnv, edgeEnv, toolsEnv, beforeStackValue, legacyValue, listeningBefore] =
-			await Promise.all([
-				readRemoteTextFile(conn, REMOTE_MANIFEST),
-				readRemoteTextFile(conn, REMOTE_CONFIG),
-				readRemoteTextFile(conn, REMOTE_TOOLS_CONFIG),
-				readRemoteEnvValues(conn, REMOTE_AUTH_ENV),
-				readRemoteEnvValues(conn, REMOTE_EDGE_ENV),
-				readRemoteEnvValues(conn, REMOTE_TOOLS_ENV),
-				readServiceStates(conn, REMOTE_UNITS),
-				detectLegacyLayout(conn),
-				readListeningPorts(conn),
-			]);
+		const [
+			manifestText,
+			configText,
+			toolsConfigText,
+			authEnv,
+			edgeEnv,
+			toolsEnv,
+			beforeStackValue,
+			legacyValue,
+			listeningBefore,
+		] = await Promise.all([
+			readRemoteTextFile(conn, REMOTE_MANIFEST),
+			readRemoteTextFile(conn, REMOTE_CONFIG),
+			readRemoteTextFile(conn, REMOTE_TOOLS_CONFIG),
+			readRemoteEnvValues(conn, REMOTE_AUTH_ENV),
+			readRemoteEnvValues(conn, REMOTE_EDGE_ENV),
+			readRemoteEnvValues(conn, REMOTE_TOOLS_ENV),
+			readServiceStates(conn, REMOTE_UNITS),
+			detectLegacyLayout(conn),
+			readListeningPorts(conn),
+		]);
 		const manifestInfo = parseRemoteManifest(manifestText);
 		const hasConfig =
 			manifestText !== undefined || configText !== undefined || (await remoteFileExists(conn, REMOTE_CONFIG));
 
-		const serviceUser = options.serviceUser ?? manifestInfo?.user ?? system.user;
+		// One user per host: the SSH login user that carries the upload runs the
+		// services too. A previous manifest's service user is not carried over;
+		// pass --service-user explicitly to keep a split.
+		const serviceUser = options.serviceUser ?? system.user;
 		const service = await resolveServiceUser(conn, system, serviceUser);
 		beforeStack = beforeStackValue;
 		legacy = legacyValue;
 		const ourEdgeActive = beforeStack.get(REMOTE_SERVICE_EDGE)?.active === true;
 		const legacyActive = legacy.units.some(unit => unit.state.active);
-		const ingressOwner = !listeningBefore.has(443) ? "free" : ourEdgeActive ? "ours" : legacyActive ? "legacy" : "other";
+		const ingressOwner = !listeningBefore.has(443)
+			? "free"
+			: ourEdgeActive
+				? "ours"
+				: legacyActive
+					? "legacy"
+					: "other";
 		if (ingressOwner === "other") {
 			throw new ConnectError(
 				"remote port 443 is already in use by another process; stop it before installing the relay",
@@ -4345,7 +4362,12 @@ async function installRemote(input: {
 					probeUrls: [discovered.probeUrl],
 				};
 				egressPlan = `enforce + failClosed (${discovered.ip})`;
-				reporter.emit("ssh", "start", `egress pin: ${discovered.ip} discovered with the ${discovered.source} probe`, "probe egress");
+				reporter.emit(
+					"ssh",
+					"start",
+					`egress pin: ${discovered.ip} discovered with the ${discovered.source} probe`,
+					"probe egress",
+				);
 			}
 		} else if (options.egress === "monitor") {
 			egressConfig = { policy: "monitor", failClosed: false };
@@ -4403,10 +4425,10 @@ async function installRemote(input: {
 							await readRemoteTextFile(conn, remoteBrokerTokenPath()),
 						) !== undefined,
 					gatewayTokenPresent:
-						firstNonEmpty(
-							edgeEnv.OMP_GATEWAY_TOKEN,
-							await readRemoteTextFile(conn, remoteGatewayTokenPath()),
-						) !== undefined,
+						firstNonEmpty(edgeEnv.OMP_GATEWAY_TOKEN, await readRemoteTextFile(conn, remoteGatewayTokenPath())) !==
+						undefined,
+					providerEventsTokenPresent:
+						firstNonEmpty(authEnv.OMP_PROVIDER_EVENTS_TOKEN, edgeEnv.OMP_PROVIDER_EVENTS_TOKEN) !== undefined,
 					toolsTokenPresent:
 						(await fileExists(localToolsTokenFile)) ||
 						firstNonEmpty(toolsEnv.OMP_REMOTE_TOOLS_BRIDGE_TOKEN, edgeEnv.OMP_REMOTE_TOOLS_BRIDGE_TOKEN) !==
@@ -4430,10 +4452,7 @@ async function installRemote(input: {
 		if (inputs.built === true) {
 			context.warnings.push(`local artifacts were rebuilt for this connect (${inputs.artifactPlan})`);
 		}
-		reporter.start(
-			"upload",
-			"uploading precompiled omp-relay, omp-auth and the native addon (no remote build)",
-		);
+		reporter.start("upload", "uploading precompiled omp-relay, omp-auth and the native addon (no remote build)");
 		const pathInfo = installPaths();
 		const staged = stagePaths(context.id);
 		stage = staged.stage;
@@ -4454,7 +4473,11 @@ async function installRemote(input: {
 		// -- certs (overlaps the upload) -------------------------------------
 		const certsPromise = (async (): Promise<InstallPki> => {
 			throwIfAborted(options.signal);
-			reporter.start("certs", "creating the CA, server/client certificates and bearer token", "prepare mTLS material");
+			reporter.start(
+				"certs",
+				"creating the CA, server/client certificates and bearer token",
+				"prepare mTLS material",
+			);
 			localMutated = true;
 			const localPki = await prepareLocalPki(context, publicHostname);
 			await issueServerCertificate({ context, conn, pki: localPki, stage, publicHost: publicHostname });
@@ -4497,7 +4520,12 @@ async function installRemote(input: {
 			reporter.emit("install", "start", "backing up the legacy relay layout", "back up legacy relay");
 			legacyBackup = await backupLegacy(conn, legacy);
 			context.warnings.push(`backed up the legacy relay layout to ${legacyBackup.dir}`);
-			reporter.emit("install", "start", `legacy backup written to ${legacyBackup.dir}; stopping the old services`, "back up legacy relay");
+			reporter.emit(
+				"install",
+				"start",
+				`legacy backup written to ${legacyBackup.dir}; stopping the old services`,
+				"back up legacy relay",
+			);
 			legacyStopAttempted = true;
 			await stopLegacy(conn, legacy);
 			const cleanup = await removeLegacy(conn, legacy, options.keepLegacyOmp === true);
@@ -4505,7 +4533,12 @@ async function installRemote(input: {
 			keptPaths = cleanup.kept;
 			legacyRemoved = true;
 			if (removedPaths.length > 0) {
-				reporter.emit("install", "start", `removed the legacy relay layout (${removedPaths.length} path(s))`, "remove legacy relay");
+				reporter.emit(
+					"install",
+					"start",
+					`removed the legacy relay layout (${removedPaths.length} path(s))`,
+					"remove legacy relay",
+				);
 			}
 			if (keptPaths.length > 0) {
 				context.warnings.push(
@@ -4525,23 +4558,20 @@ async function installRemote(input: {
 		});
 
 		const brokerToken =
-			firstNonEmpty(
-				authEnv.OMP_AUTH_BROKER_TOKEN,
-				await readRemoteTextFile(conn, remoteBrokerTokenPath()),
-			) ?? randomBytes(32).toString("base64url");
+			firstNonEmpty(authEnv.OMP_AUTH_BROKER_TOKEN, await readRemoteTextFile(conn, remoteBrokerTokenPath())) ??
+			randomBytes(32).toString("base64url");
 		const gatewayToken =
-			firstNonEmpty(
-				edgeEnv.OMP_GATEWAY_TOKEN,
-				await readRemoteTextFile(conn, remoteGatewayTokenPath()),
-			) ?? randomBytes(32).toString("base64url");
+			firstNonEmpty(edgeEnv.OMP_GATEWAY_TOKEN, await readRemoteTextFile(conn, remoteGatewayTokenPath())) ??
+			randomBytes(32).toString("base64url");
+		const providerEventsToken =
+			firstNonEmpty(authEnv.OMP_PROVIDER_EVENTS_TOKEN, edgeEnv.OMP_PROVIDER_EVENTS_TOKEN) ??
+			randomBytes(32).toString("base64url");
 		const toolsClientToken = bridge
 			? ((await readLocalToken(path.join(stateDir, "tools.token"))) ?? randomBytes(32).toString("base64url"))
 			: undefined;
 		let toolsBridgeToken = bridge
-			? (firstNonEmpty(
-					toolsEnv.OMP_REMOTE_TOOLS_BRIDGE_TOKEN,
-					edgeEnv.OMP_REMOTE_TOOLS_BRIDGE_TOKEN,
-				) ?? randomBytes(32).toString("base64url"))
+			? (firstNonEmpty(toolsEnv.OMP_REMOTE_TOOLS_BRIDGE_TOKEN, edgeEnv.OMP_REMOTE_TOOLS_BRIDGE_TOKEN) ??
+				randomBytes(32).toString("base64url"))
 			: undefined;
 		// The edge tools clients token and the edge→tools upstream token must differ.
 		if (toolsClientToken !== undefined && toolsBridgeToken === toolsClientToken) {
@@ -4549,6 +4579,7 @@ async function installRemote(input: {
 		}
 		context.redactor.add(brokerToken);
 		context.redactor.add(gatewayToken);
+		context.redactor.add(providerEventsToken);
 		if (toolsClientToken !== undefined) context.redactor.add(toolsClientToken);
 		if (toolsBridgeToken !== undefined) context.redactor.add(toolsBridgeToken);
 
@@ -4577,6 +4608,7 @@ async function installRemote(input: {
 			...(bridge ? { toolsClientTokenEnv, toolsClientToken, toolsBridgeToken } : {}),
 			brokerToken,
 			gatewayToken,
+			providerEventsToken,
 			ports,
 			serverConfig,
 			pki,
@@ -4630,9 +4662,18 @@ async function installRemote(input: {
 
 		// -- health -----------------------------------------------------------
 		throwIfAborted(options.signal);
-		reporter.start("health", `waiting for https://${publicHost}/healthz and an mTLS /v1/pi/models call`, "wait for relay health");
+		reporter.start(
+			"health",
+			`waiting for https://${publicHost}/healthz and an mTLS /v1/pi/models call`,
+			"wait for relay health",
+		);
 		const probe = await waitForHealth(context, pki);
-		reporter.emit("health", "start", `healthz and mTLS probe passed; ${probe.models} model(s) discovered`, "probe mTLS and catalog");
+		reporter.emit(
+			"health",
+			"start",
+			`healthz and mTLS probe passed; ${probe.models} model(s) discovered`,
+			"probe mTLS and catalog",
+		);
 		if (!probe.ready) context.warnings.push("relay healthz reports one or more upstreams not ready");
 		await probePublicRejections({
 			baseUrl: context.baseUrl,

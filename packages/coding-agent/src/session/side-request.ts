@@ -118,7 +118,7 @@ export async function completeSideRequest(
 	const candidates = request.localBoundary && chain[0]?.model.api === "local-inference" ? chain.slice(0, 1) : chain;
 	const capped = request.avoidCappedProviders ? cfgProvidersMaxInFlightRequests.get(settings) : undefined;
 	for (const { model } of candidates) {
-		if (capped && providerHasInFlightLimit(model.provider, capped)) {
+		if (capped && providerHasInFlightLimit(model.provider, capped, model.inFlightKey ?? model.provider)) {
 			logger.debug("side request: skipping a provider with an in-flight request limit", {
 				kind: request.oneshotKind,
 				provider: model.provider,

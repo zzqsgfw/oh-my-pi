@@ -60,6 +60,11 @@ function assertProvider(provider: string): void {
 	}
 }
 
+/** Index of the provider token in a login tail; `omp-auth login` accepts `--control` before it. */
+function loginProviderIndex(tokens: readonly string[]): number {
+	return tokens[0] === "--control" ? 1 : 0;
+}
+
 /** Parse relay argv into an in-process command, an omp-auth argv, or help. */
 export function parseRelayArgs(argv: readonly string[]): RelayAction {
 	const [command, ...rest] = argv;
@@ -72,7 +77,7 @@ export function parseRelayArgs(argv: readonly string[]): RelayAction {
 		case "tools":
 			return { kind: "tools", argv: [...rest] };
 		case "login": {
-			const provider = rest[0];
+			const provider = rest[loginProviderIndex(rest)];
 			if (provider === undefined) throw new RelayUsageError("login requires a provider");
 			assertProvider(provider);
 			return { kind: "exec-auth", argv: ["login", ...rest] };
@@ -88,7 +93,10 @@ export function parseRelayArgs(argv: readonly string[]): RelayAction {
 				);
 			}
 			// Only `login` takes a provider; broker/gateway flags pass through untouched.
-			if (subcommand === "login" && rest[1] !== undefined) assertProvider(rest[1]);
+			if (subcommand === "login") {
+				const provider = rest[1 + loginProviderIndex(rest.slice(1))];
+				if (provider !== undefined) assertProvider(provider);
+			}
 			return { kind: "exec-auth", argv: [...rest] };
 		}
 		default:

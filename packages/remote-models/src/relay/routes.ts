@@ -1,9 +1,10 @@
 /**
  * pi-native ingress routes.
  *
- *   GET  /healthz         public, minimal liveness/readiness metadata
- *   GET  /v1/pi/models    bearer; pi-native catalog
- *   POST /v1/pi/stream    bearer; pi-native streaming proxy
+ *   GET  /healthz              public, minimal liveness/readiness metadata
+ *   GET  /v1/pi/models         bearer; pi-native catalog
+ *   POST /v1/pi/stream         bearer; pi-native streaming proxy
+ *   GET  /v1/provider-events   bearer; metadata-only SSE stream
  *
  * The optional tool bridge (`/v1/tools/bridge`) is matched by the server
  * entry point before this handler and authenticates with its own token
@@ -21,6 +22,7 @@ import { PI_NATIVE_MODELS_PATH, PI_NATIVE_STREAM_PATH } from "../shared/models";
 import { type AuthClient, createAuthRegistry, isModelAllowed } from "./auth";
 import { ConcurrencyLimiter, TokenBucketLimiter, readBodyLimited } from "./limits";
 import { createLogger, type LogFn, type LogSink } from "./log";
+import { PROVIDER_EVENTS_PATH, ProviderEventHub, createProviderEventStream } from "./provider-events";
 
 export const SERVER_ROLE = "remote-models";
 
@@ -77,6 +79,15 @@ export interface RequestHandlerOptions {
 	env?: Record<string, string | undefined>;
 	/** Clock in epoch milliseconds (tests inject a fake clock). */
 	now?: () => number;
+	/** In-memory metadata hub shared with the loopback ingest listener. */
+	providerEvents?: ProviderEventHub;
+	/** SSE keepalive interval override (tests use a short value). */
+	providerEventKeepaliveMs?: number;
+	/**
+	 * Aborted by the server on shutdown so long-lived metadata SSE responses
+	 * close instead of keeping `server.stop()` waiting on open connections.
+	 */
+	providerEventShutdown?: AbortSignal;
 }
 
 interface ModelEntry {
@@ -149,6 +160,7 @@ export function createRequestHandler(
 	const { config, adapters, version } = options;
 	const now = options.now ?? Date.now;
 	const log = options.log ?? createLogger(options.logSink);
+	const providerEvents = options.providerEvents ?? new ProviderEventHub();
 	const auth = createAuthRegistry(config.server.auth, options.env);
 	const rateLimiter = new TokenBucketLimiter(config.server.limits.requestsPerMinute, now);
 	const concurrencyLimiter = new ConcurrencyLimiter(config.server.limits.maxConcurrentStreams);
@@ -394,6 +406,22 @@ export function createRequestHandler(
 		if (pathname === PI_NATIVE_STREAM_PATH) {
 			if (req.method !== "POST") return methodNotAllowed("POST");
 			return piNativeStream(req, client, startedAt);
+		}
+		if (pathname === PROVIDER_EVENTS_PATH) {
+			if (req.method !== "GET") return methodNotAllowed("GET");
+			// Long-lived metadata SSE: no request body is read, and the
+			// authenticated client id is the only filter. Shutdown must abort
+			// the stream explicitly; otherwise Bun waits on the open response.
+			const signal =
+				options.providerEventShutdown === undefined
+					? req.signal
+					: AbortSignal.any([req.signal, options.providerEventShutdown]);
+			return createProviderEventStream({
+				hub: providerEvents,
+				clientId: client.id,
+				signal,
+				keepaliveMs: options.providerEventKeepaliveMs,
+			});
 		}
 
 		// Includes /v1/messages: reserved for a future Anthropic passthrough.

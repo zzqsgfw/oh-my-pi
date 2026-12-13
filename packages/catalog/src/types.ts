@@ -1785,6 +1785,14 @@ export interface Model<TApi extends Api = Api> {
 	 * a served model id). Providers MUST serialize `requestModelId ?? id`;
 	 * everything local (selection, caching, usage attribution) keys on `id`.
 	 */
+	/**
+	 * Optional concurrency lane for in-flight limits and metadata labels.
+	 * Defaults to `provider`. A host that multiplexes several upstream
+	 * providers behind one local provider (remote models) sets this to
+	 * `<local provider>/<upstream provider>` so each upstream keeps its own
+	 * `providers.maxInFlightRequests` entry and display identity.
+	 */
+	inFlightKey?: string;
 	requestModelId?: string;
 	/**
 	 * Fast lane served under its own wire ids rather than a request field

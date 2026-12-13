@@ -872,6 +872,13 @@ function renderTooltip(hover: Hit, traceStart: number, ref: React.RefObject<HTML
 					{span.isError && <> · error</>}
 				</div>
 			)}
+			{span.kind === "model" && (span.account?.email !== undefined || span.server?.status !== undefined) && (
+				<div className="muted num">
+					{span.account?.email}
+					{span.account?.email !== undefined && span.server?.status !== undefined && " · "}
+					{span.server?.status !== undefined && <>HTTP {span.server.status}</>}
+				</div>
+			)}
 			{span.kind === "subagent" && span.model && <div className="muted num">{span.model}</div>}
 			{span.detail && <div className="traces-tooltip-detail">{span.detail}</div>}
 		</div>

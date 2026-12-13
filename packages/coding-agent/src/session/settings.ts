@@ -250,7 +250,7 @@ export const cfgProvidersMaxInFlightRequests = register({
 		group: "Services",
 		label: "Max In-Flight Requests",
 		description:
-			'Maximum concurrent LLM requests per provider id (for example "openai" or "anthropic"), shared across local OMP processes with this config root. Omitted providers use their auth rule\'s cap, if any, and are otherwise unlimited; an entry may lower that cap but never raise it.',
+			'Maximum concurrent LLM requests per provider id or per remote lane (for example "openai", "anthropic", "host-uk/antigravity-cli"), shared across local OMP processes with this config root. Omitted providers use their auth rule\'s cap, if any, and are otherwise unlimited; an entry may lower that cap but never raise it.',
 	},
 });
 effect(cfgProvidersMaxInFlightRequests, limits =>

@@ -107,7 +107,7 @@ function resolveStreamUrl(model: Model<Api>): string {
 	return `${model.baseUrl.replace(/\/+$/, "")}/v1/pi/stream`;
 }
 
-function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<string, string> {
+function buildHeaders(model: Model<Api>, apiKey: string | undefined, clientRequestId: string): Record<string, string> {
 	const headers: Record<string, string> = {
 		"Content-Type": "application/json",
 		Accept: "text/event-stream",
@@ -119,6 +119,10 @@ function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<str
 		"x-omp-hostname": os.hostname().replace(/[^\x20-\x7e]/g, "?"),
 		"x-omp-app": getAppName(),
 		...model.headers,
+		// Per-model-call correlation for the provider-metadata channel. Assigned
+		// after model headers so one call always sends exactly the id stamped on
+		// its AssistantMessages.
+		"x-omp-client-request-id": clientRequestId,
 	};
 	if (apiKey) {
 		let authHeader = "Authorization";
@@ -150,6 +154,9 @@ export function streamPiNative<TApi extends Api>(
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStreamType {
 	const stream = new AssistantMessageEventStream();
+	// One id per model call, carried on the request and stamped on every
+	// AssistantMessage event this call produces (non-secret, never forwarded upstream).
+	const clientRequestId = crypto.randomUUID();
 
 	void (async () => {
 		const callerSignal = options?.signal;
@@ -180,6 +187,7 @@ export function streamPiNative<TApi extends Api>(
 			const headers = buildHeaders(
 				model as Model<Api>,
 				typeof options?.apiKey === "string" ? options.apiKey : undefined,
+				clientRequestId,
 			);
 			const body = JSON.stringify({
 				modelId: `${model.provider}/${model.id}`,
@@ -246,6 +254,7 @@ export function streamPiNative<TApi extends Api>(
 			let sawTerminal = false;
 			for await (const frame of watchedSource) {
 				const event = isGatewayFailureFrame(frame) ? gatewayFailureEvent(model as Model<Api>, frame) : frame;
+				stampClientRequestId(event, clientRequestId);
 				if (event.type === "done" || event.type === "error") sawTerminal = true;
 				stream.push(event);
 				// `stream.push` resolves `.result()` on `done`/`error`; subsequent
@@ -260,7 +269,9 @@ export function streamPiNative<TApi extends Api>(
 				if (aborted) {
 					partial.stopReason = "aborted";
 					partial.errorMessage = "stream closed without terminal event";
-					stream.push({ type: "error", reason: "aborted", error: partial });
+					const event: AssistantMessageEvent = { type: "error", reason: "aborted", error: partial };
+					stampClientRequestId(event, clientRequestId);
+					stream.push(event);
 				} else {
 					stream.fail(
 						new AIError.ProviderResponseError(
@@ -310,4 +321,15 @@ function gatewayFailureEvent(model: Model<Api>, frame: GatewayFailureFrame): Ass
 	error.stopReason = "error";
 	error.errorMessage = frame.errorMessage || "auth-gateway stream failed";
 	return { type: "error", reason: "error", error };
+}
+
+/** Stamp the call's correlation id on the AssistantMessage carried by an event. */
+function stampClientRequestId(event: AssistantMessageEvent, clientRequestId: string): void {
+	if (event.type === "done") {
+		event.message.clientRequestId = clientRequestId;
+	} else if (event.type === "error") {
+		event.error.clientRequestId = clientRequestId;
+	} else {
+		event.partial.clientRequestId = clientRequestId;
+	}
 }

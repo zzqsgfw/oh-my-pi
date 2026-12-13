@@ -16,7 +16,7 @@ defineRolePainter("col", "omp.login", (node, cx): Block => {
 	const theme = cx.theme;
 	if (cx.width < 6 || cx.height === 0) return EMPTY_BLOCK;
 	const inner = cx.width - 4;
-	const term = termOf<{ title: string; pieces: readonly LoginPiece[]; caret: boolean }>(node);
+	const term = termOf<{ title: string; pieces: readonly LoginPiece[]; caret: boolean; allowOpen?: boolean }>(node);
 	const content: string[] = [];
 	const links: string[] = [];
 	let sectionStart = 0;
@@ -30,9 +30,10 @@ defineRolePainter("col", "omp.login", (node, cx): Block => {
 				break;
 			case "url":
 				// Always the URL itself, never a label: a terminal selection copies it
-				// and the block keeps one size under a height cap (#22259).
+				// and the block keeps one size under a height cap (#22259). Without local
+				// opening, the rows stay plain text: no OSC 8 link to Ctrl+click here.
 				for (const row of wrap(piece.url, cx.width)) {
-					links.push(theme.fg("accent", link(piece.url, row)));
+					links.push(term.allowOpen === false ? row : theme.fg("accent", link(piece.url, row)));
 				}
 				break;
 			case "text": {

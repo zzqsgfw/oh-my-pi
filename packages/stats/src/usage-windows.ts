@@ -13,6 +13,10 @@
  * dashboard must keep working for API-key-only setups that never record usage.
  */
 import { Database } from "bun:sqlite";
+import type { Dirent, Stats } from "node:fs";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { AuthBrokerClient, resolveAuthBrokerConfig } from "@oh-my-pi/pi-ai/auth-broker";
 import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
 import { getAgentDbPath, logger } from "@oh-my-pi/pi-utils";
@@ -114,6 +118,326 @@ export function readUsageSnapshots(sinceMs: number, dbPath = getAgentDbPath()): 
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Usage-snapshot sidecars
+// ---------------------------------------------------------------------------
+
+/** Per-file cap for usage snapshots; anything larger is not a snapshot we wrote. */
+export const USAGE_SIDECAR_MAX_BYTES = 64 * 1024;
+/** Snapshot sidecars live under `<agent dir>/provider-events/usage`. */
+const USAGE_SIDECAR_SUBDIR = "provider-events/usage";
+const USAGE_SIDECAR_TOP_LEVEL_KEYS = new Set(["v", "event", "provider", "fetchedAt", "account", "limits"]);
+const USAGE_SIDECAR_ACCOUNT_KEYS = new Set(["email", "accountId", "orgId", "credentialId"]);
+const USAGE_SIDECAR_LIMIT_KEYS = new Set(["id", "label", "window", "usedFraction", "status"]);
+const USAGE_SIDECAR_WINDOW_KEYS = new Set(["id", "label", "resetsAt"]);
+const USAGE_SIDECAR_STATUSES = new Set(["ok", "warning", "exhausted", "unknown"]);
+/** Body- or credential-shaped keys must never appear in a snapshot we ingest. */
+const USAGE_SIDECAR_FORBIDDEN_KEYS = new Set([
+	"prompt",
+	"response",
+	"content",
+	"messages",
+	"message",
+	"toolargs",
+	"toolresult",
+	"authorization",
+	"body",
+	"requestbody",
+	"responsebody",
+]);
+
+/** Thrown while validating one sidecar file; caught to skip the file. */
+class InvalidUsageSidecar extends Error {
+	constructor() {
+		super("invalid usage sidecar");
+		this.name = "InvalidUsageSidecar";
+	}
+}
+
+function isSidecarRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function sidecarHome(env: Record<string, string | undefined>): string {
+	const home = env.HOME?.trim();
+	return home && home.length > 0 ? home : os.homedir();
+}
+
+/**
+ * Directory the remote-models extension writes usage snapshots to:
+ * `${PI_CODING_AGENT_DIR ?? ~/.omp/agent}/provider-events/usage`.
+ *
+ * Resolution matches the extension exactly: `~` and `~/` expand against
+ * `HOME` (falling back to the OS home), and a relative agent dir resolves
+ * against the home directory.
+ */
+export function usageSidecarDir(env: Record<string, string | undefined> = process.env): string {
+	const home = sidecarHome(env);
+	const agentDir = env.PI_CODING_AGENT_DIR?.trim();
+	if (!agentDir) return path.join(home, ".omp", "agent", USAGE_SIDECAR_SUBDIR);
+	let expanded = agentDir;
+	if (expanded === "~") expanded = home;
+	else if (expanded.startsWith("~/")) expanded = path.join(home, expanded.slice(2));
+	const absolute = path.isAbsolute(expanded) ? path.normalize(expanded) : path.resolve(home, expanded);
+	return path.join(absolute, USAGE_SIDECAR_SUBDIR);
+}
+
+/**
+ * Cheap change detector for the sidecar directory: directory mtime, `.json`
+ * file count and the newest file mtime. The usage cache keys on it so a
+ * freshly written snapshot invalidates a cached fetch without reading bodies.
+ */
+export async function usageSidecarFingerprint(dir: string = usageSidecarDir()): Promise<string> {
+	try {
+		const dirStat = await fs.stat(dir);
+		const names = await fs.readdir(dir);
+		let count = 0;
+		let newestMtimeMs = 0;
+		await Promise.all(
+			names.map(async name => {
+				if (!name.endsWith(".json")) return;
+				try {
+					const fileStat = await fs.stat(path.join(dir, name));
+					if (!fileStat.isFile()) return;
+					count++;
+					if (fileStat.mtimeMs > newestMtimeMs) newestMtimeMs = fileStat.mtimeMs;
+				} catch {
+					// Raced with retention or another writer.
+				}
+			}),
+		);
+		return `${dirStat.mtimeMs}:${count}:${newestMtimeMs}`;
+	} catch {
+		return "missing";
+	}
+}
+
+/** Reject body- or credential-shaped field names anywhere in the document. */
+function hasForbiddenSidecarField(value: unknown, depth = 0): boolean {
+	if (depth > 8) return false;
+	if (Array.isArray(value)) return value.some(item => hasForbiddenSidecarField(item, depth + 1));
+	if (!isSidecarRecord(value)) return false;
+	for (const [key, item] of Object.entries(value)) {
+		const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, "");
+		if (
+			USAGE_SIDECAR_FORBIDDEN_KEYS.has(normalized) ||
+			normalized.startsWith("refresh") ||
+			normalized.startsWith("dpop")
+		) {
+			return true;
+		}
+		if (hasForbiddenSidecarField(item, depth + 1)) return true;
+	}
+	return false;
+}
+
+function assertSidecarKeys(record: Record<string, unknown>, allowed: Set<string>): void {
+	for (const key of Object.keys(record)) {
+		if (!allowed.has(key)) throw new InvalidUsageSidecar();
+	}
+}
+
+function sidecarString(record: Record<string, unknown>, key: string, required = false): string | null {
+	const value = record[key];
+	if (value === undefined || value === null) {
+		if (required) throw new InvalidUsageSidecar();
+		return null;
+	}
+	if (typeof value !== "string") throw new InvalidUsageSidecar();
+	if (value.length === 0) {
+		if (required) throw new InvalidUsageSidecar();
+		return null;
+	}
+	return value;
+}
+
+/** Non-negative finite number helper for `resetsAt`; `null` when absent. */
+function sidecarTimestamp(record: Record<string, unknown>, key: string): number | null {
+	const value = record[key];
+	if (value === undefined || value === null) return null;
+	if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new InvalidUsageSidecar();
+	return value;
+}
+
+/** Credential ids are signed: the gateway uses negative sentinels. */
+function sidecarCredentialId(record: Record<string, unknown>): number | null {
+	const value = record.credentialId;
+	if (value === undefined || value === null) return null;
+	if (typeof value !== "number" || !Number.isInteger(value)) throw new InvalidUsageSidecar();
+	return value;
+}
+
+/**
+ * Map one parsed sidecar event to usage rows, or `null` when the file is not a
+ * v1 `usage.snapshot` we can trust. Schema checks are strict: unknown fields,
+ * body-shaped fields and malformed account/limit/window entries skip the
+ * whole file. `fetchedAt` falls back to the file mtime when it is missing or
+ * not a positive finite number.
+ */
+function sidecarRows(raw: unknown, fileMtimeMs: number): UsageSnapshotRow[] | null {
+	try {
+		if (!isSidecarRecord(raw) || hasForbiddenSidecarField(raw)) return null;
+		assertSidecarKeys(raw, USAGE_SIDECAR_TOP_LEVEL_KEYS);
+		if (raw.v !== 1 || raw.event !== "usage.snapshot") return null;
+		const provider = sidecarString(raw, "provider", true);
+		if (provider === null) return null;
+
+		const accountRaw = raw.account;
+		if (!isSidecarRecord(accountRaw)) throw new InvalidUsageSidecar();
+		assertSidecarKeys(accountRaw, USAGE_SIDECAR_ACCOUNT_KEYS);
+		const email = sidecarString(accountRaw, "email");
+		const accountId = sidecarString(accountRaw, "accountId");
+		// Validate orgId even though rows do not carry it.
+		sidecarString(accountRaw, "orgId");
+		const credentialId = sidecarCredentialId(accountRaw);
+		const accountKey = accountId ?? email ?? (credentialId === null ? "unknown" : String(credentialId));
+
+		const fetchedAt = raw.fetchedAt;
+		const recordedAt =
+			typeof fetchedAt === "number" && Number.isFinite(fetchedAt) && fetchedAt > 0 ? fetchedAt : fileMtimeMs;
+
+		const limits = raw.limits;
+		if (!Array.isArray(limits)) return null;
+		const rows: UsageSnapshotRow[] = [];
+		for (const limitRaw of limits) {
+			if (!isSidecarRecord(limitRaw)) return null;
+			assertSidecarKeys(limitRaw, USAGE_SIDECAR_LIMIT_KEYS);
+			const limitId = sidecarString(limitRaw, "id", true);
+			const label = sidecarString(limitRaw, "label", true);
+			if (limitId === null || label === null) return null;
+
+			let windowLabel: string | null = null;
+			const windowRaw = limitRaw.window;
+			if (windowRaw !== undefined && windowRaw !== null) {
+				if (!isSidecarRecord(windowRaw)) return null;
+				assertSidecarKeys(windowRaw, USAGE_SIDECAR_WINDOW_KEYS);
+				sidecarString(windowRaw, "id", true);
+				windowLabel = sidecarString(windowRaw, "label", true);
+				sidecarTimestamp(windowRaw, "resetsAt");
+			}
+
+			let usedFraction: number | null = null;
+			const usedFractionRaw = limitRaw.usedFraction;
+			if (usedFractionRaw !== undefined && usedFractionRaw !== null) {
+				if (typeof usedFractionRaw !== "number" || !Number.isFinite(usedFractionRaw) || usedFractionRaw < 0) {
+					return null;
+				}
+				usedFraction = usedFractionRaw;
+			}
+
+			let status: string | null = null;
+			const statusRaw = limitRaw.status;
+			if (statusRaw !== undefined && statusRaw !== null) {
+				if (typeof statusRaw !== "string" || !USAGE_SIDECAR_STATUSES.has(statusRaw)) return null;
+				status = statusRaw;
+			}
+
+			rows.push({
+				recordedAt,
+				provider,
+				accountKey,
+				email,
+				accountId,
+				limitId,
+				label,
+				windowLabel,
+				usedFraction,
+				status,
+			});
+		}
+		return rows;
+	} catch (err) {
+		if (err instanceof InvalidUsageSidecar) return null;
+		throw err;
+	}
+}
+
+function usageRowIdentity(row: UsageSnapshotRow): string {
+	return `${row.recordedAt}|${row.provider}|${row.accountKey}|${row.limitId}|${row.windowLabel ?? ""}`;
+}
+
+/**
+ * Merge snapshot sources, dropping rows that share
+ * `(recordedAt, provider, accountKey, limitId, windowLabel)` and sorting
+ * oldest first so per-account deltas stay chronological.
+ */
+export function mergeUsageRows(...sources: Array<readonly UsageSnapshotRow[]>): UsageSnapshotRow[] {
+	const seen = new Set<string>();
+	const merged: UsageSnapshotRow[] = [];
+	for (const source of sources) {
+		for (const row of source) {
+			const identity = usageRowIdentity(row);
+			if (seen.has(identity)) continue;
+			seen.add(identity);
+			merged.push(row);
+		}
+	}
+	return merged.sort((a, b) => a.recordedAt - b.recordedAt);
+}
+
+/**
+ * Read usage snapshots the remote-models extension wrote to the local sidecar
+ * directory at or after `sinceMs`. Missing directories, unreadable/corrupt
+ * files, schema violations and oversized files are ignored. Rows are deduped
+ * on `(recordedAt, provider, accountKey, limitId, windowLabel)` and sorted
+ * oldest first.
+ */
+export async function readUsageSidecarSnapshots(
+	sinceMs: number,
+	dir: string = usageSidecarDir(),
+): Promise<UsageSnapshotRow[]> {
+	let entries: Dirent[];
+	try {
+		entries = await fs.readdir(dir, { withFileTypes: true });
+	} catch {
+		return [];
+	}
+	const rows: UsageSnapshotRow[] = [];
+	await Promise.all(
+		entries.map(async entry => {
+			if (!entry.isFile() || !entry.name.endsWith(".json")) return;
+			const file = path.join(dir, entry.name);
+			let fileStat: Stats;
+			try {
+				fileStat = await fs.stat(file);
+			} catch {
+				return;
+			}
+			if (!fileStat.isFile() || fileStat.size > USAGE_SIDECAR_MAX_BYTES) return;
+			let text: string;
+			try {
+				text = await fs.readFile(file, "utf8");
+			} catch {
+				return;
+			}
+			if (Buffer.byteLength(text, "utf8") > USAGE_SIDECAR_MAX_BYTES) return;
+			let raw: unknown;
+			try {
+				raw = JSON.parse(text);
+			} catch {
+				return;
+			}
+			const parsed = sidecarRows(raw, fileStat.mtimeMs);
+			if (parsed !== null) rows.push(...parsed);
+		}),
+	);
+	// Pre-`<remote>/<provider>` sidecars merged every relay provider under the
+	// bare remote id (`host-uk`). Once a composite child exists, the bare
+	// parent is a stale aggregate: drop those legacy rows until retention
+	// removes the old files, so the dashboard never shows both `host-uk` and
+	// `host-uk/antigravity-cli` as separate providers.
+	const compositeParents = new Set<string>();
+	for (const row of rows) {
+		const slash = row.provider.indexOf("/");
+		if (slash > 0) compositeParents.add(row.provider.slice(0, slash));
+	}
+	const current = rows.filter(row => {
+		if (row.recordedAt < sinceMs) return false;
+		return row.provider.includes("/") || !compositeParents.has(row.provider);
+	});
+	return mergeUsageRows(current);
+}
+
 /**
  * Fetch usage data from wherever it actually accumulates: the auth broker's
  * durable history plus per-client observed-usage reports when a broker is
@@ -123,6 +447,9 @@ export function readUsageSnapshots(sinceMs: number, dbPath = getAgentDbPath()): 
  * stale-but-present data instead of failing.
  */
 export async function fetchUsageData(sinceMs: number): Promise<UsageDataSnapshot> {
+	// Local usage-snapshot sidecars exist in both modes: the broker holds every
+	// install's history, while the sidecar is this install's latest relay view.
+	const sidecarRows = await readUsageSidecarSnapshots(sinceMs);
 	try {
 		const brokerConfig = await resolveAuthBrokerConfig();
 		if (brokerConfig) {
@@ -131,26 +458,24 @@ export async function fetchUsageData(sinceMs: number): Promise<UsageDataSnapshot
 				client.fetchUsageHistory({ sinceMs }),
 				fetchFleetTokens(client, sinceMs),
 			]);
-			return {
-				rows: response.entries.map(entry => ({
-					recordedAt: entry.recordedAt,
-					provider: entry.provider,
-					accountKey: entry.accountKey,
-					email: entry.email ?? null,
-					accountId: entry.accountId ?? null,
-					limitId: entry.limitId,
-					label: entry.label,
-					windowLabel: entry.windowLabel ?? null,
-					usedFraction: entry.usedFraction ?? null,
-					status: entry.status ?? null,
-				})),
-				fleetTokensByProvider,
-			};
+			const brokerRows: UsageSnapshotRow[] = response.entries.map(entry => ({
+				recordedAt: entry.recordedAt,
+				provider: entry.provider,
+				accountKey: entry.accountKey,
+				email: entry.email ?? null,
+				accountId: entry.accountId ?? null,
+				limitId: entry.limitId,
+				label: entry.label,
+				windowLabel: entry.windowLabel ?? null,
+				usedFraction: entry.usedFraction ?? null,
+				status: entry.status ?? null,
+			}));
+			return { rows: mergeUsageRows(brokerRows, sidecarRows), fleetTokensByProvider };
 		}
 	} catch (err) {
 		logger.debug("broker usage history unavailable, falling back to local", { error: String(err) });
 	}
-	return { rows: readUsageSnapshots(sinceMs), fleetTokensByProvider: null };
+	return { rows: mergeUsageRows(readUsageSnapshots(sinceMs), sidecarRows), fleetTokensByProvider: null };
 }
 
 /**

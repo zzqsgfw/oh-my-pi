@@ -136,7 +136,7 @@ import {
 } from "../../ui/overlays/panels/agent-transcript-viewer-model";
 import { ExtensionDashboard } from "../../ui/overlays/panels/extensions-dashboard";
 import { ExtensionDashboardModel } from "../../ui/overlays/panels/extensions-dashboard-model";
-import { LoginDialog, LoginDialogState } from "../../ui/overlays/panels/login-dialog";
+import { openLoginSheet } from "../../ui/overlays/panels/login-sheet";
 import { UsageDashboard } from "../../ui/overlays/panels/usage-dashboard";
 import { UsageDashboardModel } from "../../ui/overlays/panels/usage-dashboard-model";
 import { AgentHub, type AgentHubHandle, type AgentHubProps } from "../../ui/overlays/pickers/agent-hub";
@@ -2502,43 +2502,29 @@ export class SelectorController {
 		const provider = getOAuthProviders().find(candidate => candidate.id === providerId);
 		this.ctx.showStatus(provider ? `Starting sign-in: ${provider.name}…` : "Starting sign-in…");
 		const useManualInput = PASTE_CODE_LOGIN_PROVIDERS.has(providerId);
-		const restoreEditor = () => handle.close();
-		const dialog = new LoginDialogState(
+		const sheet = openLoginSheet(view => this.ctx.showEditorAreaDialog(view), {
 			providerId,
-			(_success, message) => {
-				// Fires on Esc: unblock the composer at once; the aborted flow's
-				// rejection settles the awaited login below.
-				restoreEditor();
-				if (message) this.ctx.showStatus(message);
-			},
-			openPath,
-		);
-		const handle = this.ctx.showEditorAreaDialog(() => LoginDialog({ state: dialog }));
+			openUrl: openPath,
+			manualCode: useManualInput,
+			// Fires on Esc: unblock the composer at once; the aborted flow's
+			// rejection settles the awaited login below.
+			onCancel: message => this.ctx.showStatus(message),
+		});
 		try {
 			const identity = await this.ctx.session.modelRegistry.authStorage.oauth.login(providerId, {
-				signal: dialog.signal,
+				signal: sheet.signal,
 				onBrowserSession: captureBrowserSession,
-				onAuth: (info: { url: string; launchUrl?: string; instructions?: string }) => {
-					// The dialog shows the full URL (SSH-safe copy target) and
-					// opens the browser best-effort.
-					dialog.showAuth(info.url, info.instructions, info.launchUrl);
-				},
-				onPrompt: prompt => dialog.showPrompt(prompt),
-				onProgress: (message: string) => {
-					dialog.showProgress(message);
-				},
+				// The sheet shows the full URL (SSH-safe copy target) and
+				// opens the browser best-effort.
+				onAuth: info => sheet.presentation.auth(info),
+				onPrompt: prompt => sheet.presentation.prompt(prompt),
+				onProgress: message => sheet.presentation.progress(message),
 				// Paste-code providers (e.g. Codex) may need the user to paste the
 				// fallback redirect URL when the loopback callback can't complete
-				// (headless/remote/Windows). The dialog's focused field takes the
+				// (headless/remote/Windows). The sheet's focused field takes the
 				// paste the OAuth flow consumes — the hidden composer's `/login <url>`
-				// path is unreachable while the dialog holds focus (#5339).
-				onManualCodeInput: useManualInput
-					? signal =>
-							dialog.showManualInput(
-								`If sign-in didn’t finish, paste the address from your browser (or the code it shows), then press ${formatKeyHint("enter")}:`,
-								signal,
-							)
-					: undefined,
+				// path is unreachable while the sheet holds focus (#5339).
+				onManualCodeInput: useManualInput ? sheet.presentation.manualCode : undefined,
 			});
 			// Re-discover the just-authenticated provider and adopt a default model
 			// when the session had none, so the status line stops reading "no-model".
@@ -2568,8 +2554,8 @@ export class SelectorController {
 			);
 			return true;
 		} catch (error: unknown) {
-			if (dialog.signal.aborted) {
-				// User-cancelled: the dialog already restored the composer and
+			if (sheet.signal.aborted) {
+				// User-cancelled: the sheet already restored the composer and
 				// surfaced "Login cancelled".
 				return false;
 			}
@@ -2581,7 +2567,7 @@ export class SelectorController {
 			this.ctx.showError(`Login failed: ${error instanceof Error ? error.message : String(error)}`);
 			return false;
 		} finally {
-			restoreEditor();
+			sheet.close();
 		}
 	}
 

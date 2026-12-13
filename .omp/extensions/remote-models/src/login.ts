@@ -8,10 +8,15 @@
  * `["/usr/local/bin/omp-relay", "login"]`, with `<provider>` appended).
  * Inventories written before v7 keep the legacy
  * `omp auth-broker login <provider>` fallback; the remote filesystem is never
- * probed for a binary. Relay-side output (verification URL,
- * device code, prompts) is streamed to the caller so the user can finish the
- * login where the browser is; the resulting credentials stay on the relay and
- * never cross this channel.
+ * probed for a binary.
+ *
+ * The login command runs with `--control`: stdout carries newline-delimited
+ * JSON control events (progress, auth URL, interactive prompt, result, error)
+ * and stdin accepts `{"v":1,"type":"answer","id":...,"value":...}` lines.
+ * A caller-supplied {@link LoginPresentation} renders auth/progress/prompt
+ * where they belong (the TUI sign-in sheet); stdout is never scanned for
+ * human text and stderr never becomes a prompt. Credentials stay on the
+ * relay and never cross this channel.
  *
  * SSH is only the admin plane. Model traffic keeps using the mTLS + bearer
  * endpoint from the remote inventory. The target is built exclusively from
@@ -29,10 +34,18 @@ const KILL_ESCALATION_MS = 2000;
 /** Total wall-clock budget for one relay login unless overridden. */
 export const DEFAULT_LOGIN_TIMEOUT_MS = 10 * 60_000;
 
+/** Control-protocol version understood by both sides. */
+const CONTROL_VERSION = 1;
+/** Unexpected output lines kept for the final diagnostic. */
+const DIAGNOSTIC_LINE_LIMIT = 3;
+/** Longest unexpected output line kept for the final diagnostic. */
+const DIAGNOSTIC_LINE_CHARS = 200;
+
 const PROVIDER_ID = /^[A-Za-z0-9._-]+$/;
 /** Words that need no shell quoting on the remote side. */
 const SHELL_WORD = /^[A-Za-z0-9_@%+=:,./-]+$/;
 const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+const ANSI_ESCAPE = /\x1b\[[0-9;]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 
 /** Login-specific failure: missing SSH data, bad invocation, ssh error exit. */
 export class LoginError extends Error {
@@ -100,7 +113,7 @@ export interface LoginCommandOptions {
 	/**
 	 * Explicit login argv prefix, for example `["/opt/omp-relay", "login"]`.
 	 * Advanced escape hatch that wins over `remote.install.login.command`;
-	 * the provider id is appended.
+	 * the provider id and `--control` are appended.
 	 */
 	remoteLoginCommand?: readonly string[];
 	/** Local SSH client; defaults to `ssh`. */
@@ -119,15 +132,66 @@ export interface LoginInvocation {
 	displayCommand: string;
 }
 
+/** Sign-in URL and instructions from the relay-side flow. */
+export interface LoginAuthInfo {
+	url: string;
+	launchUrl?: string;
+	instructions?: string;
+}
+
+/** Question the relay-side flow asks the user (mapped onto `OAuthPrompt`). */
+export interface LoginPromptInfo {
+	message: string;
+	placeholder?: string;
+	secret?: boolean;
+	/** The provider's yes/no login-warning gate; only an answer of "yes" continues. */
+	riskAcknowledgement?: boolean;
+}
+
+/** A `prompt` control event, including its correlation id. */
+export interface LoginPromptEvent extends LoginPromptInfo {
+	id: string;
+	/** Raw protocol `risk` flag. */
+	risk?: boolean;
+	/** Ask for a pasted code/redirect URL instead of a plain answer. */
+	manualCode?: boolean;
+}
+
+/** Account identity the relay's login reported; tokens never appear here. */
+export interface LoginIdentity {
+	email?: string;
+	accountId?: string;
+	orgName?: string;
+	orgId?: string;
+}
+
+/**
+ * Local renderer for the relay-side flow. The TUI login sheet satisfies this
+ * shape directly; a headless host can omit it (auth/prompt events then fail
+ * with a clear error instead of being guessed from human text).
+ */
+export interface LoginPresentation {
+	/** Show the sign-in URL; opening a browser is the caller's choice. */
+	auth?(info: LoginAuthInfo): void;
+	/** Show a progress/diagnostic line. */
+	progress?(message: string): void;
+	/** Ask a question; resolve `undefined` to cancel the login. */
+	prompt?(prompt: LoginPromptInfo): Promise<string | undefined>;
+	/** Ask for a pasted code/redirect URL; resolve `undefined` to cancel. */
+	manualCode?(signal?: AbortSignal): Promise<string | undefined>;
+}
+
 /** Callbacks used while the relay-side login is running. */
 export interface LoginCallbacks {
-	/** Decoded stdout chunks, streamed as they arrive. */
+	/** Renders control events; required for any flow that asks questions. */
+	presentation?: LoginPresentation;
+	/** Raw stdout chunks (control JSON), for diagnostics only. Never parsed into prompts. */
 	onStdout?: (chunk: string) => void;
-	/** Decoded stderr chunks, streamed as they arrive. */
+	/** Raw stderr chunks (diagnostics only). Never parsed into prompts. */
 	onStderr?: (chunk: string) => void;
 	/**
-	 * Called after ssh exits 0; await here to refresh the remote's model
-	 * catalog/status. Rejections propagate to the caller.
+	 * Called after ssh exits 0 and a `result` control event arrived; await here
+	 * to refresh the remote's model catalog/status. Rejections propagate.
 	 */
 	onSuccess?: (result: LoginResult) => void | Promise<void>;
 }
@@ -142,12 +206,11 @@ export interface LoginRemoteOptions extends LoginCommandOptions {
 	/** Test seam; defaults to Bun.spawn with piped stdout/stderr. */
 	spawn?: LoginSpawn;
 	/**
-	 * How ssh gets stdin. Defaults to `ignore`. Interactive TUI logins use
-	 * `pipe` so the extension can answer relay prompts (API key / manual code);
-	 * `inherit` shares the caller's terminal, which the TUI already owns.
+	 * How ssh gets stdin. Defaults to `pipe`: the control protocol answers
+	 * arrive as JSON lines on stdin.
 	 */
 	stdin?: "ignore" | "inherit" | "pipe";
-	/** Called once the ssh child is running; use it to answer relay prompts. */
+	/** Called once the ssh child is running; exposes its stdin for tests/embedders. */
 	onStdinReady?: (stdin: LoginStdin) => void;
 }
 
@@ -157,6 +220,8 @@ export interface LoginResult {
 	provider: string;
 	invocation: LoginInvocation;
 	exitCode: number;
+	/** Account identity reported by the relay; credentials stay there. */
+	identity?: LoginIdentity;
 }
 
 function assertSshToken(value: string, field: string): string {
@@ -257,7 +322,8 @@ function quoteShellWord(word: string): string {
 
 /**
  * Build the exact invocation without spawning anything. Exported so the
- * command can be shown to the user and asserted in tests.
+ * command can be shown to the user and asserted in tests. `--control` is
+ * always appended: login output is JSON control frames, not human text.
  */
 export function buildLoginInvocation(options: LoginCommandOptions): LoginInvocation {
 	const target = resolveRemoteSshTarget(options.remote);
@@ -281,7 +347,7 @@ export function buildLoginInvocation(options: LoginCommandOptions): LoginInvocat
 
 	// ssh concatenates the command words with spaces and lets the remote shell
 	// split them again, so pre-quote each word if it needs it.
-	const remoteCommand = [...login, provider].map(quoteShellWord).join(" ");
+	const remoteCommand = [...login, provider, "--control"].map(quoteShellWord).join(" ");
 
 	// Login reuses key authentication (agent / ~/.ssh/config identity); it must
 	// never fall back to an interactive password or hang on a dead host.
@@ -325,32 +391,6 @@ function defaultSpawn(spec: LoginSpawnSpec): LoginChildProcess {
 	};
 }
 
-/**
- * Drain one pipe and forward decoded text. Draining always happens, even
- * without a callback, so a chatty relay login can never block on a full pipe.
- */
-async function forwardStream(
-	stream: ReadableStream<Uint8Array> | null,
-	callback: ((chunk: string) => void) | undefined,
-): Promise<void> {
-	if (stream === null) return;
-	const reader = stream.getReader();
-	const decoder = new TextDecoder();
-	try {
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			if (value === undefined || value.byteLength === 0) continue;
-			const text = decoder.decode(value, { stream: true });
-			if (text.length > 0) callback?.(text);
-		}
-		const tail = decoder.decode();
-		if (tail.length > 0) callback?.(tail);
-	} finally {
-		reader.releaseLock();
-	}
-}
-
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
@@ -360,15 +400,158 @@ function isAborted(signal: AbortSignal | undefined): boolean {
 	return signal?.aborted === true;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function optionalString(record: Record<string, unknown>, key: string): string | undefined {
+	const value = record[key];
+	return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function parseIdentity(value: unknown): LoginIdentity | undefined {
+	if (!isRecord(value)) return undefined;
+	const identity: LoginIdentity = {};
+	const email = optionalString(value, "email");
+	const accountId = optionalString(value, "accountId");
+	const orgName = optionalString(value, "orgName");
+	const orgId = optionalString(value, "orgId");
+	if (email !== undefined) identity.email = email;
+	if (accountId !== undefined) identity.accountId = accountId;
+	if (orgName !== undefined) identity.orgName = orgName;
+	if (orgId !== undefined) identity.orgId = orgId;
+	return identity;
+}
+
+type ControlEvent =
+	| { type: "progress"; message: string }
+	| { type: "auth"; info: LoginAuthInfo }
+	| { type: "prompt"; prompt: LoginPromptEvent }
+	| { type: "result"; identity: LoginIdentity }
+	| { type: "error"; message: string };
+
 /**
- * Run the relay's login command (`install.login.command <provider>`, or the
- * legacy `omp auth-broker login <provider>` fallback) through system ssh.
+ * Parse one stdout line. Returns `undefined` for anything that is not a
+ * well-formed v1 control event, so human text (an old relay, a stray banner)
+ * is ignored as a diagnostic rather than mistaken for a prompt.
+ */
+function parseControlEvent(line: string): ControlEvent | undefined {
+	let raw: unknown;
+	try {
+		raw = JSON.parse(line);
+	} catch {
+		return undefined;
+	}
+	if (!isRecord(raw) || raw.v !== CONTROL_VERSION) return undefined;
+	switch (raw.type) {
+		case "progress": {
+			if (typeof raw.message !== "string" || raw.message.length === 0) return undefined;
+			return { type: "progress", message: raw.message };
+		}
+		case "auth": {
+			const url = optionalString(raw, "url");
+			if (url === undefined) return undefined;
+			const info: LoginAuthInfo = { url };
+			const launchUrl = optionalString(raw, "launchUrl");
+			const instructions = optionalString(raw, "instructions");
+			if (launchUrl !== undefined) info.launchUrl = launchUrl;
+			if (instructions !== undefined) info.instructions = instructions;
+			return { type: "auth", info };
+		}
+		case "prompt": {
+			const id = optionalString(raw, "id");
+			const message = optionalString(raw, "message");
+			if (id === undefined || message === undefined) return undefined;
+			const prompt: LoginPromptEvent = { id, message };
+			const placeholder = optionalString(raw, "placeholder");
+			if (placeholder !== undefined) prompt.placeholder = placeholder;
+			if (raw.secret === true) prompt.secret = true;
+			if (raw.risk === true) prompt.risk = true;
+			if (raw.manualCode === true) prompt.manualCode = true;
+			return { type: "prompt", prompt };
+		}
+		case "result": {
+			const identity = parseIdentity(raw.identity);
+			if (identity === undefined) return undefined;
+			return { type: "result", identity };
+		}
+		case "error": {
+			if (typeof raw.message !== "string" || raw.message.length === 0) return undefined;
+			return { type: "error", message: raw.message };
+		}
+		default:
+			return undefined;
+	}
+}
+
+function diagnosticLine(line: string): string {
+	const clean = line.replace(ANSI_ESCAPE, "").trim();
+	return clean.length > DIAGNOSTIC_LINE_CHARS ? `${clean.slice(0, DIAGNOSTIC_LINE_CHARS - 3)}...` : clean;
+}
+
+function answerFrame(id: string, value: string): string {
+	return `${JSON.stringify({ v: CONTROL_VERSION, type: "answer", id, value })}\n`;
+}
+
+/**
+ * Drain one byte stream into lines, awaiting `onLine` so a prompt pauses the
+ * reader until it is answered. Decoding stays stream-aware for split UTF-8.
+ */
+async function readLines(
+	stream: ReadableStream<Uint8Array> | null,
+	onText: ((text: string) => void) | undefined,
+	onLine: (line: string) => void | Promise<void>,
+): Promise<void> {
+	if (stream === null) return;
+	const reader = stream.getReader();
+	const decoder = new TextDecoder();
+	let buffer = "";
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (value === undefined || value.byteLength === 0) continue;
+			const text = decoder.decode(value, { stream: true });
+			if (text.length === 0) continue;
+			onText?.(text);
+			buffer += text;
+			for (;;) {
+				const index = buffer.indexOf("\n");
+				if (index < 0) break;
+				let line = buffer.slice(0, index);
+				buffer = buffer.slice(index + 1);
+				if (line.endsWith("\r")) line = line.slice(0, -1);
+				await onLine(line);
+			}
+		}
+		const tail = decoder.decode();
+		if (tail.length > 0) {
+			onText?.(tail);
+			buffer += tail;
+		}
+		if (buffer.length > 0) {
+			if (buffer.endsWith("\r")) buffer = buffer.slice(0, -1);
+			await onLine(buffer);
+			buffer = "";
+		}
+	} catch (error) {
+		await reader.cancel().catch(() => {});
+		throw error;
+	} finally {
+		reader.releaseLock();
+	}
+}
+
+/**
+ * Run the relay's login command through system ssh with the JSON control
+ * protocol (`... <provider> --control`).
  *
- * stdout/stderr are decoded and forwarded as they arrive. The promise resolves
- * after ssh exits 0 and `onSuccess` (if any) finished; it rejects with
- * {@link LoginCancelledError} when `signal` aborts and with {@link LoginError}
- * for missing SSH data, spawn failures or a non-zero exit. No local credential
- * store is touched.
+ * stdout control events are rendered through `callbacks.presentation`; a
+ * `prompt` event awaits the local presentation and writes the JSON answer to
+ * ssh stdin. stderr is diagnostics/progress only. The promise resolves after
+ * ssh exits 0 with a `result` event; it rejects with
+ * {@link LoginCancelledError} on abort/cancel and {@link LoginError} for
+ * protocol, prompt or process failures. No local credential store is touched.
  */
 export async function loginRemote(options: LoginRemoteOptions, callbacks: LoginCallbacks = {}): Promise<LoginResult> {
 	const { remote, signal } = options;
@@ -377,12 +560,13 @@ export async function loginRemote(options: LoginRemoteOptions, callbacks: LoginC
 		throw new LoginCancelledError(`login for remote "${remote.id}" was cancelled`);
 	}
 
+	const presentation = callbacks.presentation;
 	const spawn = options.spawn ?? defaultSpawn;
 	let child: LoginChildProcess;
 	try {
 		child = spawn({
 			cmd: [invocation.sshPath, ...invocation.args],
-			stdin: options.stdin ?? "ignore",
+			stdin: options.stdin ?? "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
 		});
@@ -391,13 +575,28 @@ export async function loginRemote(options: LoginRemoteOptions, callbacks: LoginC
 			cause: error,
 		});
 	}
-	if (child.stdin !== undefined && child.stdin !== null) options.onStdinReady?.(child.stdin);
+	const stdin = child.stdin ?? null;
+	if (stdin !== null) options.onStdinReady?.(stdin);
 
 	let cancelled = false;
-	let exited = false;
 	let timedOut = false;
+	let processExited = false;
 	let killTimer: ReturnType<typeof setTimeout> | undefined;
 	let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+
+	// Wakes a prompt wait when the child exits or the login is cancelled.
+	let stopRequested = false;
+	let notifyStop: (() => void) | undefined;
+	const stopPromise = new Promise<void>(resolve => {
+		notifyStop = resolve;
+	});
+	const requestStop = (): void => {
+		if (stopRequested) return;
+		stopRequested = true;
+		notifyStop?.();
+		notifyStop = undefined;
+	};
+
 	const cancelChild = (): void => {
 		try {
 			child.kill("SIGTERM");
@@ -418,6 +617,7 @@ export async function loginRemote(options: LoginRemoteOptions, callbacks: LoginC
 		if (cancelled) return;
 		cancelled = true;
 		cancelChild();
+		requestStop();
 	};
 	if (signal !== undefined) {
 		signal.addEventListener("abort", onAbort, { once: true });
@@ -427,41 +627,141 @@ export async function loginRemote(options: LoginRemoteOptions, callbacks: LoginC
 	const timeoutMs = options.timeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS;
 	if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
 		timeoutTimer = setTimeout(() => {
-			if (cancelled || exited) return;
+			if (cancelled || processExited) return;
 			timedOut = true;
 			onAbort();
 		}, timeoutMs);
 		(timeoutTimer as { unref?: () => void }).unref?.();
 	}
+	void child.exited.then(
+		() => {
+			processExited = true;
+			requestStop();
+		},
+		() => {
+			processExited = true;
+			requestStop();
+		},
+	);
 
-	try {
-		const [exitCode] = await Promise.all([
-			child.exited,
-			forwardStream(child.stdout, callbacks.onStdout),
-			forwardStream(child.stderr, callbacks.onStderr),
-		]);
-		exited = true;
+	const answered = new Set<string>();
+	let resultIdentity: LoginIdentity | undefined;
+	let controlError: string | undefined;
+	let sawResult = false;
+	const stray: string[] = [];
+	const noteStray = (line: string): void => {
+		const clean = diagnosticLine(line);
+		if (clean.length === 0) return;
+		if (stray.length < DIAGNOSTIC_LINE_LIMIT) stray.push(clean);
+	};
 
-		if (timedOut) {
-			throw new LoginError(`login for remote "${remote.id}" timed out after ${timeoutMs} ms`);
+	const cancelAtPrompt = (): LoginCancelledError => {
+		onAbort();
+		return new LoginCancelledError(`login for remote "${remote.id}" was cancelled`);
+	};
+
+	const answerPrompt = async (event: LoginPromptEvent): Promise<void> => {
+		if (answered.has(event.id)) {
+			throw new LoginError(`remote login sent duplicate prompt id ${JSON.stringify(event.id)}`);
 		}
+		let pending: Promise<string | undefined>;
+		try {
+			if (event.manualCode === true && presentation?.manualCode !== undefined) {
+				pending = presentation.manualCode(signal);
+			} else if (presentation?.prompt !== undefined) {
+				const prompt: LoginPromptInfo = { message: event.message };
+				if (event.placeholder !== undefined) prompt.placeholder = event.placeholder;
+				if (event.secret === true) prompt.secret = true;
+				if (event.risk === true) prompt.riskAcknowledgement = true;
+				pending = presentation.prompt(prompt);
+			} else {
+				throw new LoginError(
+					`remote login needs interactive input${event.risk === true ? " (login-warning)" : ""}, but no local login presentation is available`,
+				);
+			}
+		} catch (error) {
+			if (cancelled || isAborted(signal))
+				throw new LoginCancelledError(`login for remote "${remote.id}" was cancelled`);
+			if (error instanceof LoginError) throw error;
+			throw new LoginError(`local login prompt failed: ${errorMessage(error)}`, { cause: error });
+		}
+		// The flow may stop (remote exit, Esc, timeout) while a dialog is open.
+		pending.catch(() => {});
+		const raced = await Promise.race([
+			pending.then(value => ({ kind: "answer" as const, value })),
+			stopPromise.then(() => ({ kind: "stop" as const })),
+		]);
+		if (raced.kind === "stop") {
+			if (cancelled || isAborted(signal)) {
+				throw new LoginCancelledError(`login for remote "${remote.id}" was cancelled`);
+			}
+			throw new LoginError(`ssh exited while waiting for the answer to prompt ${JSON.stringify(event.id)}`);
+		}
+		const answer = raced.value;
 		if (cancelled || isAborted(signal)) {
 			throw new LoginCancelledError(`login for remote "${remote.id}" was cancelled`);
 		}
-		if (exitCode !== 0) {
-			throw new LoginError(`ssh exited with code ${exitCode} for remote "${remote.id}"`);
+		if (answer === undefined) throw cancelAtPrompt();
+		if (typeof answer !== "string") {
+			throw new LoginError(`local login prompt returned a non-string answer for prompt ${JSON.stringify(event.id)}`);
 		}
+		if (stdin === null) {
+			throw new LoginError(`cannot answer remote login prompt ${JSON.stringify(event.id)}: ssh stdin is not piped`);
+		}
+		try {
+			stdin.write(answerFrame(event.id, answer));
+		} catch (error) {
+			if (cancelled) throw new LoginCancelledError(`login for remote "${remote.id}" was cancelled`);
+			throw new LoginError(`cannot write the answer to prompt ${JSON.stringify(event.id)}: ${errorMessage(error)}`, {
+				cause: error,
+			});
+		}
+		answered.add(event.id);
+	};
 
-		const result: LoginResult = {
-			remoteId: remote.id,
-			provider: options.provider,
-			invocation,
-			exitCode,
-		};
-		await callbacks.onSuccess?.(result);
-		return result;
+	const handleControlLine = async (line: string): Promise<void> => {
+		if (line.trim().length === 0) return;
+		const event = parseControlEvent(line);
+		if (event === undefined) {
+			noteStray(line);
+			return;
+		}
+		switch (event.type) {
+			case "progress":
+				presentation?.progress?.(event.message);
+				break;
+			case "auth":
+				presentation?.auth?.(event.info);
+				break;
+			case "prompt":
+				await answerPrompt(event.prompt);
+				break;
+			case "result":
+				resultIdentity = event.identity;
+				sawResult = true;
+				break;
+			case "error":
+				controlError = event.message;
+				break;
+		}
+	};
+
+	const handleStderrLine = (line: string): void => {
+		const clean = diagnosticLine(line);
+		if (clean.length === 0) return;
+		// Diagnostics only: never treated as a prompt or answer.
+		presentation?.progress?.(`stderr: ${clean}`);
+	};
+
+	let exitCode: number;
+	try {
+		[exitCode] = await Promise.all([
+			child.exited,
+			readLines(child.stdout, callbacks.onStdout, handleControlLine),
+			readLines(child.stderr, callbacks.onStderr, handleStderrLine),
+		]);
 	} catch (error) {
-		if (!exited && !cancelled) {
+		if (!cancelled && !processExited) {
 			try {
 				child.kill("SIGTERM");
 			} catch {
@@ -474,4 +774,37 @@ export async function loginRemote(options: LoginRemoteOptions, callbacks: LoginC
 		if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
 		signal?.removeEventListener("abort", onAbort);
 	}
+
+	if (timedOut) {
+		throw new LoginError(`login for remote "${remote.id}" timed out after ${timeoutMs} ms`);
+	}
+	if (cancelled || isAborted(signal)) {
+		throw new LoginCancelledError(`login for remote "${remote.id}" was cancelled`);
+	}
+	if (controlError !== undefined) {
+		throw new LoginError(controlError);
+	}
+	const unexpected =
+		stray.length === 0 ? "" : ` (unexpected output: ${stray.map(line => JSON.stringify(line)).join(", ")})`;
+	if (!sawResult) {
+		if (exitCode !== 0) {
+			throw new LoginError(`ssh exited with code ${exitCode} for remote "${remote.id}"${unexpected}`);
+		}
+		throw new LoginError(
+			`remote login for "${remote.id}" ended without a control result; is the relay's omp-relay up to date?${unexpected}`,
+		);
+	}
+	if (exitCode !== 0) {
+		throw new LoginError(`ssh exited with code ${exitCode} for remote "${remote.id}"`);
+	}
+
+	const result: LoginResult = {
+		remoteId: remote.id,
+		provider: options.provider,
+		invocation,
+		exitCode,
+	};
+	if (resultIdentity !== undefined) result.identity = resultIdentity;
+	await callbacks.onSuccess?.(result);
+	return result;
 }

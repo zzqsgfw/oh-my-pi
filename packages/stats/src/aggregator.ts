@@ -60,7 +60,12 @@ import type {
 	SessionModelUsageEntry,
 	ToolDashboardStats,
 } from "./types";
-import { computeUsageWindowStats, fetchUsageData, type UsageDataSnapshot } from "./usage-windows";
+import {
+	computeUsageWindowStats,
+	fetchUsageData,
+	type UsageDataSnapshot,
+	usageSidecarFingerprint,
+} from "./usage-windows";
 
 const STATS_SYNC_LOCK_RETRY_MS = 25;
 const STATS_SYNC_LOCK_WAIT_MS = 60 * 60 * 1000;
@@ -685,12 +690,13 @@ let usageCache: { key: string; at: number; data: Promise<UsageDataSnapshot> } | 
 
 /**
  * Usage snapshots since `sinceMs`, memoized for a minute per hour-aligned
- * cutoff and source database: the broker fetch takes seconds and the
- * dashboard asks on every range switch and live refresh.
+ * cutoff, source database and sidecar-directory fingerprint: the broker fetch
+ * takes seconds and the dashboard asks on every range switch and live refresh,
+ * while a freshly written snapshot must not wait out the minute.
  */
-function cachedUsageData(sinceMs: number): Promise<UsageDataSnapshot> {
+async function cachedUsageData(sinceMs: number): Promise<UsageDataSnapshot> {
 	const sinceHour = Math.floor(sinceMs / HOUR_MS) * HOUR_MS;
-	const key = `${getAgentDbPath()}:${sinceHour}`;
+	const key = `${getAgentDbPath()}:${sinceHour}:${await usageSidecarFingerprint()}`;
 	const now = Date.now();
 	if (usageCache?.key === key && now - usageCache.at < USAGE_CACHE_TTL_MS) {
 		return usageCache.data;

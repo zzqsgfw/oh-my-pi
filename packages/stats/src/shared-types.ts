@@ -1075,6 +1075,41 @@ export interface SessionSummary {
 
 export type TraceSpanKind = "turn" | "model" | "tool" | "subagent" | "background";
 
+/**
+ * Provider-side account identity resolved by the local relay metadata sidecar
+ * for one model request. Metadata only: never prompt/response bodies.
+ */
+export interface TraceProviderAccount {
+	email?: string;
+	accountId?: string;
+	orgId?: string;
+	/** Local credential-store id the request was served with. */
+	credentialId?: number | string;
+}
+
+/** Server-reported timing and outcome of one model request (relay metadata). */
+export interface TraceProviderServer {
+	/** Time to first token, ms. */
+	ttft?: number;
+	/** Server-reported request duration, ms. */
+	duration?: number;
+	/** Upstream HTTP status. */
+	status?: number;
+	stopReason?: string;
+	errorClass?: string;
+}
+
+/** Provider-reported authoritative usage of one model request (relay metadata). */
+export interface TraceProviderUsage {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	totalTokens: number;
+	/** Provider-billed USD cost when the gateway reports one. */
+	cost?: number;
+}
+
 /** One rendered block on a trace track lane. */
 export interface TraceSpan {
 	/** `${track.id}:${entryId}` (+`:${toolCallId}` for tool spans); stable across refetch. */
@@ -1103,6 +1138,23 @@ export interface TraceSpan {
 	unterminated?: boolean;
 	/** Set on `subagent` spans whose child transcript became a track. */
 	childTrackId?: string;
+	/**
+	 * Idempotency key the local agent minted for this model call
+	 * (`AssistantMessage.clientRequestId`); keys the provider metadata sidecar.
+	 */
+	clientRequestId?: string;
+	/** Relay-issued request id (gateway request id). */
+	relayRequestId?: string;
+	/** Composite relay provider label (`host-uk/antigravity-cli`), when a sidecar arrived. */
+	provider?: string;
+	/** Upstream provider's own request id. */
+	providerRequestId?: string;
+	/** Provider-side account that served the request. */
+	account?: TraceProviderAccount;
+	/** Provider-reported server timing/outcome, when a sidecar arrived. */
+	server?: TraceProviderServer;
+	/** Provider-reported authoritative usage, when a sidecar arrived. */
+	serverUsage?: TraceProviderUsage;
 }
 
 /** Point event drawn on a track header row. */
@@ -1172,9 +1224,10 @@ export interface SessionTrace {
 	mtimeMs: number;
 	/**
 	 * Conditional-request fingerprint `"<rootMs>:<rootSize>:<digest>"` (see
-	 * traceFingerprintForEtag): the digest folds the child-transcript set into a
-	 * fixed-size key, so a subagent-only append changes the ETag even when the
-	 * root is untouched without making `If-None-Match` unbounded.
+	 * traceFingerprintForEtag): the digest folds the child-transcript set and
+	 * the provider metadata sidecar state into a fixed-size key, so a
+	 * subagent-only append or a late sidecar write changes the ETag even when
+	 * the root is untouched without making `If-None-Match` unbounded.
 	 * Offline snapshots use "snapshot" and do not support HTTP revalidation.
 	 */
 	etag: string;

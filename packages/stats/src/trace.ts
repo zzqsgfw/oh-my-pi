@@ -10,6 +10,7 @@
  */
 
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { pricingPeerFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { getBundledModel, type GeneratedProvider } from "@oh-my-pi/pi-catalog/models";
@@ -22,6 +23,9 @@ import type {
 	SessionSummary,
 	SessionTrace,
 	TraceMarker,
+	TraceProviderAccount,
+	TraceProviderServer,
+	TraceProviderUsage,
 	TraceSpan,
 	TraceSummary,
 	TraceToolStat,
@@ -35,7 +39,7 @@ export class TracePathError extends Error {}
  * span assembly changes so browsers don't revalidate stale cached bodies
  * against an unchanged transcript mtime.
  */
-export const TRACE_ETAG_VERSION = 6;
+export const TRACE_ETAG_VERSION = 8;
 
 const MAX_TRACK_DEPTH = 6;
 const LABEL_MAX = 80;
@@ -102,6 +106,8 @@ interface MessageView {
 	};
 	model?: string;
 	provider?: string;
+	/** Local idempotency key minted for this model call; keys the provider sidecar. */
+	clientRequestId?: string;
 	stopReason?: string;
 	errorMessage?: string;
 }
@@ -461,6 +467,15 @@ function scanTranscript(
 			if (detail) span.detail = detail;
 			if (entry.id) span.entryId = entry.id;
 			if (typeof msg.model === "string") span.model = msg.model;
+			// Bounded so an outside-controlled transcript cannot bloat the trace;
+			// the sidecar path writer percent-encodes whatever id it gets.
+			if (
+				typeof msg.clientRequestId === "string" &&
+				msg.clientRequestId.length > 0 &&
+				msg.clientRequestId.length <= PROVIDER_EVENT_ID_MAX
+			) {
+				span.clientRequestId = msg.clientRequestId;
+			}
 			if (totalTokens > 0) span.tokens = totalTokens;
 
 			if (costTotal !== undefined) span.cost = costTotal;
@@ -673,6 +688,305 @@ function scanTranscript(
 }
 
 // ---------------------------------------------------------------------------
+// Provider metadata sidecars (relay `provider-events`)
+
+/**
+ * Metadata annotation written by the local relay extension: one JSON object
+ * per request under `<agentDir>/provider-events/<clientRequestId>.json`
+ * (mode 600). The trace only ever copies whitelisted metadata out of it —
+ * prompts, responses, message content and tool payloads are never read into
+ * the trace, and a sidecar carrying them is ignored wholesale.
+ */
+interface ProviderSidecar {
+	/** Composite relay-side provider (`host-uk/antigravity-cli`). */
+	provider?: string;
+	relayRequestId?: string;
+	providerRequestId?: string;
+	account?: TraceProviderAccount;
+	server?: TraceProviderServer;
+	serverUsage?: TraceProviderUsage;
+}
+
+const PROVIDER_EVENTS_DIRNAME = "provider-events";
+/** The span payload stores the id verbatim; cap it so an outside-controlled transcript cannot bloat the trace. */
+const PROVIDER_EVENT_ID_MAX = 200;
+/** Sidecars are metadata-only; a bigger file is corrupt or not ours. */
+const PROVIDER_SIDECAR_MAX_BYTES = 256 * 1024;
+
+/**
+ * `<PI_CODING_AGENT_DIR ?? $HOME/.omp/agent>/provider-events`, resolved per
+ * call so tests/profiles can switch it. Mirrors the local relay extension's
+ * writer (relative or `~`-prefixed agent dirs resolve against HOME).
+ */
+function providerEventsDir(): string {
+	const home = process.env.HOME?.trim() || os.homedir();
+	const agentDir = process.env.PI_CODING_AGENT_DIR?.trim();
+	if (!agentDir) return path.join(home, ".omp", "agent", PROVIDER_EVENTS_DIRNAME);
+	let expanded = agentDir;
+	if (expanded === "~") expanded = home;
+	else if (expanded.startsWith("~/")) expanded = path.join(home, expanded.slice(2));
+	const absolute = path.isAbsolute(expanded) ? path.normalize(expanded) : path.resolve(home, expanded);
+	return path.join(absolute, PROVIDER_EVENTS_DIRNAME);
+}
+
+/**
+ * Sidecar file name for one clientRequestId. Ids are percent-encoded; a
+ * pathological id that would be `.`/`..` or exceed the filesystem name limit
+ * maps to a digest instead. This mirrors the local writer so ids containing
+ * URL-significant characters still resolve to the file it wrote.
+ */
+function providerEventFileName(clientRequestId: string): string {
+	const encoded = encodeURIComponent(clientRequestId);
+	if (encoded !== "." && encoded !== ".." && encoded.length <= 200) return `${encoded}.json`;
+	const digest = new Bun.CryptoHasher("sha256").update(clientRequestId).digest("hex");
+	return `sha256-${digest}.json`;
+}
+
+/** Absolute sidecar path for an id, or undefined when the id cannot name a sidecar. */
+function providerEventFilePath(clientRequestId: string): string | undefined {
+	if (clientRequestId.length === 0 || clientRequestId.length > PROVIDER_EVENT_ID_MAX) return undefined;
+	let name: string;
+	try {
+		name = providerEventFileName(clientRequestId);
+	} catch {
+		// encodeURIComponent throws on lone surrogates a corrupt transcript can carry.
+		return undefined;
+	}
+	const dir = providerEventsDir();
+	const file = path.resolve(dir, name);
+	// Belt and braces beyond percent-encoding: never resolve outside the directory.
+	return path.dirname(file) === dir ? file : undefined;
+}
+
+/**
+ * Forbidden field detector, matching the writer's normalization: bodies, tool
+ * payloads, auth headers and token/DPoP material in any spelling. A sidecar
+ * that carries one is ignored wholesale rather than partially read.
+ */
+function isForbiddenSidecarKey(name: string): boolean {
+	const normalized = name.toLowerCase().replace(/[^a-z0-9]/g, "");
+	if (
+		normalized === "prompt" ||
+		normalized === "response" ||
+		normalized === "content" ||
+		normalized === "messages" ||
+		normalized === "toolargs" ||
+		normalized === "toolresult" ||
+		normalized === "authorization" ||
+		normalized === "body" ||
+		normalized === "requestbody" ||
+		normalized === "responsebody" ||
+		normalized === "apikey" ||
+		normalized === "token" ||
+		normalized === "accesstoken" ||
+		normalized === "credential"
+	) {
+		return true;
+	}
+	return normalized.startsWith("refresh") || normalized.startsWith("dpop");
+}
+
+/** Recursively reject a sidecar carrying a forbidden key (depth-bounded, like the writer's validator). */
+function hasForbiddenSidecarFields(value: unknown, depth = 0): boolean {
+	if (depth > 8) return false;
+	if (Array.isArray(value)) return value.some(item => hasForbiddenSidecarFields(item, depth + 1));
+	const record = sidecarRecord(value);
+	if (!record) return false;
+	for (const [key, item] of Object.entries(record)) {
+		if (isForbiddenSidecarKey(key)) return true;
+		if (hasForbiddenSidecarFields(item, depth + 1)) return true;
+	}
+	return false;
+}
+
+function sidecarString(value: unknown): string | undefined {
+	return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function sidecarNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function sidecarCount(value: unknown): number | undefined {
+	const count = sidecarNumber(value);
+	return count !== undefined && count >= 0 ? count : undefined;
+}
+
+function sidecarRecord(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: undefined;
+}
+
+function readSidecarAccount(value: unknown): TraceProviderAccount | undefined {
+	const record = sidecarRecord(value);
+	if (!record) return undefined;
+	const account: TraceProviderAccount = {};
+	const email = sidecarString(record.email);
+	if (email) account.email = email;
+	const accountId = sidecarString(record.accountId);
+	if (accountId) account.accountId = accountId;
+	const orgId = sidecarString(record.orgId);
+	if (orgId) account.orgId = orgId;
+	const credentialId = sidecarNumber(record.credentialId) ?? sidecarString(record.credentialId);
+	if (credentialId !== undefined) account.credentialId = credentialId;
+	return Object.keys(account).length > 0 ? account : undefined;
+}
+
+function readSidecarServer(record: Record<string, unknown>): TraceProviderServer | undefined {
+	const server: TraceProviderServer = {};
+	// The contract names the event fields `ttftMs`/`durationMs`; accept the
+	// short `ttft`/`duration` aliases too so either writer spelling annotates.
+	const ttft = sidecarCount(record.ttftMs) ?? sidecarCount(record.ttft);
+	if (ttft !== undefined) server.ttft = ttft;
+	const duration = sidecarCount(record.durationMs) ?? sidecarCount(record.duration);
+	if (duration !== undefined) server.duration = duration;
+	const status = sidecarNumber(record.status);
+	if (status !== undefined) server.status = status;
+	const stopReason = sidecarString(record.stopReason);
+	if (stopReason) server.stopReason = stopReason;
+	const errorClass = sidecarString(record.errorClass);
+	if (errorClass) server.errorClass = errorClass;
+	return Object.keys(server).length > 0 ? server : undefined;
+}
+
+function readSidecarUsage(value: unknown): TraceProviderUsage | undefined {
+	const record = sidecarRecord(value);
+	if (!record) return undefined;
+	const input = sidecarCount(record.input);
+	const output = sidecarCount(record.output);
+	const cacheRead = sidecarCount(record.cacheRead);
+	const cacheWrite = sidecarCount(record.cacheWrite);
+	const totalTokens = sidecarCount(record.totalTokens);
+	if (
+		input === undefined ||
+		output === undefined ||
+		cacheRead === undefined ||
+		cacheWrite === undefined ||
+		totalTokens === undefined
+	) {
+		return undefined;
+	}
+	const usage: TraceProviderUsage = { input, output, cacheRead, cacheWrite, totalTokens };
+	const cost = sidecarCount(record.costUsd);
+	if (cost !== undefined) usage.cost = cost;
+	return usage;
+}
+
+/**
+ * Read and validate one sidecar. Undefined for a missing/unreadable file,
+ * malformed JSON, a non-v1 event, a mismatched clientRequestId, or any
+ * body/secret field. Only whitelisted metadata leaves this function; the
+ * parsed object itself never reaches the trace.
+ */
+async function readProviderSidecar(clientRequestId: string): Promise<ProviderSidecar | undefined> {
+	const file = providerEventFilePath(clientRequestId);
+	if (!file) return undefined;
+	let content: string;
+	try {
+		const stat = await fs.lstat(file);
+		if (!stat.isFile() || stat.size <= 0 || stat.size > PROVIDER_SIDECAR_MAX_BYTES) return undefined;
+		content = await fs.readFile(file, "utf8");
+	} catch {
+		return undefined;
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(content);
+	} catch {
+		return undefined;
+	}
+	const record = sidecarRecord(parsed);
+	if (!record) return undefined;
+	if (hasForbiddenSidecarFields(record)) return undefined;
+	const version = record.v;
+	if (version !== undefined && version !== 1) return undefined;
+	const event = record.event;
+	if (event !== undefined && event !== "request.start" && event !== "request.end") return undefined;
+	if (record.clientRequestId !== undefined && record.clientRequestId !== clientRequestId) return undefined;
+
+	const sidecar: ProviderSidecar = {};
+	const provider = sidecarString(record.provider);
+	if (provider) sidecar.provider = provider;
+	const relayRequestId = sidecarString(record.relayRequestId);
+	if (relayRequestId) sidecar.relayRequestId = relayRequestId;
+	const providerRequestId = sidecarString(record.providerRequestId);
+	if (providerRequestId) sidecar.providerRequestId = providerRequestId;
+	sidecar.account = readSidecarAccount(record.account);
+	sidecar.server = readSidecarServer(record);
+	sidecar.serverUsage = readSidecarUsage(record.usage);
+	const hasMetadata =
+		sidecar.provider !== undefined ||
+		sidecar.relayRequestId !== undefined ||
+		sidecar.providerRequestId !== undefined ||
+		sidecar.account !== undefined ||
+		sidecar.server !== undefined ||
+		sidecar.serverUsage !== undefined;
+	return hasMetadata ? sidecar : undefined;
+}
+
+/** Unique client request ids carried by model spans, sorted (fingerprint input). */
+function trackClientRequestIds(tracks: readonly TraceTrack[]): string[] {
+	const ids = new Set<string>();
+	for (const track of tracks) {
+		for (const span of track.spans) {
+			if (span.kind === "model" && span.clientRequestId) ids.add(span.clientRequestId);
+		}
+	}
+	return [...ids].sort();
+}
+
+/**
+ * Bounded freshness key of the provider sidecars that matter to one trace:
+ * `(mtimeMs, size)` per unique clientRequestId, plus `gone`. Unrelated
+ * sidecars in the directory don't churn the ETag, and no file contents are
+ * read (a late write changes mtime/size and misses both memo and ETag).
+ */
+async function providerEventsFingerprintForIds(ids: readonly string[]): Promise<string> {
+	if (ids.length === 0) return "n=0";
+	const parts = await Promise.all(
+		ids.map(async id => {
+			const file = providerEventFilePath(id);
+			if (!file) return `${id.length}@invalid`;
+			try {
+				const stat = await fs.lstat(file);
+				return stat.isFile() ? `${id}@${stat.mtimeMs}:${stat.size}` : `${id}@not-file`;
+			} catch {
+				return `${id}@gone`;
+			}
+		}),
+	);
+	return `n=${ids.length};${parts.join(";")}`;
+}
+
+/** Copy validated sidecar metadata onto the model spans keyed by clientRequestId. */
+async function annotateProviderSidecars(tracks: readonly TraceTrack[]): Promise<void> {
+	const spansById = new Map<string, TraceSpan[]>();
+	for (const track of tracks) {
+		for (const span of track.spans) {
+			if (span.kind !== "model" || !span.clientRequestId) continue;
+			const group = spansById.get(span.clientRequestId);
+			if (group) group.push(span);
+			else spansById.set(span.clientRequestId, [span]);
+		}
+	}
+	await Promise.all(
+		[...spansById].map(async ([clientRequestId, spans]) => {
+			const sidecar = await readProviderSidecar(clientRequestId);
+			if (!sidecar) return;
+			for (const span of spans) {
+				if (sidecar.provider) span.provider = sidecar.provider;
+				if (sidecar.relayRequestId) span.relayRequestId = sidecar.relayRequestId;
+				if (sidecar.providerRequestId) span.providerRequestId = sidecar.providerRequestId;
+				if (sidecar.account) span.account = sidecar.account;
+				if (sidecar.server) span.server = sidecar.server;
+				if (sidecar.serverUsage) span.serverUsage = sidecar.serverUsage;
+			}
+		}),
+	);
+}
+
+// ---------------------------------------------------------------------------
 // Recursive track tree
 
 /** Strip the transcript extension (`.jsonl` / `.jsonl.gz`). */
@@ -797,15 +1111,19 @@ function linkChildTracks(scan: TrackScan, childrenById: ReadonlyMap<string, Trac
 
 // Single-entry memo: the dashboard polls one open trace every 15s. Keyed on
 // the root file's mtime PLUS a fingerprint of the child-transcript SET under
-// the root's artifacts tree (one cheap readdir+stat walk, no parse). A
-// high-water mark alone is blind to deletions and to older-mtime
-// replacements, so the fingerprint encodes every child's (name, mtimeMs)
-// pair: any append, delete, rename, or content swap changes the key and the
-// memo misses. Membership diffs are bounded (depth + file count caps) so a
-// pathological artifacts tree cannot blow the key.
+// the root's artifacts tree (one cheap readdir+stat walk, no parse) and the
+// provider sidecars of the trace's own client request ids. A high-water mark
+// alone is blind to deletions and to older-mtime replacements, so the
+// fingerprint encodes every child's (name, mtimeMs) pair: any append, delete,
+// rename, or content swap changes the key and the memo misses. Membership
+// diffs are bounded (depth + file count caps) so a pathological artifacts
+// tree cannot blow the key; the sidecar fingerprint is bounded by the trace's
+// request count, so an ever-growing provider-events directory costs nothing.
 interface TraceMemoEntry {
 	mtimeMs: number;
 	childFingerprint: string;
+	/** Sidecar (mtimeMs, size) state at build time; `n=0` for traces without ids. */
+	providerFingerprint: string;
 	trace: SessionTrace;
 }
 
@@ -848,35 +1166,58 @@ async function childTranscriptsFingerprint(rootFile: string, depth = 0): Promise
 	return [`n=${transcriptNames.length}`, ...childParts].join(",");
 }
 
-/** Freshness of a root trace: root mtime+size plus the child-transcript set fingerprint. */
+/**
+ * Freshness of a root trace: root mtime+size, the child-transcript set
+ * fingerprint, and the provider metadata sidecars of its requests.
+ */
 export interface TraceFingerprint {
 	rootMtimeMs: number;
 	rootSize: number;
 	childFingerprint: string;
+	/**
+	 * Sidecar state for the trace's client request ids. Empty when the ids are
+	 * not known yet (a pre-build check with no memoized trace); the builder
+	 * then recomputes it from the ids it parses.
+	 */
+	providerFingerprint: string;
 }
 
 /**
  * Compact wire ETag key. The raw child fingerprint is unbounded — a
  * subagent-heavy session can produce tens of kilobytes of `name@mtime` pairs.
  * Sending that string back in `If-None-Match` exceeds Bun's 16 KiB request
- * header limit (HTTP 431), so hash it to a fixed-size key first. Root size is
- * part of the key because a coarse mtime can miss an append.
+ * header limit (HTTP 431), so hash it (with the sidecar state) to a
+ * fixed-size key first. Root size is part of the key because a coarse mtime
+ * can miss an append.
  */
-function traceEtagKey(rootMtimeMs: number, rootSize: number, childFingerprint: string): string {
-	const digest = new Bun.CryptoHasher("sha256").update(childFingerprint).digest("hex");
-	return `${rootMtimeMs}:${rootSize}:${digest}`;
+function traceEtagKey(
+	rootMtimeMs: number,
+	rootSize: number,
+	childFingerprint: string,
+	providerFingerprint: string,
+): string {
+	const hasher = new Bun.CryptoHasher("sha256");
+	hasher.update(childFingerprint);
+	hasher.update("\u0000");
+	hasher.update(providerFingerprint);
+	return `${rootMtimeMs}:${rootSize}:${hasher.digest("hex")}`;
 }
 
 /** Build the wire ETag from a fingerprint already computed by the caller. */
 export function traceEtagForFingerprint(fingerprint: TraceFingerprint): string {
-	return traceEtagKey(fingerprint.rootMtimeMs, fingerprint.rootSize, fingerprint.childFingerprint);
+	return traceEtagKey(
+		fingerprint.rootMtimeMs,
+		fingerprint.rootSize,
+		fingerprint.childFingerprint,
+		fingerprint.providerFingerprint,
+	);
 }
 
 /** Stat the root and walk its child transcripts (readdir+stat, no parse). */
 async function readTraceFingerprint(resolved: string): Promise<TraceFingerprint> {
 	const stat = await fs.stat(resolved);
 	const childFingerprint = await childTranscriptsFingerprint(resolved);
-	return { rootMtimeMs: stat.mtimeMs, rootSize: stat.size, childFingerprint };
+	return { rootMtimeMs: stat.mtimeMs, rootSize: stat.size, childFingerprint, providerFingerprint: "" };
 }
 
 /**
@@ -887,7 +1228,18 @@ async function readTraceFingerprint(resolved: string): Promise<TraceFingerprint>
  */
 export async function traceFingerprintForEtag(fileParam: string): Promise<TraceFingerprint | undefined> {
 	try {
-		return await readTraceFingerprint(resolveSessionPath(fileParam));
+		const resolved = resolveSessionPath(fileParam);
+		const fingerprint = await readTraceFingerprint(resolved);
+		// Client request ids are only knowable before parsing through the
+		// memoized trace; without one, a conditional poll revalidates by
+		// rebuilding (safe, just not free).
+		const memo = traceMemo?.file === resolved ? traceMemo.entry : undefined;
+		if (memo) {
+			fingerprint.providerFingerprint = await providerEventsFingerprintForIds(
+				trackClientRequestIds(memo.trace.tracks),
+			);
+		}
+		return fingerprint;
 	} catch {
 		return undefined;
 	}
@@ -907,15 +1259,22 @@ export async function buildSessionTrace(fileParam: string, fingerprint?: TraceFi
 	// alike): the post-build race guard compares against this, so a child
 	// append landing mid-parse is detected even on first builds and
 	// memo-less rebuilds, where no prior fingerprint exists to compare.
-	const {
-		rootMtimeMs,
-		rootSize,
-		childFingerprint: preChildFingerprint,
-	} = fingerprint ?? (await readTraceFingerprint(resolved));
+	const preFingerprint = fingerprint ?? (await readTraceFingerprint(resolved));
+	const { rootMtimeMs, rootSize, childFingerprint: preChildFingerprint } = preFingerprint;
+	// The caller's pre-build check cannot know the request ids without the
+	// memo, so when it left the sidecar state empty, derive it from the
+	// memoized trace for this reuse decision only.
+	const preProviderFingerprint =
+		preFingerprint.providerFingerprint ||
+		(memo ? await providerEventsFingerprintForIds(trackClientRequestIds(memo.trace.tracks)) : "");
 	if (memo && memo.mtimeMs === rootMtimeMs) {
 		// Equality, not <=: a LOWER mark (delete/older-mtime replace) is
-		// also stale — only an identical child set may reuse the trace.
-		if (preChildFingerprint === memo.childFingerprint) return memo.trace;
+		// also stale — only an identical child set may reuse the trace. The
+		// sidecar key covers a late provider-metadata write that leaves the
+		// transcripts untouched.
+		if (preChildFingerprint === memo.childFingerprint && preProviderFingerprint === memo.providerFingerprint) {
+			return memo.trace;
+		}
 	}
 
 	const tracks: TraceTrack[] = [];
@@ -924,6 +1283,14 @@ export async function buildSessionTrace(fileParam: string, fingerprint?: TraceFi
 	if (!rootScan) {
 		throw Object.assign(new Error(`ENOENT: session not found: ${resolved}`), { code: "ENOENT" });
 	}
+	// Provider metadata: fingerprint the sidecars BEFORE reading them. A
+	// sidecar landing mid-read then changes the post-read fingerprint, so the
+	// ETag below deliberately describes the pre-read state and the next poll
+	// rebuilds instead of 304ing an under-annotated trace.
+	const clientRequestIds = trackClientRequestIds(tracks);
+	const providerFingerprintBefore = await providerEventsFingerprintForIds(clientRequestIds);
+	await annotateProviderSidecars(tracks);
+	const providerRaced = (await providerEventsFingerprintForIds(clientRequestIds)) !== providerFingerprintBefore;
 	// Re-collect the fingerprint AFTER the parse: a child append landing
 	// between the pre-build check and now would otherwise be baked into
 	// neither the trace nor the key.
@@ -937,19 +1304,21 @@ export async function buildSessionTrace(fileParam: string, fingerprint?: TraceFi
 	// key guarantees the next conditional poll misses (filesystem moved on)
 	// and rebuilds — at most one stale response per race, never an
 	// indefinitely cached one. Unraced builds use the post-build key, which
-	// equals the pre-build key by construction.
+	// equals the pre-build key by construction. The provider key is the
+	// pre-read state for the same reason; a mid-read sidecar write is exactly
+	// what makes providerRaced force a rebuild next poll.
 	const etagFingerprint = raced || rootChanged ? preChildFingerprint : childFingerprint;
 	const trace = assembleSessionTrace(
 		rootScan,
 		tracks,
 		scans,
 		rootMtimeMs,
-		traceEtagKey(rootMtimeMs, rootSize, etagFingerprint),
+		traceEtagKey(rootMtimeMs, rootSize, etagFingerprint, providerFingerprintBefore),
 	);
-	if (!raced && !rootChanged) {
+	if (!raced && !rootChanged && !providerRaced) {
 		traceMemo = {
 			file: resolved,
-			entry: { mtimeMs: rootMtimeMs, childFingerprint, trace },
+			entry: { mtimeMs: rootMtimeMs, childFingerprint, providerFingerprint: providerFingerprintBefore, trace },
 		};
 	}
 	return trace;
