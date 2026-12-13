@@ -220,6 +220,53 @@ describe("antigravity-cli replayPrompt", () => {
 		expect(last?.type === "text" && last.text).toContain("latest user request in the checkpoint");
 	});
 
+	it("keeps the compaction summary core and elides its archived history", () => {
+		const summary: UserMessage = {
+			role: "user",
+			compactionSummary: true,
+			content: [
+				{ type: "text", text: "Prior model work/tool state available.\n<summary>CORE_SUMMARY</summary>" },
+				{ type: "text", text: "x".repeat(200_000) },
+			],
+			timestamp: 0,
+		};
+		const blocks = replayPrompt([summary, ...turn(), user("continue")]);
+		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+		expect(text).toContain("CORE_SUMMARY");
+		expect(text).not.toContain("x".repeat(1_000));
+		expect(blocks.at(-1)).toEqual({ type: "text", text: "continue" });
+		expect(Buffer.byteLength(text, "utf8")).toBeLessThan(150_000);
+	});
+
+	it("elides oversized tool output instead of rejecting the replay", () => {
+		const messages = [
+			user("check foo"),
+			assistantMessage([{ type: "toolCall", id: "agy_1", name: "read", arguments: { path: "foo" } }]),
+			toolResultMessage("agy_1", "x".repeat(200_000)),
+			assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" }),
+			user("continue"),
+		];
+		const blocks = replayPrompt(messages);
+		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+		expect(text).toContain("[tool output elided to fit the Antigravity CLI replay budget]");
+		expect(text).not.toContain("x".repeat(1_000));
+		expect(blocks.at(-1)).toEqual({ type: "text", text: "continue" });
+		expect(Buffer.byteLength(text, "utf8")).toBeLessThan(150_000);
+	});
+
+	it("truncates oversized text history and keeps the trailing input intact", () => {
+		const messages = [
+			user("y".repeat(180_000)),
+			assistantMessage([{ type: "text", text: "long answer".repeat(10_000) }], { stopReason: "stop" }),
+			user("latest request"),
+		];
+		const blocks = replayPrompt(messages);
+		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+		expect(text).toContain("truncated to fit the Antigravity CLI replay budget");
+		expect(blocks.at(-1)).toEqual({ type: "text", text: "latest request" });
+		expect(Buffer.byteLength(text, "utf8")).toBeLessThan(150_000);
+	});
+
 	it("sends trailing input after the checkpoint without a resume instruction", () => {
 		const blocks = replayPrompt([...turn(), user("commit and push the changes")]);
 

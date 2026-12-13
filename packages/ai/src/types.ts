@@ -1575,6 +1575,8 @@ export interface UserMessage {
 	duringLiveCall?: true;
 	/** True when the provider delivered this steer into the response it was streaming (`response.steer`). Display-only; never sent. */
 	liveSteered?: boolean;
+	/** This message is the rendered compaction summary of earlier history. */
+	compactionSummary?: true;
 	/** Timestamp of a client-side history rewrite represented by this message. */
 	historyRewriteAt?: number;
 	/** Who initiated this message for billing/attribution semantics. */

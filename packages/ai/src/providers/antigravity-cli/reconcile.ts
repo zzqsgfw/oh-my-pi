@@ -146,61 +146,236 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 	return typeof prior.omitted === "number" && current.omitted === prior.omitted + dropped;
 }
 
+/** One labelled history message in a replay checkpoint. */
+interface ReplayHistoryEntry {
+	tag: string;
+	attrs: string;
+	parts: ContentBlock[];
+	/** Rendered compaction summary: keep its core text ahead of every other message. */
+	summary?: boolean;
+}
+
+const REPLAY_ELISION_TOOL = "[tool output elided to fit the Antigravity CLI replay budget]";
+const REPLAY_MARKER_RESERVE = 256;
+const REPLAY_ELISION_THINKING = "[thinking elided to fit the Antigravity CLI replay budget]";
+const REPLAY_TRUNCATION_SUFFIX = "\n… [truncated to fit the Antigravity CLI replay budget]";
+
+function textBytes(blocks: readonly ContentBlock[]): number {
+	let bytes = 0;
+	for (const block of blocks) if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
+	return bytes;
+}
+
+function entryBytes(entry: ReplayHistoryEntry): number {
+	// Opening/closing tags are separate text blocks; account for their framing
+	// exactly as the emitted replay does (textBytes adds +2 per text block).
+	return (
+		Buffer.byteLength(`<${entry.tag}${entry.attrs}>`, "utf8") +
+		Buffer.byteLength(`</${entry.tag}>`, "utf8") +
+		textBytes(entry.parts) +
+		4
+	);
+}
+
+function historyBytes(entries: readonly ReplayHistoryEntry[]): number {
+	let bytes = 0;
+	for (const entry of entries) bytes += entryBytes(entry);
+	return bytes;
+}
+
+/** Content blocks for one history message, without its enclosing tag. */
+function replayMessageParts(message: Message): ContentBlock[] {
+	if (typeof message.content === "string") return [{ type: "text", text: message.content }];
+	const parts: ContentBlock[] = [];
+	for (const part of message.content) {
+		switch (part.type) {
+			case "text":
+				parts.push({ type: "text", text: part.text });
+				break;
+			case "image":
+				parts.push({ type: "image", data: part.data, mimeType: part.mimeType });
+				break;
+			case "thinking":
+				parts.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
+				break;
+			case "toolCall":
+				parts.push({
+					type: "text",
+					text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
+				});
+				break;
+		}
+	}
+	return parts;
+}
+
+/**
+ * Shrink history until the text budget fits. Tool results and thinking go
+ * first (oldest first), then oversized text is truncated, then the oldest
+ * messages are dropped wholesale. The trailing input is never touched.
+ */
+function shrinkReplayHistory(entries: ReplayHistoryEntry[], budget: number): { dropped: number; elided: boolean } {
+	let bytes = historyBytes(entries);
+	let elided = false;
+	if (bytes <= budget) return { dropped: 0, elided };
+
+	// The rendered compaction summary is the compressed form of everything
+	// before it. Keep its core text; archived retained prompts/frames are the
+	// first thing to go when the replay budget is tight.
+	for (const entry of entries) {
+		if (bytes <= budget) break;
+		if (!entry.summary) continue;
+		const core = entry.parts.find((part): part is Extract<ContentBlock, { type: "text" }> => part.type === "text");
+		if (entry.parts.length <= 1 && core !== undefined) continue;
+		const before = entryBytes(entry);
+		entry.parts = core === undefined ? [] : [core];
+		bytes -= before - entryBytes(entry);
+		elided = true;
+	}
+
+	// 1. Tool results: their bodies dominate a long coding transcript and the
+	//    model rarely needs old command output verbatim.
+	for (const entry of entries) {
+		if (bytes <= budget) break;
+		if (entry.summary || entry.tag !== "tool_result") continue;
+		const before = entryBytes(entry);
+		const keptImages = entry.parts.filter(
+			(part): part is Extract<ContentBlock, { type: "image" }> => part.type === "image",
+		);
+		entry.parts = [{ type: "text", text: REPLAY_ELISION_TOOL }, ...keptImages];
+		bytes -= before - entryBytes(entry);
+		elided = true;
+	}
+
+	// 2. Reasoning text is history, not a required instruction.
+	for (const entry of entries) {
+		if (bytes <= budget) break;
+		if (entry.summary) continue;
+		for (let index = 0; index < entry.parts.length; index++) {
+			const part = entry.parts[index];
+			if (part?.type !== "text" || !part.text.startsWith("<thinking>")) continue;
+			const before = entryBytes(entry);
+			entry.parts[index] = { type: "text", text: REPLAY_ELISION_THINKING };
+			bytes -= before - entryBytes(entry);
+			elided = true;
+			if (bytes <= budget) break;
+		}
+	}
+
+	// 3. Old tool-call arguments and long text messages. The summary core is
+	//    truncated only after every ordinary message has been trimmed.
+	for (const summaryPass of [false, true]) {
+		for (const limit of [16_384, 4_096, 1_024]) {
+			for (const entry of entries) {
+				if (bytes <= budget) break;
+				if ((entry.summary === true) !== summaryPass) continue;
+				for (let index = 0; index < entry.parts.length; index++) {
+					const part = entry.parts[index];
+					if (part?.type !== "text") continue;
+					const partBytes = Buffer.byteLength(part.text, "utf8");
+					if (partBytes <= limit) continue;
+					const before = entryBytes(entry);
+					const cut = Math.max(0, limit - Buffer.byteLength(REPLAY_TRUNCATION_SUFFIX, "utf8"));
+					entry.parts[index] = { type: "text", text: `${part.text.slice(0, cut)}${REPLAY_TRUNCATION_SUFFIX}` };
+					bytes -= before - entryBytes(entry);
+					elided = true;
+					if (bytes <= budget) break;
+				}
+			}
+		}
+	}
+
+	// 4. Last resort: drop the oldest ordinary messages first; the summary is
+	//    the final thing removed, because it is the only compressed context.
+	let dropped = 0;
+	for (const keepSummary of [true, false]) {
+		while (bytes > budget) {
+			const index = entries.findIndex(entry => (entry.summary === true) !== keepSummary);
+			if (index < 0) break;
+			const removed = entries.splice(index, 1)[0]!;
+			bytes -= entryBytes(removed);
+			dropped++;
+			elided = true;
+		}
+	}
+	return { dropped, elided };
+}
+
 /**
  * Replay earlier turns as labelled history, then send trailing input directly. A replay without
  * trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy to resume that turn.
- * Reject oversized replay instead of letting agy silently truncate its tail.
+ * Oversized history is elided/truncated inside the 150 KB budget instead of being rejected, so an
+ * existing omp session keeps running without an agy-side restart; the trailing input is never cut.
  */
 export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
 	const blocks: ContentBlock[] = [];
 	if (split > 0) {
-		blocks.push({ type: "text", text: prompt.render(transcriptTemplate, {}) });
-		for (const message of replay.slice(0, split)) {
-			const tag = message.role === "toolResult" ? "tool_result" : message.role;
-			const attrs =
+		const header = prompt.render(transcriptTemplate, {});
+		const footer = "</conversation-checkpoint>";
+		const resume = split === replay.length ? prompt.render(resumeTurnTemplate, {}) : undefined;
+		const trailing: ContentBlock[] = [];
+		for (const message of replay.slice(split)) {
+			if (isInputMessage(message)) trailing.push(...inputBlocks(message));
+		}
+		const fixedBytes =
+			textBytes([
+				{ type: "text", text: header },
+				{ type: "text", text: footer },
+			]) +
+			(resume === undefined ? 0 : Buffer.byteLength(resume, "utf8") + 2) +
+			textBytes(trailing);
+		const entries: ReplayHistoryEntry[] = replay.slice(0, split).map(message => ({
+			tag: message.role === "toolResult" ? "tool_result" : message.role,
+			attrs:
 				message.role === "toolResult"
 					? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
-					: "";
-			blocks.push({ type: "text", text: `<${tag}${attrs}>` });
-			if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
-			else
-				for (const part of message.content) {
-					switch (part.type) {
-						case "text":
-							blocks.push({ type: "text", text: part.text });
-							break;
-						case "image":
-							blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
-							break;
-						case "thinking":
-							blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
-							break;
-						case "toolCall":
-							blocks.push({
-								type: "text",
-								text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
-							});
-							break;
-					}
-				}
-			blocks.push({ type: "text", text: `</${tag}>` });
+					: "",
+			parts: replayMessageParts(message),
+			...(message.role === "user" && message.compactionSummary === true ? { summary: true } : {}),
+		}));
+		// Reserve room for the elision marker prepended after shrinking.
+		const budget = REPLAY_TEXT_LIMIT - fixedBytes - REPLAY_MARKER_RESERVE;
+		const shrink = budget > 0 ? shrinkReplayHistory(entries, budget) : { dropped: entries.length, elided: true };
+		if (shrink.dropped > 0)
+			entries.unshift({
+				tag: "history",
+				attrs: "",
+				parts: [
+					{
+						type: "text",
+						text: `[${shrink.dropped} earlier messages elided to fit the Antigravity CLI replay budget]`,
+					},
+				],
+			});
+		else if (shrink.elided)
+			entries.unshift({
+				tag: "history",
+				attrs: "",
+				parts: [
+					{ type: "text", text: "[earlier history elided or truncated to fit the Antigravity CLI replay budget]" },
+				],
+			});
+		const bytes = fixedBytes + historyBytes(entries);
+		if (bytes > REPLAY_TEXT_LIMIT) {
+			throw new Error(
+				`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit even after eliding history; the prompt was not sent.`,
+			);
 		}
-		blocks.push({ type: "text", text: "</conversation-checkpoint>" });
-		if (split === replay.length) blocks.push({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
-	}
-	for (const message of replay.slice(split)) {
-		if (isInputMessage(message)) blocks.push(...inputBlocks(message));
-	}
-	let bytes = 0;
-	for (const block of blocks) {
-		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
-	}
-	if (bytes > REPLAY_TEXT_LIMIT) {
-		throw new Error(
-			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
-		);
+		blocks.push({ type: "text", text: header });
+		for (const entry of entries) {
+			blocks.push({ type: "text", text: `<${entry.tag}${entry.attrs}>` });
+			blocks.push(...entry.parts);
+			blocks.push({ type: "text", text: `</${entry.tag}>` });
+		}
+		blocks.push({ type: "text", text: footer });
+		if (resume !== undefined) blocks.push({ type: "text", text: resume });
+		blocks.push(...trailing);
+	} else {
+		for (const message of replay) {
+			if (isInputMessage(message)) blocks.push(...inputBlocks(message));
+		}
 	}
 	return blocks;
 }
