@@ -29,6 +29,7 @@ import {
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	PREWALK_PLAN_MESSAGE_TYPE,
 	REWIND_REPORT_MESSAGE_TYPE,
+	USER_INTERRUPT_LABEL,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
@@ -1041,6 +1042,18 @@ export function buildBranchContext(
 			if (message.stopReason !== "aborted" && message.stopReason !== "error") continue;
 			const next = messages[i + 1];
 			if (next?.role === "custom" && next.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) continue;
+			// A zero-output human interrupt is a withdrawal of the prompt it was
+			// answering: the user cancelled before the model produced anything, then
+			// usually re-sent a refined request. Keep the prompt in the journal and
+			// transcript, but leave it out of the provider context — otherwise the
+			// next turn replays several consecutive user messages and the model can
+			// answer an abandoned draft (or the turn before it). Parent-agent kills
+			// are not human withdrawals; their prompt stays.
+			const withdrawnPrompt =
+				message.stopReason === "aborted" &&
+				message.errorMessage === USER_INTERRUPT_LABEL &&
+				message.content.length === 0 &&
+				(message.usage?.output ?? 0) === 0;
 			// A failed turn that emitted tool calls persists paired synthetic
 			// tool_result placeholders after it. Dropping only the assistant would
 			// strand those results with no preceding tool_use — a shape providers
@@ -1050,6 +1063,7 @@ export function buildBranchContext(
 				if (block.type === "toolCall") droppedToolCallIds.add(block.id);
 			}
 			messages.splice(i, 1);
+			if (withdrawnPrompt && messages[i - 1]?.role === "user") messages.splice(i - 1, 1);
 			if (droppedToolCallIds.size > 0) {
 				for (let j = messages.length - 1; j >= i; j--) {
 					const candidate = messages[j];
