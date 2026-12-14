@@ -122,7 +122,7 @@ describe("SelectorController session replacement overlay", () => {
 		picker.onSelect(session);
 		await resumeStarted.promise;
 
-		expect(handleResume).toHaveBeenCalledWith(session.path, { followContinuation: true });
+		expect(handleResume).toHaveBeenCalledWith(session.path);
 		expect(close).not.toHaveBeenCalled();
 
 		// Mounted until resume finishes, but locked against a second selection.

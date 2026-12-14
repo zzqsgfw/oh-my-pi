@@ -2184,7 +2184,12 @@ export class SelectorController {
 				? (query: string, sessionIds?: ReadonlySet<string>) =>
 						historyStorage.matchingSessionExcerpts(query, 200, sessionIds)
 				: undefined;
-			onSelectSession = session => this.handleResumeSession(session.path, { followContinuation: true });
+			// The picker lists session files individually and the highlighted row is
+			// what the user asked for: open exactly that file. Continuation copies
+			// (a session that had to move to a sibling file) stay listed as their
+			// own rows instead of being followed implicitly, so a session whose
+			// conversation continued elsewhere does not silently redirect.
+			onSelectSession = session => this.handleResumeSession(session.path);
 			selectorOptions = {
 				onDelete: async session => {
 					if (!(await this.#detachActiveSessionBeforeDeletion(session.path))) {
