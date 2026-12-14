@@ -45,6 +45,7 @@ import {
 import chalk from "@oh-my-pi/pi-utils/chalk";
 
 import { requestSupervisedRestart } from "../cli/restart-supervisor";
+import { setLiveRestartHandler } from "./live-restart";
 import type { CollabGuestLink } from "../collab/guest";
 import { CollabController } from "../collab/controller";
 import type { CollabHost } from "../collab/host";
@@ -1731,6 +1732,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	) {
 		this.session = session;
 		this.sessionManager = session.sessionManager;
+		// The external `omp debug restart <pid>` control path re-execs this
+		// process in place through the same `/restart` teardown.
+		setLiveRestartHandler(() => this.restart());
 		registerResumeHintOnExit(() => this.sessionManager.getSessionId());
 		this.settings = session.settings;
 		this.#ownsStartedUi = frame?.shell.host !== undefined;
@@ -2153,9 +2157,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 		const thinkingLevel = resolveConfiguredThinkingLevel(model, thinking);
 		const fastTier = this.session.configuredFastTier(model);
-		const speed = modelHasServiceTier(model)
-			? serviceTierSpeed(this.session.effectiveServiceTier(model))
-			: undefined;
+		const speed = modelHasServiceTier(model) ? serviceTierSpeed(this.session.effectiveServiceTier(model)) : undefined;
 		const autoCompact = this.session.autoCompactionEnabled;
 		const compaction = autoCompact
 			? statusLineHost.computeCompactionBoundaries(this.session, contextWindow, model)

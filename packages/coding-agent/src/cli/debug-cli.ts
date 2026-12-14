@@ -41,6 +41,10 @@ export async function runDebugCommand(args: DebugCommandArgs): Promise<void> {
 			return;
 		}
 		if (!result.ok) throw new Error(`omp debug ${result.action} failed in the target: ${result.error}`);
+		if (result.action === "restart") {
+			process.stdout.write(`${chalk.green("restart:")} ${result.summary ?? "in-place restart scheduled"}\n`);
+			return;
+		}
 		process.stdout.write(`${chalk.green(`${result.action} saved:`)} ${result.path}\n`);
 		if (result.summary) process.stdout.write(`${result.summary}\n`);
 	} catch (error) {

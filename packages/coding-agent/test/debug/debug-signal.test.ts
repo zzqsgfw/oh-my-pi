@@ -13,6 +13,7 @@ import {
 	parseDebugResult,
 } from "@oh-my-pi/pi-coding-agent/debug/debug-request";
 import { type DebugActionRunner, handleDebugSignal } from "@oh-my-pi/pi-coding-agent/debug/debug-signal";
+import { setLiveRestartHandler } from "@oh-my-pi/pi-coding-agent/modes/live-restart";
 import { parseCpuProfile } from "@oh-my-pi/pi-coding-agent/utils/cpuprofile";
 import { isPidAlive, TempDir } from "@oh-my-pi/pi-utils";
 
@@ -69,7 +70,7 @@ describe("handleDebugSignal", () => {
 			pid: PID,
 			dir,
 			reportsDir,
-			runners: { profile: runner, report: runner, memory: runner },
+			runners: { profile: runner, report: runner, memory: runner, restart: runner },
 		});
 
 		expect(seen).toEqual([`memory:${reportsDir}`]);
@@ -95,6 +96,23 @@ describe("handleDebugSignal", () => {
 		expect(done && !done.ok && done.error).toContain("unknown debug action");
 	});
 
+	it("restart acknowledges the request, then runs the registered live restart handler", async () => {
+		await fs.mkdir(dir, { recursive: true });
+		await Bun.write(debugRequestPath(PID, dir), JSON.stringify({ action: "restart", id: "req-3" }));
+		let restarted = false;
+		setLiveRestartHandler(async () => {
+			restarted = true;
+		});
+		try {
+			const result = await handleDebugSignal({ pid: PID, dir, reportsDir });
+			expect(result).toMatchObject({ ok: true, action: "restart", id: "req-3" });
+			for (let i = 0; i < 50 && !restarted; i++) await Bun.sleep(5);
+			expect(restarted).toBe(true);
+		} finally {
+			setLiveRestartHandler(undefined);
+		}
+	});
+
 	it("reports a failing action with its name and error", async () => {
 		const failing: DebugActionRunner = async () => {
 			throw new Error("boom");
@@ -105,7 +123,7 @@ describe("handleDebugSignal", () => {
 			pid: PID,
 			dir,
 			reportsDir,
-			runners: { profile: failing, report: failing, memory: failing },
+			runners: { profile: failing, report: failing, memory: failing, restart: failing },
 		});
 		expect(await readDone()).toEqual({ ok: false, action: "report", error: "boom" });
 	});
@@ -118,7 +136,7 @@ describe("handleDebugSignal", () => {
 			await gate.promise;
 			return { path: "/slow" };
 		};
-		const runners = { profile: slow, report: slow, memory: slow };
+		const runners = { profile: slow, report: slow, memory: slow, restart: slow };
 		await fs.mkdir(dir, { recursive: true });
 		await Bun.write(debugRequestPath(PID, dir), JSON.stringify({ action: "report", id: "first" }));
 		const first = handleDebugSignal({ pid: PID, dir, reportsDir, runners });

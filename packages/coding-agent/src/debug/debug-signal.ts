@@ -27,6 +27,7 @@ import {
 	debugRequestPath,
 	parseDebugRequest,
 } from "./debug-request";
+import { hasLiveRestartHandler, requestLiveRestart } from "../modes/live-restart";
 import { type CpuProfile, captureCpuProfile, collectMemoryStats } from "./profiler";
 import { snapshotAgents } from "./agents";
 import { createReportBundle, type ReportBundleOptions } from "./report-bundle";
@@ -94,6 +95,11 @@ export async function handleDebugSignal(options: DebugSignalOptions = {}): Promi
 		logger.error("Failed to write debug action result", { err: error });
 	} finally {
 		running = undefined;
+	}
+	if (action === "restart" && result.ok) {
+		// The result file is durable now; replace the image in place (same PID,
+		// TTY and parent shell) through the mode's `/restart` teardown.
+		void requestLiveRestart().catch(error => logger.error("Live restart failed", { err: String(error) }));
 	}
 	return result;
 }
@@ -226,8 +232,20 @@ async function runMemory(_request: DebugRequest, reportsDir: string): Promise<De
 	};
 }
 
+/**
+ * Mark the request finished; the process re-execs right after the result file
+ * is written so the caller receives its ack before the old image is replaced.
+ */
+const runRestart: DebugActionRunner = async () => {
+	if (!hasLiveRestartHandler()) {
+		throw new Error("this process has no interactive omp session to restart");
+	}
+	return { path: "", summary: "in-place restart scheduled" };
+};
+
 const DEBUG_ACTION_RUNNERS: Readonly<Record<DebugAction, DebugActionRunner>> = {
 	profile: runProfile,
 	report: runReport,
 	memory: runMemory,
+	restart: runRestart,
 };

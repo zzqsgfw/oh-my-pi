@@ -13,7 +13,7 @@ export default class Debug extends Command {
 	static args = {
 		action: Args.string({
 			description:
-				"profile (main thread + every subagent worker), report (the /debug dump bundle), or memory (memory stats + bundle)",
+				"profile (main thread + every subagent worker), report (the /debug dump bundle), memory (memory stats + bundle), or restart (re-exec the session in place)",
 			required: true,
 			options: [...DEBUG_ACTIONS],
 		}),
@@ -33,6 +33,7 @@ export default class Debug extends Command {
 		"omp debug profile 12345 --seconds 3",
 		"omp debug report 12345",
 		"omp debug memory 12345 --json",
+		"omp debug restart 12345",
 	];
 
 	async run(): Promise<void> {
