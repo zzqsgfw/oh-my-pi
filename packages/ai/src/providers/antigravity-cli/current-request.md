@@ -1,0 +1,1 @@
+The checkpoint above is history: your last assistant reply in it was already delivered to the user. The <user> block below is the current request. Answer that request; do not restate, repeat, or continue the previous assistant reply.

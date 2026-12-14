@@ -14,6 +14,7 @@ import type {
 } from "../../types";
 import { flattenFallbackMediaBlocks } from "../vision-guard";
 import type { McpContent, McpToolOutput } from "./mcp-bridge";
+import currentRequestTemplate from "./current-request.md" with { type: "text" };
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
 import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
 import toolResultBlockTemplate from "./tool-result-block.md" with { type: "text" };
@@ -319,12 +320,15 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 		for (const message of replay.slice(split)) {
 			if (isInputMessage(message)) trailing.push(...inputBlocks(message));
 		}
+		const currentRequest = trailing.length > 0 ? prompt.render(currentRequestTemplate, {}) : undefined;
 		const fixedBytes =
 			textBytes([
 				{ type: "text", text: header },
 				{ type: "text", text: footer },
 			]) +
 			(resume === undefined ? 0 : Buffer.byteLength(resume, "utf8") + 2) +
+			(currentRequest === undefined ? 0 : Buffer.byteLength(currentRequest, "utf8") + 2) +
+			(trailing.length === 0 ? 0 : Buffer.byteLength("<user></user>", "utf8")) +
 			textBytes(trailing);
 		const entries: ReplayHistoryEntry[] = replay.slice(0, split).map(message => ({
 			tag: message.role === "toolResult" ? "tool_result" : message.role,
@@ -371,7 +375,14 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 		}
 		blocks.push({ type: "text", text: footer });
 		if (resume !== undefined) blocks.push({ type: "text", text: resume });
-		blocks.push(...trailing);
+		if (currentRequest !== undefined) {
+			blocks.push({ type: "text", text: currentRequest });
+			blocks.push({ type: "text", text: "<user>" });
+			blocks.push(...trailing);
+			blocks.push({ type: "text", text: "</user>" });
+		} else {
+			blocks.push(...trailing);
+		}
 	} else {
 		for (const message of replay) {
 			if (isInputMessage(message)) blocks.push(...inputBlocks(message));

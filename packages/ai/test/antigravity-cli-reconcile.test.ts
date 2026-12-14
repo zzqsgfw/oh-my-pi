@@ -234,7 +234,9 @@ describe("antigravity-cli replayPrompt", () => {
 		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
 		expect(text).toContain("CORE_SUMMARY");
 		expect(text).not.toContain("x".repeat(1_000));
-		expect(blocks.at(-1)).toEqual({ type: "text", text: "continue" });
+		expect(blocks.at(-3)).toEqual({ type: "text", text: "<user>" });
+		expect(blocks.at(-2)).toEqual({ type: "text", text: "continue" });
+		expect(blocks.at(-1)).toEqual({ type: "text", text: "</user>" });
 		expect(Buffer.byteLength(text, "utf8")).toBeLessThan(150_000);
 	});
 
@@ -250,7 +252,8 @@ describe("antigravity-cli replayPrompt", () => {
 		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
 		expect(text).toContain("[tool output elided to fit the Antigravity CLI replay budget]");
 		expect(text).not.toContain("x".repeat(1_000));
-		expect(blocks.at(-1)).toEqual({ type: "text", text: "continue" });
+		expect(blocks.at(-2)).toEqual({ type: "text", text: "continue" });
+		expect(blocks.at(-1)).toEqual({ type: "text", text: "</user>" });
 		expect(Buffer.byteLength(text, "utf8")).toBeLessThan(150_000);
 	});
 
@@ -263,14 +266,24 @@ describe("antigravity-cli replayPrompt", () => {
 		const blocks = replayPrompt(messages);
 		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
 		expect(text).toContain("truncated to fit the Antigravity CLI replay budget");
-		expect(blocks.at(-1)).toEqual({ type: "text", text: "latest request" });
+		expect(blocks.at(-2)).toEqual({ type: "text", text: "latest request" });
+		expect(blocks.at(-1)).toEqual({ type: "text", text: "</user>" });
 		expect(Buffer.byteLength(text, "utf8")).toBeLessThan(150_000);
 	});
 
-	it("sends trailing input after the checkpoint without a resume instruction", () => {
+	it("marks the trailing input as the current request after the checkpoint", () => {
 		const blocks = replayPrompt([...turn(), user("commit and push the changes")]);
+		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+		const footerAt = blocks.findIndex(block => block.type === "text" && block.text === "</conversation-checkpoint>");
 
-		expect(blocks.at(-2)).toEqual({ type: "text", text: "</conversation-checkpoint>" });
-		expect(blocks.at(-1)).toEqual({ type: "text", text: "commit and push the changes" });
+		expect(footerAt).toBeGreaterThan(0);
+		const instruction = blocks[footerAt + 1];
+		expect(instruction?.type === "text" ? instruction.text : "").toContain(
+			"The <user> block below is the current request",
+		);
+		expect(blocks.at(-3)).toEqual({ type: "text", text: "<user>" });
+		expect(blocks.at(-2)).toEqual({ type: "text", text: "commit and push the changes" });
+		expect(blocks.at(-1)).toEqual({ type: "text", text: "</user>" });
+		expect(text).not.toContain("latest user request in the checkpoint");
 	});
 });
