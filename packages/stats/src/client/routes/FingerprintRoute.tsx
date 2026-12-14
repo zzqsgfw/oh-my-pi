@@ -324,7 +324,8 @@ function modelsFor(page: FingerprintPage | null, selectedLogin: string): Fingerp
 
 function loginLabel(login: FingerprintLogin): string {
 	const plan = login.plan ? ` (${login.plan})` : "";
-	return `${login.provider} · ${login.label}${plan} · priority ${login.priority}`;
+	const priority = login.managed ? "" : ` · priority ${login.priority}`;
+	return `${login.provider} · ${login.label}${plan}${priority}`;
 }
 
 interface SampleRow {

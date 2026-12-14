@@ -14,6 +14,12 @@ export interface FingerprintLogin {
 	plan: string | null;
 	/** Unset policies are 0. Higher is preferred after the hard routing checks. */
 	priority: number;
+	/**
+	 * The credential is managed by the provider (a runtime config or a remote
+	 * gateway token), not a stored login row. There is no local account to
+	 * choose, so the page hides the policy priority for these entries.
+	 */
+	managed?: boolean;
 }
 
 /** A model the chosen login's provider can be asked to run. */

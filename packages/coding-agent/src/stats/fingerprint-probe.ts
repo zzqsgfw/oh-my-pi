@@ -7,6 +7,7 @@
  * use and caches it. The credential never goes there.
  */
 import {
+	getCustomApi,
 	streamSimple,
 	type AssistantMessage,
 	type AuthAccountPolicy,
@@ -86,6 +87,25 @@ function priorityFor(
 }
 
 /**
+ * Providers whose credential is a remote gateway token rather than a local
+ * login. The remote discovery tags each model with
+ * `<provider>/<upstream>` in `inFlightKey` and streams it through a
+ * runtime-registered custom API (`remote-models-pi-native`); local custom-API
+ * providers have neither marker.
+ */
+export function remoteFingerprintProviders(
+	models: readonly Pick<Model, "provider" | "api" | "inFlightKey">[],
+): Set<string> {
+	const providers = new Set<string>();
+	for (const model of models) {
+		const key = model.inFlightKey?.trim();
+		if (!key || !key.startsWith(`${model.provider}/`) || !getCustomApi(model.api)) continue;
+		providers.add(model.provider);
+	}
+	return providers;
+}
+
+/**
  * Logins the page can sample, and the models those providers offer.
  * A provider with no stored row still appears when `activeProviders` names it.
  */
@@ -134,6 +154,7 @@ export function collectFingerprintChoices(input: {
 			label: active.label,
 			plan: null,
 			priority: 0,
+			managed: true,
 		});
 	}
 	logins.sort((left, right) => left.provider.localeCompare(right.provider) || left.label.localeCompare(right.label));
@@ -329,7 +350,9 @@ export function createFingerprintProbe(deps: FingerprintProbeDeps): StatsFingerp
 		async list(): Promise<FingerprintAccounts> {
 			await deps.registry.authStorage.credentials.reload();
 			const rows = rowsFromSnapshot(deps.registry.authStorage.credentials.snapshot());
-			const models = deps.registry.getAvailable().map(model => ({ provider: model.provider, id: model.id }));
+			const available = deps.registry.getAvailable();
+			const models = available.map(model => ({ provider: model.provider, id: model.id }));
+			const remoteProviders = remoteFingerprintProviders(available);
 			const covered = new Set(rows.map(row => row.provider));
 			const activeProviders: FingerprintActiveProvider[] = [];
 			const seen = new Set<string>();
@@ -338,7 +361,10 @@ export function createFingerprintProbe(deps: FingerprintProbeDeps): StatsFingerp
 				seen.add(model.provider);
 				const source = deps.registry.authStorage.keys.source(model.provider);
 				if (!source?.concrete) continue;
-				activeProviders.push({ provider: model.provider, label: activeLabel(source) });
+				activeProviders.push({
+					provider: model.provider,
+					label: remoteProviders.has(model.provider) ? "remote" : activeLabel(source),
+				});
 			}
 			return collectFingerprintChoices({
 				rows,

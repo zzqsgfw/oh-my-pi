@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import type { AuthAccountPolicy } from "@oh-my-pi/pi-ai";
-import { collectFingerprintChoices, parseFingerprintLogin } from "../src/stats/fingerprint-probe";
+import { registerCustomApi } from "@oh-my-pi/pi-ai";
+import {
+	collectFingerprintChoices,
+	parseFingerprintLogin,
+	remoteFingerprintProviders,
+} from "../src/stats/fingerprint-probe";
 
 const policies: AuthAccountPolicy[] = [
 	{ provider: "openai-codex", account: { email: "a@example.com" }, priority: 99 },
@@ -55,6 +60,7 @@ describe("fingerprint login choices", () => {
 				label: "env DEEPSEEK_API_KEY",
 				plan: null,
 				priority: 0,
+				managed: true,
 			},
 		]);
 		expect(parseFingerprintLogin("active:deepseek")).toEqual({ kind: "active", provider: "deepseek" });
@@ -63,5 +69,16 @@ describe("fingerprint login choices", () => {
 			provider: "deepseek",
 			credentialId: 4,
 		});
+	});
+
+	test("marks only relay-backed providers as remote", () => {
+		registerCustomApi("fingerprint-test-remote", (() => undefined) as never, "fingerprint-test");
+		const models = [
+			{ provider: "host-uk", api: "fingerprint-test-remote", inFlightKey: "host-uk/antigravity-cli" },
+			{ provider: "host-de", api: "fingerprint-test-remote", inFlightKey: "host-uk/antigravity-cli" },
+			{ provider: "anthropic", api: "anthropic-messages", inFlightKey: "host-uk/antigravity-cli" },
+			{ provider: "local", api: "fingerprint-test-remote" },
+		];
+		expect([...remoteFingerprintProviders(models as never)]).toEqual(["host-uk"]);
 	});
 });
