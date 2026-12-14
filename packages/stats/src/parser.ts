@@ -37,6 +37,7 @@ import {
 	type SpotlightParseRows,
 	type SpotlightParserState,
 } from "./spotlight-ingest";
+import { normalizeStatsProvider } from "./remote-provider-aliases";
 import { computeUserMessageMetrics, judgeProse } from "./user-metrics";
 
 /** Basename of an advisor agent's transcript inside a session artifacts dir. */
@@ -386,7 +387,7 @@ function extractStats(
 		entryId: entry.id,
 		folder,
 		model: msg.model,
-		provider: msg.provider,
+		provider: normalizeStatsProvider(msg.provider, msg.model),
 		api: msg.api,
 		timestamp: coerceEntryTimestamp(msg.timestamp, entry),
 		duration: msg.duration ?? null,
@@ -504,7 +505,7 @@ function extractToolCalls(
 			folder,
 			toolName,
 			model: msg.model,
-			provider: msg.provider,
+			provider: normalizeStatsProvider(msg.provider, msg.model),
 			timestamp: coerceEntryTimestamp(msg.timestamp, entry),
 			agentType,
 			callsInTurn: blocks.length,
@@ -932,7 +933,7 @@ export async function parseSessionFile(
 					sessionFile: sessionPath,
 					entryId: answered,
 					model: msg.model,
-					provider: msg.provider,
+					provider: normalizeStatsProvider(msg.provider, msg.model),
 				});
 			}
 		}

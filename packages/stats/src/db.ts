@@ -13,6 +13,12 @@ import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
 import { $envpos, getConfigRootDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
 import { ChunkedInsert } from "./chunked-insert";
 import { classifyAgentType, type ParseSessionResult, readResetFork, type SessionParserState } from "./parser";
+import {
+	catalogProviderFor,
+	getStatsProviderAliases,
+	normalizeStatsProvider,
+	providerAliasSignature,
+} from "./remote-provider-aliases";
 import { ensureRollupSchema, getDailyActivityFromRollup } from "./rollup";
 import {
 	mergeRanges,
@@ -175,6 +181,15 @@ const TOOL_APPROVALS_SINCE_MS = Date.parse("2026-11-01T00:00:00Z");
 // copied prefix to its parent; a clone an older build synced before its parent still owns them. Re-parsing
 // the reset forks and their parents from byte zero once hands them back (see `replayInheritedPrefixes`).
 const INHERITED_PREFIX_REPLAY_KEY = "inherited_prefix_replay_v1";
+// Relay transcripts spell one upstream three ways: the upstream alone
+// (`antigravity-cli`), the remote base plus a prefixed model (`host-uk` +
+// `google-ai-ultra/<model>`, a request that failed before the relay sidecar
+// arrived), or the composite label. The provider dimension is a rollup
+// grouping key, so stored rows are rewritten to the composite once per alias
+// snapshot. The meta value is the snapshot signature (not a fixed flag): a
+// later usage sidecar that adds or disambiguates an alias re-runs the rewrite.
+// With no sidecars the sentinel stays unset, so a later init retries.
+const REMOTE_PROVIDER_ALIAS_BACKFILL_KEY = "remote_provider_alias_v1";
 /** Header reads {@link replayInheritedPrefixes} keeps in flight. */
 const INHERITED_PREFIX_SCAN_FILES = 64;
 function shouldResetBackfill(value: string | undefined): boolean {
@@ -636,6 +651,7 @@ function initializeStatsDatabase(database: Database): void {
 	repairUserMessageLinks(database);
 	backfillPriorityPremiumRequests(database);
 	backfillAgentType(database);
+	backfillRemoteProviderAliases(database);
 	backfillMissingCatalogCosts(database);
 	backfillNoCacheInputCosts(database);
 	backfillForkDuplicates(database);
@@ -660,17 +676,20 @@ function getBundledModelCost(provider: string, modelId: string): ModelCost | nul
 }
 
 function getCatalogCost(provider: string, modelId: string): ModelCost | null {
-	const primaryCost = getBundledModelCost(provider, modelId);
+	// A composite relay label prices as the upstream it wraps, so normalising
+	// the stored provider does not change what a request costs.
+	const catalogProvider = catalogProviderFor(provider);
+	const primaryCost = getBundledModelCost(catalogProvider, modelId);
 	if (primaryCost && hasBillableCost(primaryCost)) {
 		return primaryCost;
 	}
 
 	// openai-codex has no catalog pricing-peer row (its bundled rows carry
 	// their own prices); keep its first-party fallback here.
-	const peer = pricingPeerFor(provider, modelId);
+	const peer = pricingPeerFor(catalogProvider, modelId);
 	const fallbacks = peer
 		? peer.peers.map(peerProvider => [peerProvider, peer.peerId] as const)
-		: provider === "openai-codex"
+		: catalogProvider === "openai-codex"
 			? [["openai", modelId] as const]
 			: [];
 	for (const [fallbackProvider, fallbackId] of fallbacks) {
@@ -1726,6 +1745,51 @@ function backfillAgentType(database: Database): void {
 			if (agentType !== "main") update.run(agentType, session_file);
 		}
 		markComplete.run(AGENT_TYPE_BACKFILL_KEY, BACKFILL_COMPLETE);
+	});
+	apply();
+}
+
+/**
+ * Rewrite the stored provider dimension to the composite relay label
+ * (`host-uk/antigravity-cli`). Only `(provider, model)` pairs the alias map
+ * resolves are touched: an upstream with one unambiguous composite, or a
+ * remote base whose model starts with a known `<upstream>/` prefix. Ambiguous
+ * or unknown spellings keep their value, and `model` is never changed.
+ *
+ * Runs at init, before {@link ensureRollupSchema}; the provider is a rollup
+ * grouping key, so the same release bumps `ROLLUP_VERSION` to rebuild the
+ * rollup tables from the rewritten raw rows. Idempotent: the sentinel stores
+ * the alias-set signature, so a repeat init with the same sidecars returns
+ * before opening the write transaction.
+ */
+function backfillRemoteProviderAliases(database: Database): void {
+	const aliases = getStatsProviderAliases();
+	const signature = providerAliasSignature(aliases);
+	if (signature.length === 0) return;
+	const row = database.query("SELECT value FROM meta WHERE key = ?").get(REMOTE_PROVIDER_ALIAS_BACKFILL_KEY) as
+		| { value: string }
+		| undefined;
+	if (row?.value === signature) return;
+
+	const update = (table: "messages" | "user_messages" | "tool_calls") =>
+		database.query(`UPDATE ${table} SET provider = ? WHERE provider = ? AND model IS ?`);
+	const apply = database.transaction(() => {
+		for (const table of ["messages", "user_messages", "tool_calls"] as const) {
+			const pairs = database
+				.query(
+					`SELECT DISTINCT provider, model FROM ${table}
+					 WHERE provider IS NOT NULL AND instr(provider, '/') = 0`,
+				)
+				.all() as { provider: string; model: string | null }[];
+			const setProvider = update(table);
+			for (const pair of pairs) {
+				const normalized = normalizeStatsProvider(pair.provider, pair.model, aliases);
+				if (normalized !== pair.provider) setProvider.run(normalized, pair.provider, pair.model);
+			}
+		}
+		database
+			.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+			.run(REMOTE_PROVIDER_ALIAS_BACKFILL_KEY, signature);
 	});
 	apply();
 }

@@ -56,8 +56,11 @@ const DAY_MS = 24 * HOUR_MS;
 /**
  * Bump when the rollup schema or fact definitions change: the tables are then
  * dropped and every hour is rebuilt from the raw tables.
+ *
+ * v5: `remote_provider_alias_v1` rewrites `messages.provider` (a grouping key)
+ * to the composite relay label; both rollups must rebuild from the new rows.
  */
-const ROLLUP_VERSION = "4";
+const ROLLUP_VERSION = "5";
 const ROLLUP_VERSION_KEY = "rollup_version";
 /** Bump when the dirty-marking triggers change; they are then recreated in place. */
 const TRIGGER_VERSION = "4";
