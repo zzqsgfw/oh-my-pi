@@ -352,6 +352,34 @@ function sidecarRows(raw: unknown, fileMtimeMs: number): UsageSnapshotRow[] | nu
 	}
 }
 
+/**
+ * Collapse the same account recorded under different keys. Older relay
+ * snapshots could omit `accountId` and key an account by its email while
+ * newer ones key it by accountId; the dashboard then renders the same email
+ * twice (`#1`, `#2`). When an email maps to exactly one accountId, adopt it
+ * for the rows that lack one.
+ */
+function normalizeAccountKeys<T extends UsageSnapshotRow>(rows: readonly T[]): T[] {
+	const idsByEmail = new Map<string, Set<string>>();
+	for (const row of rows) {
+		const email = row.email?.trim().toLowerCase();
+		if (!email || !row.accountId) continue;
+		const ids = idsByEmail.get(email) ?? new Set<string>();
+		ids.add(row.accountId);
+		idsByEmail.set(email, ids);
+	}
+	if (idsByEmail.size === 0) return [...rows];
+	return rows.map(row => {
+		if (row.accountId) return row;
+		const email = row.email?.trim().toLowerCase();
+		if (!email) return row;
+		const ids = idsByEmail.get(email);
+		if (!ids || ids.size !== 1) return row;
+		const accountId = [...ids][0]!;
+		return { ...row, accountId, accountKey: accountId };
+	});
+}
+
 function usageRowIdentity(row: UsageSnapshotRow): string {
 	return `${row.recordedAt}|${row.provider}|${row.accountKey}|${row.limitId}|${row.windowLabel ?? ""}`;
 }
@@ -435,7 +463,7 @@ export async function readUsageSidecarSnapshots(
 		if (row.recordedAt < sinceMs) return false;
 		return row.provider.includes("/") || !compositeParents.has(row.provider);
 	});
-	return mergeUsageRows(current);
+	return mergeUsageRows(normalizeAccountKeys(current));
 }
 
 /**

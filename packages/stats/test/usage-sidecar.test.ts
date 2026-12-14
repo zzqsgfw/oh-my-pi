@@ -119,6 +119,27 @@ describe("readUsageSidecarSnapshots", () => {
 		expect(stats.usageSeries.map(series => series.provider)).toEqual(["host-uk"]);
 	});
 
+	it("merges the same email recorded with and without an accountId", async () => {
+		writeSidecar(
+			"with-id.json",
+			snapshotEvent({
+				account: { email: "user@example.test", accountId: "acct-1" },
+				fetchedAt: T0,
+			}),
+		);
+		writeSidecar(
+			"email-only.json",
+			snapshotEvent({
+				account: { email: "user@example.test" },
+				fetchedAt: T0 + MINUTE,
+			}),
+		);
+		const rows = await readUsageSidecarSnapshots(0);
+		expect(rows.map(row => row.accountKey)).toEqual(["acct-1", "acct-1"]);
+		const computed = computeUsageWindowStats(rows, new Map());
+		expect(computed.windowInsights[0]?.accounts).toBe(1);
+	});
+
 	it("composite provider rows supersede their legacy bare parent", async () => {
 		writeSidecar("legacy-uk.json", snapshotEvent());
 		writeSidecar("agy.json", snapshotEvent({ provider: "host-uk/antigravity-cli", fetchedAt: T0 + MINUTE }));
@@ -147,7 +168,7 @@ describe("readUsageSidecarSnapshots", () => {
 			}),
 		);
 		const rows = await readUsageSidecarSnapshots(0);
-		expect(rows.map(row => row.accountKey)).toEqual(["acct-id", "e@example.test", "-7"]);
+		expect(rows.map(row => row.accountKey)).toEqual(["acct-id", "acct-id", "-7"]);
 		expect(rows.map(row => row.windowLabel)).toEqual(["Monthly", null, null]);
 	});
 
