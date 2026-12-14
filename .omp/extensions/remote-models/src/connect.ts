@@ -3169,7 +3169,6 @@ function renderUnit(spec: UnitSpec, input: { user: string; group: string; home: 
 		"RestartSec=2",
 		"",
 		"LimitCORE=0",
-		"MemorySwapMax=0",
 		"PrivateTmp=true",
 		"UMask=0077",
 		"NoNewPrivileges=true",

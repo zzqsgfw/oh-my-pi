@@ -247,7 +247,6 @@ Both systemd units apply the same secret-hygiene settings:
 | Setting | Effect |
 |---|---|
 | `LimitCORE=0` | no core dumps containing request plaintext or tokens |
-| `MemorySwapMax=0` | no swap-out of process memory |
 | `PrivateTmp=true` | private temporary directory |
 | `NoNewPrivileges=true` | no privilege escalation |
 | `ProtectSystem=strict` | filesystem read-only except API VFS |

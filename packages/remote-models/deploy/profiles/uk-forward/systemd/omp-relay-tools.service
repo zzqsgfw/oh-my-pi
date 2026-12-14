@@ -22,7 +22,6 @@ Restart=always
 RestartSec=3
 
 LimitCORE=0
-MemorySwapMax=0
 PrivateTmp=true
 UMask=0077
 

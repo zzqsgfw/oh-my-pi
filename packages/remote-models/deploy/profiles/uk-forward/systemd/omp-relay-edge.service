@@ -20,10 +20,9 @@ ExecStart=<omp-relay-binary> edge --config /etc/omp-relay/config.yaml
 Restart=always
 RestartSec=3
 
-# Secret hygiene: no core dumps (they can carry plaintext from memory), no
-# swap to disk, private tmp, and owner-only files by default.
+# Secret hygiene: no core dumps (they can carry plaintext from memory),
+# private tmp, and owner-only files by default.
 LimitCORE=0
-MemorySwapMax=0
 PrivateTmp=true
 UMask=0077
 
