@@ -23,8 +23,10 @@ import transcriptTemplate from "./transcript.md" with { type: "text" };
 
 type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" | "toolCall"; value: string };
 
-// agy 1.5.25 has truncated replay at 152,227 characters. Budget bytes and leave room for framing.
+// agy 1.5.30 truncates a submitted prompt at 192,000 bytes; 1.5.25 truncated replay at 152,227
+// characters. Budget history in bytes and leave room for the outer system-context prefix and framing.
 const REPLAY_TEXT_LIMIT = 150_000;
+const PROMPT_BYTE_LIMIT = 190_000;
 
 /** What the live conversation received for one transcript message. */
 export interface LedgerEntry {
@@ -308,7 +310,12 @@ function shrinkReplayHistory(entries: ReplayHistoryEntry[], budget: number): { d
  * Oversized history is elided/truncated inside the 150 KB budget instead of being rejected, so an
  * existing omp session keeps running without an agy-side restart; the trailing input is never cut.
  */
-export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
+export interface ReplayPromptOptions {
+	/** Bytes prepended to the replay blocks in the same prompt (the first-turn system context). */
+	prefixBytes?: number;
+}
+
+export function replayPrompt(replay: readonly Message[], options?: ReplayPromptOptions): ContentBlock[] {
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
 	const blocks: ContentBlock[] = [];
@@ -339,8 +346,10 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 			parts: replayMessageParts(message),
 			...(message.role === "user" && message.compactionSummary === true ? { summary: true } : {}),
 		}));
+		const prefixBytes = options?.prefixBytes ?? 0;
+		const limit = Math.min(REPLAY_TEXT_LIMIT, PROMPT_BYTE_LIMIT - prefixBytes);
 		// Reserve room for the elision marker prepended after shrinking.
-		const budget = REPLAY_TEXT_LIMIT - fixedBytes - REPLAY_MARKER_RESERVE;
+		const budget = limit - fixedBytes - REPLAY_MARKER_RESERVE;
 		const shrink = budget > 0 ? shrinkReplayHistory(entries, budget) : { dropped: entries.length, elided: true };
 		if (shrink.dropped > 0)
 			entries.unshift({
@@ -362,9 +371,9 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 				],
 			});
 		const bytes = fixedBytes + historyBytes(entries);
-		if (bytes > REPLAY_TEXT_LIMIT) {
+		if (bytes > limit || bytes + prefixBytes > PROMPT_BYTE_LIMIT) {
 			throw new Error(
-				`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit even after eliding history; the prompt was not sent.`,
+				`Antigravity CLI conversation replay is ${bytes + prefixBytes} bytes (${bytes} replay + ${prefixBytes} prefix), above the ${limit}-byte limit even after eliding history; the prompt was not sent.`,
 			);
 		}
 		blocks.push({ type: "text", text: header });

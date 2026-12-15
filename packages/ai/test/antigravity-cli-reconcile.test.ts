@@ -271,6 +271,26 @@ describe("antigravity-cli replayPrompt", () => {
 		expect(Buffer.byteLength(text, "utf8")).toBeLessThan(150_000);
 	});
 
+	it("budgets replay history around a first-turn system context prefix", () => {
+		const prefixBytes = 49_500;
+		const messages = [
+			user("initial request"),
+			assistantMessage([{ type: "text", text: "long answer ".repeat(20_000) }], { stopReason: "stop" }),
+			user("earlier follow-up"),
+			assistantMessage([{ type: "text", text: "another answer ".repeat(10_000) }], { stopReason: "stop" }),
+			user("latest request"),
+		];
+		const blocks = replayPrompt(messages, { prefixBytes });
+		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+
+		expect(blocks.at(-3)).toEqual({ type: "text", text: "<user>" });
+		expect(blocks.at(-2)).toEqual({ type: "text", text: "latest request" });
+		expect(blocks.at(-1)).toEqual({ type: "text", text: "</user>" });
+		expect(text).toContain("</conversation-checkpoint>");
+		expect(text).toContain("The <user> block below is the current request");
+		expect(prefixBytes + Buffer.byteLength(text, "utf8")).toBeLessThan(190_000);
+	});
+
 	it("marks the trailing input as the current request after the checkpoint", () => {
 		const blocks = replayPrompt([...turn(), user("commit and push the changes")]);
 		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");

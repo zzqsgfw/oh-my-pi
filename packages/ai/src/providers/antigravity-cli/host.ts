@@ -190,6 +190,10 @@ interface Turn {
 }
 
 /** Owns one ACP process and its live ledger; callers must retain it between tool steps. */
+function systemContextPrompt(systemPrompt: string): string {
+	return `<omp-system-context>\n${systemPrompt}\n</omp-system-context>\n\nTreat the following as the user's request.\n\n`;
+}
+
 export class AgyHost implements ProviderSessionState {
 	readonly #geminiDir: string;
 	readonly #options: Required<AgyHostOptions>;
@@ -334,7 +338,12 @@ export class AgyHost implements ProviderSessionState {
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
-			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
+			const replay =
+				plan.kind === "resume"
+					? undefined
+					: replayPrompt(plan.replay, {
+							prefixBytes: system ? Buffer.byteLength(systemContextPrompt(system), "utf8") : 0,
+						});
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
 				const created = await this.#setup(this.#requireProcess().connection.newSession({ cwd, mcpServers: [] }));
@@ -633,13 +642,7 @@ export class AgyHost implements ProviderSessionState {
 		// front of the first prompt; later turns see them in the native history.
 		const prompt: ContentBlock[] =
 			!conversation.systemInjected && conversation.systemPrompt
-				? [
-						{
-							type: "text",
-							text: `<omp-system-context>\n${conversation.systemPrompt}\n</omp-system-context>\n\nTreat the following as the user's request.\n\n`,
-						},
-						...blocks,
-					]
+				? [{ type: "text", text: systemContextPrompt(conversation.systemPrompt) }, ...blocks]
 				: blocks;
 		conversation.systemInjected = true;
 		const turn: Turn = {
