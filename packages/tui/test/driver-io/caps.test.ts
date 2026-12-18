@@ -16,6 +16,7 @@ import {
 	detectTerminalId,
 	emojiSupportFor,
 	replaysPromptMarks,
+	resolveCharWidthSource,
 	resolveJamoWidth,
 	type TerminalId,
 } from "../../src/driver/caps/identity";
@@ -101,6 +102,19 @@ describe("terminal identity", () => {
 		expect(detectTerminalId(env, tmuxClientNamesFromReport("tmux 3.4\txterm-kitty"))).toBe("kitty");
 		expect(detectTerminalId(env, tmuxClientNamesFromReport("tmux 3.4\txterm-rex"))).toBe("rex");
 		expect(detectTerminalId(env, [])).toBe("trueColor");
+	});
+
+	it("uses the system wcwidth only for a local VTE terminal", () => {
+		const vte = { TERM: "xterm-256color", COLORTERM: "truecolor", VTE_VERSION: "6800" };
+		expect(resolveCharWidthSource(detectTerminalId(vte), vte)).toBe("system");
+		const mux = { ...vte, TMUX: "/tmp/tmux-1000/default,1,0", TERM: "tmux-256color" };
+		expect(resolveCharWidthSource(detectTerminalId(mux), mux)).toBe("unicode");
+		const ssh = { ...vte, SSH_CONNECTION: "a 1 b 22" };
+		expect(resolveCharWidthSource(detectTerminalId(ssh), ssh)).toBe("unicode");
+		const vscode = { ...vte, TERM_PROGRAM: "vscode" };
+		expect(resolveCharWidthSource(detectTerminalId(vscode), vscode)).toBe("unicode");
+		const kitty = { ...vte, KITTY_WINDOW_ID: "1", TERM: "xterm-kitty" };
+		expect(resolveCharWidthSource(detectTerminalId(kitty), kitty)).toBe("unicode");
 	});
 
 	it("matches Paradev's two-cell xterm.js jamo width even though Paradev drops TERM_PROGRAM", () => {

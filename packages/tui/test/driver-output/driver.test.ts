@@ -7,7 +7,7 @@ import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import type { ScreenSwitch, TerminalIdentity, TerminalInput, TerminalPort } from "@oh-my-pi/pi-tui/driver/io";
 import { ALT_LEAVE, AUTOWRAP_ON, CURSOR_SHOW, STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { streamSink, type StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
-import { jamoWidth, setJamoWidth } from "@oh-my-pi/pi-tui/text/width";
+import { charWidthSource, jamoWidth, setCharWidthSource, setJamoWidth } from "@oh-my-pi/pi-tui/text/width";
 import { KittyTerminal } from "kitty-vt-wasm";
 
 import { terminalCapabilities } from "../helpers/Utui1";
@@ -212,6 +212,19 @@ describe("createTerminalDriver terminal quirks", () => {
 			expect(jamoWidth()).toBe(2);
 		} finally {
 			setJamoWidth("platform");
+		}
+	});
+
+	it("uses the system wcwidth for a local VTE terminal", async () => {
+		try {
+			await (await setup({ id: "trueColor" }, {}, { VTE_VERSION: "6800" })).driver.stop();
+			expect(charWidthSource()).toBe("system");
+			await (await setup({ id: "trueColor" }, {}, { TERM: "xterm-256color" })).driver.stop();
+			expect(charWidthSource()).toBe("unicode");
+			await (await setup({ id: "kitty" }, {}, { VTE_VERSION: "6800" })).driver.stop();
+			expect(charWidthSource()).toBe("unicode");
+		} finally {
+			setCharWidthSource("unicode");
 		}
 	});
 

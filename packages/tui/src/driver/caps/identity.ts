@@ -2,7 +2,7 @@
  * Terminal identity: which emulator we talk to, from environment variables,
  * and what that emulator is known to support.
  */
-import type { JamoWidth } from "../../text/width";
+import type { CharWidthSource, JamoWidth } from "../../text/width";
 import type { EmojiSupport } from "../../theme/contract";
 import type { TerminalIdentity } from "../io";
 import { classifyMultiplexer, type Env, insideMultiplexer, isSsh } from "../mux/detect";
@@ -230,6 +230,19 @@ export function isParadevEmbedder(env: Env): boolean {
 export function resolveJamoWidth(id: TerminalId, env: Env): JamoWidth {
 	if (isParadevEmbedder(env) && !insideMultiplexer(env)) return 2;
 	return TERMINAL_PROFILES[id].jamoWidth;
+}
+
+/**
+ * Where to read non-ASCII cell widths from. VTE sizes its grid with the host
+ * system's Unicode width tables, which can be older than the bundled ones for
+ * recent emoji; a local VTE terminal therefore measures with the system
+ * `wcwidth`. Other terminals keep the bundled tables. A multiplexer or SSH hop
+ * owns the grid remotely, so the local system tables do not apply.
+ */
+export function resolveCharWidthSource(id: TerminalId, env: Env): CharWidthSource {
+	if (!env.VTE_VERSION || insideMultiplexer(env) || isSsh(env)) return "unicode";
+	if (id !== "trueColor" && id !== "base") return "unicode";
+	return "system";
 }
 
 /**

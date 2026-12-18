@@ -14,6 +14,7 @@
 import {
 	Ellipsis,
 	setHangulCompatJamoWidthOverride,
+	setSystemWcwidthOverride,
 	sliceWithWidth,
 	truncateToWidth,
 	visibleWidth as nativeVisibleWidth,
@@ -38,7 +39,16 @@ const RESET = "\x1b[0m";
  */
 export type JamoWidth = "platform" | "unicode" | 1 | 2;
 
+/**
+ * Where non-ASCII cell widths come from: the bundled Unicode tables
+ * (`unicode`), or the host C library's `wcwidth` (`system`). Terminals that
+ * lay out their grid with the system tables (VTE) can lag the bundled Unicode
+ * version, e.g. counting a recent emoji as one cell while Unicode counts two.
+ */
+export type CharWidthSource = "unicode" | "system";
+
 let jamoProfile: JamoWidth = "platform";
+let charWidthSourceProfile: CharWidthSource = "unicode";
 let widthConfig = 0;
 
 function syncJamo(): void {
@@ -46,6 +56,20 @@ function syncJamo(): void {
 	setHangulCompatJamoWidthOverride(jamoProfile === "unicode" ? 3 : jamoProfile === "platform" ? 0 : jamoProfile);
 }
 syncJamo();
+
+/** The active non-ASCII width source. */
+export function charWidthSource(): CharWidthSource {
+	return charWidthSourceProfile;
+}
+
+/** Switch the non-ASCII width source (and the native engine); true when it changed. */
+export function setCharWidthSource(source: CharWidthSource): boolean {
+	if (source === charWidthSourceProfile) return false;
+	charWidthSourceProfile = source;
+	setSystemWcwidthOverride(source === "system");
+	widthConfig++;
+	return true;
+}
 
 /** The active jamo profile. */
 export function jamoWidth(): JamoWidth {

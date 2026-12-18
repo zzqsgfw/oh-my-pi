@@ -6,6 +6,7 @@ import {
 	padTo,
 	pieces,
 	replaceTabs,
+	setCharWidthSource,
 	setJamoWidth,
 	sliceCells,
 	sliceColumns,
@@ -23,6 +24,7 @@ const BEL = "\x07";
 
 afterEach(() => {
 	setJamoWidth("platform");
+	setCharWidthSource("unicode");
 });
 
 describe("visibleWidth — parity with the native width engine", () => {
@@ -125,6 +127,26 @@ describe("Hangul Compatibility Jamo profile", () => {
 		expect(widthEpoch()).toBe(before);
 		expect(setJamoWidth(2)).toBe(true);
 		expect(widthEpoch()).toBe(before + 1);
+	});
+});
+
+describe("terminal width source", () => {
+	it("switches to the system wcwidth and stays in parity with the native engine", () => {
+		const before = widthEpoch();
+		expect(setCharWidthSource("system")).toBe(true);
+		expect(widthEpoch()).toBe(before + 1);
+		expect(setCharWidthSource("system")).toBe(false);
+		const inputs = ["🫨 Shake ❄ <64k ", "🫠🫨🫩", "中文abc", "🫨12345", "✔️ flag 🇯🇵"];
+		for (const input of inputs) {
+			expect(visibleWidth(input)).toBe(nativeVisibleWidth(input, TAB_WIDTH));
+		}
+		const cell = visibleWidth("🫨");
+		const out = truncate("🫨".repeat(10), 8, "");
+		expect(visibleWidth(out)).toBeLessThanOrEqual(8);
+		expect(out).toBe("🫨".repeat(Math.floor(8 / cell)));
+		expect(sliceCells("🫨".repeat(4), 0, cell).text).toBe("🫨");
+		setCharWidthSource("unicode");
+		expect(nativeVisibleWidth("🫨", TAB_WIDTH)).toBe(2);
 	});
 });
 

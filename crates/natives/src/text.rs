@@ -679,6 +679,71 @@ pub fn set_hangul_compat_jamo_width_override(value: u8) {
 	HANGUL_COMPAT_JAMO_WIDTH_OVERRIDE.store(value, Ordering::Relaxed);
 }
 
+/// Runtime switch for terminal cell widths. When set, non-ASCII characters are
+/// measured with the host C library's `wcwidth` under a UTF-8 locale instead of
+/// the bundled Unicode tables. Terminal emulators such as VTE size their grid
+/// with the system tables, which can lag the Unicode version bundled here for
+/// recent emoji (e.g. U+1FAE8 on Ubuntu 22.04 renders one cell wide there while
+/// Unicode 15 counts it as two).
+static SYSTEM_WCWIDTH_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+#[napi]
+pub fn set_system_wcwidth_override(value: bool) {
+	SYSTEM_WCWIDTH_OVERRIDE.store(u8::from(value), Ordering::Relaxed);
+}
+
+#[inline]
+fn system_wcwidth_enabled() -> bool {
+	SYSTEM_WCWIDTH_OVERRIDE.load(Ordering::Relaxed) != 0
+}
+
+/// Cell width of `c` from the host C library's UTF-8 `wcwidth`, or `None` when
+/// the locale cannot be created. Unknown/control code points (`-1`) occupy one
+/// cell on these terminals.
+#[cfg(target_os = "linux")]
+fn system_char_width(c: char) -> Option<usize> {
+	use std::cell::Cell;
+	use std::ptr;
+
+	unsafe extern "C" {
+		fn wcwidth(c: libc::wchar_t) -> libc::c_int;
+	}
+
+	thread_local! {
+		// None = not tried, Some(None) = unavailable, Some(Some(loc)) = UTF-8 locale handle.
+		static LOCALE: Cell<Option<Option<libc::locale_t>>> = const { Cell::new(None) };
+	}
+
+	let locale = LOCALE.with(|cell| {
+		if let Some(state) = cell.get() {
+			return state;
+		}
+		let create = |name: &[u8]| unsafe {
+			libc::newlocale(
+				libc::LC_CTYPE_MASK,
+				name.as_ptr().cast::<libc::c_char>(),
+				ptr::null_mut(),
+			)
+		};
+		let mut handle = create(b"C.UTF-8\0");
+		if handle.is_null() {
+			handle = create(b"en_US.UTF-8\0");
+		}
+		let state = if handle.is_null() { None } else { Some(handle) };
+		cell.set(Some(state));
+		state
+	})?;
+	let previous = unsafe { libc::uselocale(locale) };
+	let width = unsafe { wcwidth(c as u32 as libc::wchar_t) };
+	unsafe { libc::uselocale(previous) };
+	Some(if width < 0 { 1 } else { width as usize })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn system_char_width(_c: char) -> Option<usize> {
+	None
+}
+
 #[inline]
 const fn is_hangul_compat_jamo(c: char) -> bool {
 	let cp = c as u32;
@@ -751,6 +816,11 @@ fn apply_hangul_compat_jamo_delta(width: usize, c: char) -> usize {
 fn char_width_corrected(c: char) -> usize {
 	if is_hangul_compat_jamo(c) {
 		return hangul_compat_jamo_width(c);
+	}
+	if system_wcwidth_enabled() && !c.is_ascii() && !c.is_control() {
+		if let Some(width) = system_char_width(c) {
+			return width;
+		}
 	}
 	xutf::width_char(c)
 }

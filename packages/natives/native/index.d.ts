@@ -4552,6 +4552,8 @@ export interface SearchResult {
 
 export declare function setHangulCompatJamoWidthOverride(value: number): void
 
+export declare function setSystemWcwidthOverride(value: boolean): void
+
 /**
  * The kind of work a command did through the shell's filesystem, least to
  * most consequential, as `onAccess` receives it.

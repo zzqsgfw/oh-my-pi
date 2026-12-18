@@ -14,8 +14,8 @@ import { logger } from "@oh-my-pi/pi-utils";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { guardTerminalOutput, releaseTerminalOutput, terminalOutputFd } from "@oh-my-pi/pi-utils/terminal-output-guard";
 import { TSP_APC_ID } from "@oh-my-pi/pi-wire";
-import { setJamoWidth } from "../text/width";
-import { resolveJamoWidth } from "./caps/identity";
+import { setCharWidthSource, setJamoWidth } from "../text/width";
+import { resolveCharWidthSource, resolveJamoWidth } from "./caps/identity";
 import { isWsl } from "./caps/env";
 import type { FramePlan, InputEvent, ReplayListener, TerminalCapabilities, TerminalDriver } from "./contract";
 import { kittyPlaceholdersSupported, TerminalImages } from "./images";
@@ -497,6 +497,7 @@ export function createTerminalDriver(
 			await terminal.start();
 			if (!running) return;
 			setJamoWidth(resolveJamoWidth(terminal.identity.id, env));
+			setCharWidthSource(resolveCharWidthSource(terminal.identity.id, env));
 			let kittyHold: Promise<void> | undefined;
 			if (terminal.identity.id === "ghostty" && terminal.capabilities.images === "kitty") {
 				const { promise, resolve } = Promise.withResolvers<void>();
